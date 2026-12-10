@@ -523,7 +523,7 @@ class MemoryUIContractTests(unittest.TestCase):
             self.assertEqual(attrs["aria-live"], "polite")
         sections = [attrs["data-settings-section"] for _, attrs, _ in self.page.elements
                     if "data-settings-section" in attrs]
-        self.assertEqual(sections, ["general", "models", "search", "usage", "chat", "writing", "code", "avatar", "storage"])
+        self.assertEqual(sections, ["general", "models", "search", "usage", "chat", "writing", "code", "avatar", "voice", "storage"])
         for section in sections:
             target = "provider-home" if section == "models" else f"{section}-settings"
             self.assertIn(target, self.ids.keys())

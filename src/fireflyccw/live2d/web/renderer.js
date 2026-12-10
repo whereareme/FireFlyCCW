@@ -136,11 +136,21 @@ window.fireAgentLive2D = {
     if (!model || !moods[name]) return false;
     clearTimeout(resetTimer);
     const seq = ++moodSeq;
+    if (!disposed && state.ready && !renderPaused && !document.hidden
+      && app?.ticker && app.ticker.started === false) {
+      app.ticker.start?.();
+      app.start?.();
+    }
     state.lastMood = name;
     const [expression, group, motion] = moods[name];
     const alreadyActive = activeExpression === expression;
     state.expressionApplied = alreadyActive;
-    model.internalModel?.motionManager?.stopAllMotions?.();
+    const motionManager = model.internalModel?.motionManager;
+    motionManager?.stopAllMotions?.();
+    motionManager?.state?.reset?.();
+    const index = (config.motionGroups[group] || []).indexOf(motion);
+    const motionKey = `${group}:${motion}`;
+    const hasMotion = index >= 0 && Boolean(config.motionDurations?.[motionKey] || config.motionSounds?.[motionKey]);
     if (model.internalModel && defaultEyeBlink !== null) {
       model.internalModel.eyeBlink = CLOSED_EYE_MOODS.has(name) ? null : defaultEyeBlink;
     }
@@ -149,24 +159,47 @@ window.fireAgentLive2D = {
       model.internalModel?.coreModel?.setParameterValueById?.("ParamEyeBallX", 0);
       model.internalModel?.coreModel?.setParameterValueById?.("ParamEyeBallY", 0);
     }
+    if (!hasMotion) resetCoreParametersToDefault();
     const exprResult = model.expression(expression);
     if (exprResult && typeof exprResult.then === "function") {
       exprResult.then(result => {
         if (disposed || seq !== moodSeq) return;
         if (result !== false) activeExpression = expression;
-        state.expressionApplied = result !== false || alreadyActive;
+        if (result === false && alreadyActive) {
+          motionManager?.expressionManager?.restoreExpression?.();
+          state.expressionApplied = true;
+        } else {
+          state.expressionApplied = result !== false || alreadyActive;
+        }
       }).catch(fail);
     } else {
       if (exprResult !== false) activeExpression = expression;
-      state.expressionApplied = exprResult !== false || alreadyActive;
+      if (exprResult === false && alreadyActive) {
+        motionManager?.expressionManager?.restoreExpression?.();
+        state.expressionApplied = true;
+      } else {
+        state.expressionApplied = exprResult !== false || alreadyActive;
+      }
     }
-    const index = (config.motionGroups[group] || []).indexOf(motion);
-    const motionKey = `${group}:${motion}`;
-    const hasMotion = index >= 0 && Boolean(config.motionDurations?.[motionKey] || config.motionSounds?.[motionKey]);
     if (hasMotion) {
-      Promise.resolve(model.motion(group, index, 3)).catch(fail);
-    } else {
-      resetCoreParametersToDefault();
+      const startMotion = () => Promise.resolve(model.motion(group, index, 3)).then(started => {
+        if (disposed) return;
+        if (seq !== moodSeq) {
+          const current = motionManager?.state;
+          const currentMood = moods[state.lastMood];
+          if (started !== false && current?.currentGroup === group && current?.currentIndex === index
+            && !(currentMood && currentMood[1] === group && (config.motionGroups[group] || []).indexOf(currentMood[2]) === index)) {
+            motionManager?.stopAllMotions?.();
+          }
+          return;
+        }
+        if (started === false) {
+          motionManager?.stopAllMotions?.();
+          motionManager?.state?.reset?.();
+          Promise.resolve(model.motion(group, index, 3)).catch(fail);
+        }
+      }).catch(fail);
+      startMotion();
     }
     if (!PERSISTENT_MOODS.has(name)) {
       const duration = FULL_MOTION_MOODS.has(name)

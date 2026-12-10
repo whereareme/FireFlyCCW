@@ -448,7 +448,7 @@ _DEEPSEEK_TEXT_ONLY_MODELS = frozenset({
 
 
 def _default_screen_companion_capabilities(key) -> dict:
-    caps = {"reasoning_effort": True, "detail": True, "response_format": True, "vision": True}
+    caps = {"reasoning_effort": True, "detail": True, "response_format": True, "vision": True, "multi_image": True}
     if key:
         base_url = (key[1] or "").lower()
         model_name = (key[2] or "").lower()

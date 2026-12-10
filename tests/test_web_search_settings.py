@@ -981,7 +981,7 @@ class SearchUIIntegrityTests(unittest.TestCase):
             attrs = parser.ids[f"search-{provider}-key"][0][1]
             self.assertEqual(attrs["type"], "password")
             self.assertEqual(attrs["autocomplete"], "new-password")
-        self.assertEqual(parser.sections, ["general", "models", "search", "usage", "chat", "writing", "code", "avatar", "storage"])
+        self.assertEqual(parser.sections, ["general", "models", "search", "usage", "chat", "writing", "code", "avatar", "voice", "storage"])
         for hook in ('search: "联网搜索"', 'search: "search-settings"', "settingsState.search",
                      "settingsBridge.saveSearch(", 'settingsBridge.request("search_test",',
                      'result.operation === "search_test"', "resetSearchKeys()", "searchClearKeys",

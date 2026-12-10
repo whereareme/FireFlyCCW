@@ -600,6 +600,67 @@ for (const action of ["ignite", "smile", "watch", "cute"]) {{
             owner.deleteLater()
             self.app.processEvents()
 
+    def test_right_click_menu_recovers_drag_freeze_queues_pending_mood_and_guards_down_buttons(self):
+        from PySide6.QtCore import QTimer, Qt
+        from fireflyccw.desktop import Live2DWindow
+
+        owner = FakeOwner()
+        owner.ready = False
+        menu = FireflyDesktopMenu(owner)
+        try:
+            # Buttons start disabled while not ready, then unlock on _poll_mood once ready becomes True.
+            self.assertFalse(menu.mood_buttons["happy"].isEnabled())
+            self.assertEqual(menu.mood_buttons["happy"].focusPolicy(), Qt.FocusPolicy.NoFocus)
+            owner.ready = True
+            menu._poll_mood()
+            self.assertTrue(menu.mood_buttons["happy"].isEnabled())
+
+            # sync_mood must not unpolish/restyle a button while it is pressed down.
+            styled = []
+            orig_refresh = menu._refresh_style
+            menu._refresh_style = lambda widget: (styled.append(widget), orig_refresh(widget))
+            menu.mood_buttons["sad"].setDown(True)
+            menu.sync_mood("sad")
+            self.assertNotIn(menu.mood_buttons["sad"], styled)
+            menu.mood_buttons["sad"].setDown(False)
+            menu.sync_mood("sad")
+            self.assertIn(menu.mood_buttons["sad"], styled)
+
+            # Live2DWindow.set_mood recovers stuck drag optimization, restores view updates, and queues pending mood.
+            calls = []
+            end_drag_calls = []
+            view = type("FakeView", (), {
+                "_enabled": False,
+                "updates": 0,
+                "updatesEnabled": lambda self: self._enabled,
+                "setUpdatesEnabled": lambda self, val: setattr(self, "_enabled", bool(val)),
+                "update": lambda self: setattr(self, "updates", self.updates + 1),
+            })()
+            win = type("FakeLive2D", (), {
+                "ready": False,
+                "current_mood": "idle",
+                "_drag_optimizing": True,
+                "_system_move_active": False,
+                "_mood_sync_generation": 0,
+                "_mood_reset_timer": QTimer(),
+                "desktop_menu": menu,
+                "view": view,
+                "_end_drag_optimization": lambda self: (end_drag_calls.append(True), setattr(self, "_drag_optimizing", False)),
+                "_schedule_mood_reset": lambda self, mood: None,
+                "command": lambda self, *args: calls.append(args),
+            })()
+            win._mood_reset_timer.setSingleShot(True)
+            Live2DWindow.set_mood(win, "ignite")
+            self.assertEqual(end_drag_calls, [True])
+            self.assertTrue(view.updatesEnabled())
+            self.assertGreaterEqual(view.updates, 1)
+            self.assertEqual(getattr(win, "_pending_mood", None), "ignite")
+        finally:
+            menu.close()
+            menu.deleteLater()
+            owner.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

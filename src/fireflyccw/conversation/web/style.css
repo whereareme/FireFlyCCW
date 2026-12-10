@@ -2531,6 +2531,45 @@ textarea::placeholder { color: var(--muted); }
 }
 .avatar-random-range .field-help { grid-column: 1 / -1; margin: 0; }
 
+.live-watch-section { margin-top: 2px; }
+.live-watch-section-title { margin: 0 0 12px; }
+.live-watch-section-title h3 { margin: 0; font-size: var(--small); font-weight: 650; color: var(--ink); }
+.live-watch-section-title p { margin: 4px 0 0; color: var(--muted); font-size: var(--xs); line-height: 1.55; }
+.live-watch-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 2px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  box-shadow: var(--shadow-card);
+}
+.live-watch-status { display: flex; align-items: center; gap: 9px; min-width: 0; color: var(--ink-secondary); font-size: var(--small); }
+.live-watch-status > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-watch-dot {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.live-watch-dot.is-active { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.live-watch-dot.is-paused { background: var(--gold); box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 20%, transparent); }
+.live-watch-dot.is-privacy { background: var(--danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent); }
+.live-watch-status-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
+.live-watch-target-row { align-items: flex-start; }
+.live-watch-target-controls { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.live-watch-target-controls select { width: 240px; }
+#avatar-live-watch-max-frames,
+#avatar-live-watch-buffer-seconds { width: 100%; margin: 0; accent-color: var(--accent); }
+#avatar-live-watch-card.is-active { border-color: var(--accent-ring); }
+#avatar-live-watch-card.is-paused { border-color: color-mix(in srgb, var(--gold) 40%, var(--line)); }
+#avatar-live-watch-card.is-privacy { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+
 .theme-palette-card {
   margin: 14px 0 4px;
   padding: 15px 16px;
@@ -2589,6 +2628,7 @@ textarea::placeholder { color: var(--muted); }
 #avatar-controls { padding: 0; margin: 0; border: 0; min-width: 0; }
 #avatar-controls:disabled { opacity: 0.48; }
 #avatar-on-top,
+#avatar-live-watch-fullscreen,
 #general-settings input[role="switch"],
 #search-settings input[role="switch"],
 #writing-settings input[role="switch"],
@@ -2606,6 +2646,7 @@ textarea::placeholder { color: var(--muted); }
   transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
 }
 #avatar-on-top::before,
+#avatar-live-watch-fullscreen::before,
 #general-settings input[role="switch"]::before,
 #search-settings input[role="switch"]::before,
 #writing-settings input[role="switch"]::before,
@@ -2622,16 +2663,19 @@ textarea::placeholder { color: var(--muted); }
   transition: transform var(--dur-mid) var(--ease-spring), background-color var(--dur-fast) var(--ease);
 }
 #avatar-on-top:checked,
+#avatar-live-watch-fullscreen:checked,
 #general-settings input[role="switch"]:checked,
 #search-settings input[role="switch"]:checked,
 #writing-settings input[role="switch"]:checked,
 #storage-settings input[role="switch"]:checked { background: var(--accent); border-color: var(--accent); }
 #avatar-on-top:checked::before,
+#avatar-live-watch-fullscreen:checked::before,
 #general-settings input[role="switch"]:checked::before,
 #search-settings input[role="switch"]:checked::before,
 #writing-settings input[role="switch"]:checked::before,
 #storage-settings input[role="switch"]:checked::before { transform: translateX(18px); background: var(--accent-ink); }
 #general-settings input[role="switch"]:disabled,
+#avatar-live-watch-fullscreen:disabled,
 #search-settings input[role="switch"]:disabled,
 #writing-settings input[role="switch"]:disabled,
 #storage-settings input[role="switch"]:disabled { opacity: .5; cursor: not-allowed; }
@@ -4102,6 +4146,14 @@ body[data-app-mode="writing"] .message.user.turn-highlight {
   .avatar-random-range .field-help { grid-column: auto; }
   .avatar-model-row { flex-direction: column; }
   .avatar-model-actions { align-self: flex-end; }
+  .live-watch-status-card,
+  .live-watch-target-row { align-items: stretch; flex-direction: column; }
+  .live-watch-status-actions,
+  .live-watch-target-controls { width: 100%; justify-content: stretch; }
+  .live-watch-status-actions button,
+  .live-watch-target-controls select,
+  .live-watch-target-controls button { flex: 1; width: auto; }
+  .live-watch-status > span:last-child { white-space: normal; }
 }
 
 /* ── Model services refresh ── */

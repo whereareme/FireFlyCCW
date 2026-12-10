@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
+    QMenu,
     QWidget,
 )
 
@@ -299,6 +300,241 @@ class _DesktopMenuCanvas(QWidget):
         painter.end()
 
 
+class _LiveWatchBarCanvas(QWidget):
+    def __init__(self, parent=None, *, theme="dark", accent="#5ce5c2"):
+        super().__init__(parent)
+        self.theme_name = theme
+        self.accent = QColor(accent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def set_theme(self, theme: str, accent: str):
+        self.theme_name = theme if theme in {"dark", "light"} else "dark"
+        self.accent = QColor(accent)
+        self.update()
+
+    def paintEvent(self, event):
+        dark = self.theme_name != "light"
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 14, 14)
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, QColor(22, 30, 42, 244) if dark else QColor(250, 247, 240, 248))
+        gradient.setColorAt(1, QColor(10, 16, 27, 248) if dark else QColor(240, 235, 226, 250))
+        painter.fillPath(path, gradient)
+        glow = QRadialGradient(24, 8, max(70.0, self.width() * 0.7))
+        glow_color = QColor(self.accent)
+        glow_color.setAlpha(30 if dark else 18)
+        glow.setColorAt(0, glow_color)
+        glow.setColorAt(1, QColor(0, 0, 0, 0))
+        painter.save()
+        painter.setClipPath(path)
+        painter.fillRect(self.rect(), glow)
+        painter.restore()
+        border = QColor(self.accent)
+        border.setAlpha(105 if dark else 80)
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.setPen(QPen(QColor(255, 255, 255, 34 if dark else 105), 1))
+        painter.drawLine(QPointF(15, 1.5), QPointF(self.width() - 15, 1.5))
+        painter.end()
+
+
+class FireflyLiveWatchBar(QWidget):
+    pause_toggled = Signal(bool)
+    pace_cycled = Signal(str)
+    ask_requested = Signal()
+    stop_requested = Signal()
+
+    def __init__(self, owner: "Live2DWindow", theme="dark", accent=""):
+        super().__init__(None)
+        self.owner = owner
+        self.theme_name = theme if theme in {"dark", "light"} else "dark"
+        self.accent = accent
+        self._theme_source = None
+        self._state = {}
+        self.setObjectName("liveWatchBar")
+        self.setWindowFlags(
+            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+            | (Qt.WindowType.WindowStaysOnTopHint if getattr(owner, "always_on_top", True) else Qt.WindowType.Widget)
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(8, 5, 8, 5)
+        outer.setSpacing(5)
+        t = resolve_menu_theme(self.theme_name, accent=self.accent)
+        self.card = _LiveWatchBarCanvas(self, theme=self.theme_name, accent=t["accent"])
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(0, 4)
+        shadow.setColor(t["shadow"])
+        self.card.setGraphicsEffect(shadow)
+        self.shadow = shadow
+        layout = QHBoxLayout(self.card)
+        layout.setContentsMargins(10, 4, 8, 4)
+        layout.setSpacing(5)
+        self.dot = QLabel(self.card)
+        self.dot.setFixedSize(8, 8)
+        self.status_label = QLabel(self.card)
+        self.status_label.setObjectName("liveWatchStatus")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.buffer_label = QLabel(self.card)
+        self.buffer_label.setObjectName("liveWatchBuffer")
+        self.pause_btn = self._button("", "暂停")
+        self.pace_btn = self._button("", "正常")
+        self.target_btn = self._button("", "全屏")
+        self.ask_btn = self._button("问", "追问流萤刚才屏幕发生了什么")
+        self.stop_btn = self._button("×", "结束实时陪看")
+        self.pause_btn.clicked.connect(lambda: self.pause_toggled.emit(not bool(self._state.get("paused"))))
+        self.pace_btn.clicked.connect(self._cycle_pace)
+        self.target_btn.clicked.connect(self._show_target_menu)
+        self.ask_btn.clicked.connect(self.ask_requested)
+        self.stop_btn.clicked.connect(self.stop_requested)
+        for widget in (self.dot, self.status_label, self.buffer_label, self.pause_btn,
+                       self.pace_btn, self.target_btn, self.ask_btn, self.stop_btn):
+            layout.addWidget(widget)
+        outer.addWidget(self.card)
+        self.setMinimumHeight(34)
+        self.setMaximumHeight(40)
+        self.setMinimumWidth(250)
+        self.setMaximumWidth(340)
+        self.setStyleSheet(self._stylesheet(t))
+        self._bind_theme_signals()
+
+    def _button(self, text, tooltip):
+        button = QPushButton(text, self.card)
+        button.setObjectName("liveWatchButton")
+        button.setToolTip(tooltip)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFixedHeight(24)
+        return button
+
+    def _bind_theme_signals(self):
+        prefs = getattr(getattr(self.owner, "conversation_window", None), "preferences", None)
+        if prefs is None or prefs is self._theme_source:
+            return
+        self._theme_source = prefs
+        prefs.themeChanged.connect(lambda *_: self.refresh_theme())
+        prefs.paletteChanged.connect(lambda *_: self.refresh_theme())
+
+    def _stylesheet(self, t):
+        return f"""
+            #liveWatchBar {{ font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
+            #liveWatchStatus {{ color: {t["ink"]}; font-size: 11px; font-weight: 600; }}
+            #liveWatchBuffer {{ color: {t["muted"]}; background: {t["active_bg"]}; border: 1px solid {t["divider"]}; border-radius: 7px; padding: 1px 4px; font-size: 9px; }}
+            #liveWatchButton {{ color: {t["ink_secondary"]}; background: {t["surface"]}; border: 1px solid transparent; border-radius: 7px; padding: 1px 5px; font-size: 10px; }}
+            #liveWatchButton:hover {{ color: {t["ink"]}; background: {t["hover"]}; border-color: {t["active_border"]}; }}
+        """
+
+    def apply_theme(self, theme: str, accent: str = ""):
+        self.theme_name = "light" if theme == "light" else "dark"
+        self.accent = accent
+        t = resolve_menu_theme(self.theme_name, accent=self.accent)
+        self.card.set_theme(self.theme_name, t["accent"])
+        self.shadow.setColor(t["shadow"])
+        self.setStyleSheet(self._stylesheet(t))
+        self._bind_theme_signals()
+
+    def refresh_theme(self):
+        self.apply_theme(self.owner.current_theme(), self.owner.current_accent())
+
+    def set_always_on_top(self, on_top: bool):
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(on_top))
+        if self.isVisible():
+            self.show()
+
+    def _cycle_pace(self):
+        pace = self._state.get("pace", "normal")
+        self.pace_cycled.emit({"quiet": "normal", "normal": "lively", "lively": "quiet"}.get(pace, "normal"))
+
+    def _menu_stylesheet(self, t):
+        return f"""
+            QMenu {{ background: {t["card"]}; color: {t["ink"]}; border: 1px solid {t["active_border"]}; border-radius: 10px; padding: 4px; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 11.5px; }}
+            QMenu::item {{ padding: 5px 12px; border-radius: 6px; }}
+            QMenu::item:selected {{ background: {t["hover"]}; color: {t["ink"]}; }}
+            QMenu::item:disabled {{ color: {t["muted"]}; }}
+            QMenu::separator {{ height: 1px; background: {t["divider"]}; margin: 4px 8px; }}
+        """
+
+    def _show_target_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet(self._menu_stylesheet(resolve_menu_theme(self.theme_name, accent=self.accent)))
+        state = self._state
+        action = menu.addAction("全屏陪看（自动跟随）")
+        action.setCheckable(True)
+        action.setChecked(state.get("scope", "screen") == "screen")
+        action.triggered.connect(lambda: self.owner.unlock_live_watch_window())
+        menu.addSeparator()
+        windows = self.owner.list_watchable_windows()
+        if not windows:
+            disabled = menu.addAction("未检测到可锁定窗口")
+            disabled.setEnabled(False)
+        for item in windows:
+            action = menu.addAction(item.get("display_label") or item.get("title") or "未命名窗口")
+            action.setCheckable(True)
+            action.setChecked(int(item.get("hwnd", 0)) == int(state.get("locked_hwnd", 0) or 0))
+            action.triggered.connect(
+                lambda _checked=False, item=item: self.owner.lock_live_watch_window(
+                    int(item.get("hwnd", 0)), item.get("title", ""), item.get("process_name", "")
+                )
+            )
+        menu.exec(self.mapToGlobal(self.target_btn.geometry().bottomLeft()))
+
+    def update_state(self, state: dict):
+        self._state = dict(state or {})
+        if not self._state.get("active"):
+            self.hide()
+            return
+        paused = bool(self._state.get("paused") or self._state.get("privacy_paused")
+                      or self._state.get("window_missing"))
+        status = "隐私回避中" if self._state.get("privacy_paused") else (
+            "窗口已最小化" if self._state.get("window_missing") else (
+                "已暂停" if self._state.get("paused") else "陪看中"
+            )
+        )
+        if not paused:
+            if self._state.get("scope", "screen") == "screen":
+                target_label = "全屏"
+                full_target = "整个屏幕"
+            else:
+                full_target = str(self._state.get("locked_title") or self._state.get("locked_process") or "锁窗")
+                target_label = full_target[:12] + ("…" if len(full_target) > 12 else "")
+            status += f" · {target_label}"
+            self.status_label.setToolTip(f"实时陪看中：{full_target}")
+        else:
+            self.status_label.setToolTip(status)
+        self.status_label.setText(status)
+        self.dot.setStyleSheet(f"background: {'#f4c56d' if paused else resolve_menu_theme(self.theme_name, accent=self.accent)['accent']}; border-radius: 4px;")
+        frames = int(self._state.get("buffered_frames", 0) or 0)
+        span = int(round(float(self._state.get("span_seconds", 0) or 0)))
+        self.buffer_label.setText(f"{frames}帧·{span}s")
+        self.buffer_label.setVisible(frames > 0)
+        self.pause_btn.setText("继续" if self._state.get("paused") else "暂停")
+        self.pace_btn.setText({"quiet": "安静", "normal": "正常", "lively": "活泼"}.get(self._state.get("pace"), "正常"))
+        self.target_btn.setText("全屏" if self._state.get("scope", "screen") == "screen" else "锁窗")
+        self.adjustSize()
+        self.reposition()
+        self.show()
+
+    def reposition(self):
+        screen = QApplication.screenAt(self.owner.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        owner_geo = self.owner.frameGeometry()
+        x = owner_geo.center().x() - self.width() // 2
+        y = owner_geo.bottom() + 6
+        if y + self.height() > geo.bottom():
+            y = owner_geo.top() - self.height() - 6
+        self.move(max(geo.left(), min(x, geo.right() - self.width() + 1)),
+                  max(geo.top(), min(y, geo.bottom() - self.height() + 1)))
+
+
 class FireflyDesktopMenu(QWidget):
     """Floating themed quick-action card for the Live2D desktop companion."""
 
@@ -390,6 +626,25 @@ class FireflyDesktopMenu(QWidget):
         companion_row.addWidget(look_btn, 1)
         companion_row.addWidget(self.companion_btn, 1)
         layout.addLayout(companion_row)
+
+        live_watch_row = QHBoxLayout()
+        live_watch_row.setContentsMargins(0, 0, 0, 0)
+        live_watch_row.setSpacing(6)
+        self.live_watch_btn = QPushButton("实时陪看", card)
+        self.live_watch_btn.setObjectName("menuChip")
+        self.live_watch_btn.setFixedHeight(28)
+        self.live_watch_btn.setToolTip("开启或结束多帧实时陪看（理解画面前后变化）")
+        self.live_watch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.live_watch_btn.clicked.connect(self._toggle_live_watch)
+        self.lock_window_btn = QPushButton("锁窗陪看", card)
+        self.lock_window_btn.setObjectName("menuSmallBtn")
+        self.lock_window_btn.setFixedHeight(28)
+        self.lock_window_btn.setToolTip("锁定单个游戏/视频/IDE窗口实时陪看，自动隔离其他隐私窗口")
+        self.lock_window_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lock_window_btn.clicked.connect(lambda: self._show_window_picker(self.lock_window_btn))
+        live_watch_row.addWidget(self.live_watch_btn, 1)
+        live_watch_row.addWidget(self.lock_window_btn, 1)
+        layout.addLayout(live_watch_row)
 
         for title, items, columns in (("表情", MOOD_ITEMS, 4), ("动作", ACTION_ITEMS, 2)):
             section_layout = QVBoxLayout()
@@ -508,12 +763,21 @@ class FireflyDesktopMenu(QWidget):
         self.top_btn.setProperty("active", bool(self.owner.always_on_top))
         self.top_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.top_btn.clicked.connect(self._toggle_on_top)
+        voice_on = getattr(self.owner, "is_voice_enabled", lambda: False)()
+        self.voice_btn = QPushButton("语音", card)
+        self.voice_btn.setObjectName("menuChip")
+        self.voice_btn.setFixedHeight(26)
+        self.voice_btn.setProperty("active", bool(voice_on))
+        self.voice_btn.setToolTip("开启或静音流萤语音播报")
+        self.voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_btn.clicked.connect(self._toggle_voice)
         reset_btn = QPushButton("归位", card)
         reset_btn.setObjectName("menuSmallBtn")
         reset_btn.setFixedHeight(26)
         reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_btn.clicked.connect(self._reset_position)
         quick_row.addWidget(self.top_btn, 1)
+        quick_row.addWidget(self.voice_btn, 1)
         quick_row.addWidget(reset_btn, 1)
         layout.addLayout(quick_row)
 
@@ -556,6 +820,7 @@ class FireflyDesktopMenu(QWidget):
                 btn.setFixedHeight(26)
                 btn.setProperty("active", mood == self.owner.current_mood)
                 btn.setEnabled(self.owner.ready)
+                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.clicked.connect(lambda _checked=False, value=mood: self._pick_mood(value))
                 self.mood_buttons[mood] = btn
@@ -616,15 +881,21 @@ class FireflyDesktopMenu(QWidget):
     def _poll_mood(self):
         if hasattr(self.owner, "request_mood_sync"):
             self.owner.request_mood_sync()
+        ready = bool(getattr(self.owner, "ready", False))
+        for btn in self.mood_buttons.values():
+            if btn.isEnabled() != ready:
+                btn.setEnabled(ready)
 
     def sync_mood(self, mood: str):
-        if not isinstance(mood, str) or not mood or mood == self._active_mood:
+        if not isinstance(mood, str) or not mood:
             return
         self._active_mood = mood
         self.status_label.setText(self._mood_label(mood))
         for key, btn in self.mood_buttons.items():
-            btn.setProperty("active", key == mood)
-            self._refresh_style(btn)
+            desired = key == mood
+            if bool(btn.property("active")) != desired and not btn.isDown():
+                btn.setProperty("active", desired)
+                self._refresh_style(btn)
 
     def _pick_mood(self, mood: str):
         self.owner.set_mood(mood)
@@ -684,6 +955,47 @@ class FireflyDesktopMenu(QWidget):
         enabled = self.owner.toggle_screen_companion()
         self.companion_btn.setProperty("active", enabled)
         self._refresh_style(self.companion_btn)
+
+    def _toggle_live_watch(self):
+        self.sync_live_watch(self.owner.toggle_live_watch())
+
+    def sync_live_watch(self, active: bool):
+        self.live_watch_btn.setProperty("active", bool(active))
+        self._refresh_style(self.live_watch_btn)
+
+    def _toggle_voice(self):
+        toggle = getattr(self.owner, "toggle_voice_enabled", None)
+        if callable(toggle):
+            self.sync_voice(toggle())
+
+    def sync_voice(self, enabled: bool):
+        self.voice_btn.setProperty("active", bool(enabled))
+        self._refresh_style(self.voice_btn)
+
+    def _show_window_picker(self, button):
+        menu = QMenu(self)
+        t = resolve_menu_theme(self.theme_name, accent=self.accent)
+        menu.setStyleSheet(f"""
+            QMenu {{ background: {t["card"]}; color: {t["ink"]}; border: 1px solid {t["active_border"]}; border-radius: 10px; padding: 4px; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-size: 11.5px; }}
+            QMenu::item {{ padding: 5px 12px; border-radius: 6px; }}
+            QMenu::item:selected {{ background: {t["hover"]}; color: {t["ink"]}; }}
+            QMenu::item:disabled {{ color: {t["muted"]}; }}
+        """)
+        windows = self.owner.list_watchable_windows()
+        if not windows:
+            action = menu.addAction("未检测到可锁定窗口")
+            action.setEnabled(False)
+        for item in windows:
+            action = menu.addAction(item.get("display_label") or item.get("title") or "未命名窗口")
+            action.triggered.connect(
+                lambda _checked=False, item=item: (
+                    self.owner.lock_live_watch_window(
+                        int(item.get("hwnd", 0)), item.get("title", ""), item.get("process_name", "")
+                    ),
+                    self.close(),
+                )
+            )
+        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
 
     def _reset_position(self):
         self.owner.reset_position()
@@ -872,6 +1184,7 @@ class FireflySpeechBubble(QWidget):
         self._editing = False
         self._engaged = False
         self._hovered = False
+        self._voice_holding = False
         self._duration_ms = 10000
         self._theme_source = None
         self._fade_animation = None
@@ -907,6 +1220,9 @@ class FireflySpeechBubble(QWidget):
         self.dot.setFixedSize(20, 20)
         self.title = QLabel("流萤", self.card)
         self.title.setObjectName("bubbleTitle")
+        self.live_badge = QLabel("LIVE", self.card)
+        self.live_badge.setObjectName("bubbleLiveBadge")
+        self.live_badge.setVisible(False)
         self.topic_label = QLabel("", self.card)
         self.topic_label.setObjectName("bubbleTopic")
         self.topic_label.setVisible(False)
@@ -918,6 +1234,7 @@ class FireflySpeechBubble(QWidget):
         self.close_btn.clicked.connect(self.hide)
         head.addWidget(self.dot)
         head.addWidget(self.title)
+        head.addWidget(self.live_badge)
         head.addWidget(self.topic_label)
         head.addStretch(1)
         head.addWidget(self.close_btn)
@@ -1030,6 +1347,7 @@ class FireflySpeechBubble(QWidget):
             #speechBubbleCard {{ background: transparent; border: none; font-family: "Microsoft YaHei UI", "Segoe UI Variable Text", "Segoe UI", sans-serif; }}
             #bubbleAvatar {{ background: transparent; }}
             #bubbleTitle {{ color: {t["ink"]}; font-size: 12.5px; font-weight: 600; }}
+            #bubbleLiveBadge {{ color: {t["accent"]}; background: {_rgba(t["accent"], 0.10)}; border: 1px solid {_rgba(t["accent"], 0.25)}; border-radius: 7px; padding: 1px 5px; font-size: 9.5px; font-weight: 700; }}
             #bubbleTopic {{ color: {t["ink_secondary"]}; background: {_rgba(t["accent"], 0.07 if theme != "light" else 0.06)}; border: 1px solid {_rgba(t["accent"], 0.20 if theme != "light" else 0.16)}; border-radius: 9px; padding: 2px 8px; font-size: 10.5px; }}
             #bubbleClose {{ color: {t["muted"]}; background: transparent; border: none; border-radius: 11px; font-size: 15px; padding: 0; }}
             #bubbleClose:hover {{ color: {t["ink"]}; background: {t["hover"]}; }}
@@ -1069,12 +1387,13 @@ class FireflySpeechBubble(QWidget):
 
     def show_message(self, message: str, *, topic: str = "", interactive: bool = True,
                      duration_ms: int = 10000, quick_replies: list[str] | None = None,
-                     user_echo: str = ""):
+                     user_echo: str = "", live_watch: bool = False):
         was_visible = self.isVisible()
         if self._fade_animation is not None:
             self._fade_animation.stop()
         self._message = message
         self._topic = topic
+        self.set_live_badge(live_watch)
         self._interactive = interactive
         self._duration_ms = max(2000, int(duration_ms))
         self._set_engaged(interactive)
@@ -1109,10 +1428,24 @@ class FireflySpeechBubble(QWidget):
             self._fade_animation.setEndValue(1.0)
             self._fade_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._fade_animation.start()
-        if interactive:
-            self._dismiss_timer.start(self._duration_ms)
+        if self._voice_holding:
+            self._dismiss_timer.stop()
         else:
             self._dismiss_timer.start(self._duration_ms)
+
+    def set_live_badge(self, visible: bool, label: str = "LIVE"):
+        self.live_badge.setText(label)
+        self.live_badge.setVisible(bool(visible))
+
+    def open_live_ask(self, *, locked_label: str = ""):
+        self.show_message(
+            self._message or "我在看着呢，想聊刚才哪一幕？",
+            topic=locked_label, interactive=True, duration_ms=60000,
+            quick_replies=["刚才发生了什么", "刚才那下怎么样", "帮我总结一下"],
+            live_watch=True,
+        )
+        self.reply_input.setPlaceholderText("问问流萤刚才发生了什么…")
+        self._begin_editing(activate=True)
 
     def _render_quick_replies(self, card_width: int | None = None):
         while self.quick_reply_layout.count():
@@ -1178,7 +1511,7 @@ class FireflySpeechBubble(QWidget):
         self._editing = False
         self._apply_window_flags(self.owner.always_on_top, accepts_focus=False)
         self._set_engaged(self._hovered or self._waiting)
-        if self.isVisible() and not self._waiting and not self._hovered:
+        if self.isVisible() and not self._waiting and not self._hovered and not self._voice_holding:
             self._dismiss_timer.start(self._duration_ms)
 
     def _submit_input(self):
@@ -1367,8 +1700,26 @@ class FireflySpeechBubble(QWidget):
             and not self._editing and not self.reply_input.hasFocus()
         ):
             self._set_engaged(False)
-            self._dismiss_timer.start(self._duration_ms)
+            if not self._voice_holding:
+                self._dismiss_timer.start(self._duration_ms)
         super().leaveEvent(event)
+
+    def set_voice_hold(self, holding: bool):
+        next_holding = bool(holding)
+        if next_holding == self._voice_holding:
+            return
+        self._voice_holding = next_holding
+        if next_holding:
+            self._dismiss_timer.stop()
+        elif (
+            self.isVisible()
+            and not self._waiting
+            and not self._hovered
+            and not self._editing
+            and not self.reply_input.hasFocus()
+        ):
+            tail_ms = max(4000, min(self._duration_ms, 8000))
+            self._dismiss_timer.start(tail_ms)
 
     def _on_reply(self):
         msg, topic = self._message, self._topic
@@ -1407,8 +1758,10 @@ class FireflySpeechBubble(QWidget):
         if not self._waiting:
             companion = getattr(self.owner, "screen_companion", None)
             session = getattr(companion, "session", None)
-            if session is not None and getattr(session, "jpeg_bytes", b""):
+            if session is not None:
                 session.jpeg_bytes = b""
+                if hasattr(session, "frame_jpegs"):
+                    session.frame_jpegs = []
         super().hideEvent(event)
 
 
@@ -1485,6 +1838,8 @@ class Live2DWindow(QWidget):
         self.conversation_window = None
         self.desktop_menu = None
         self.speech_bubble: FireflySpeechBubble | None = None
+        self.live_watch_bar: FireflyLiveWatchBar | None = None
+        self._notifying_live_watch = False
         self.screen_companion: ScreenCompanionController | None = None
         self.companion_bubble_duration_ms = 11000
         self.restart_requested = False
@@ -1549,6 +1904,8 @@ class Live2DWindow(QWidget):
             self.screen_companion.bubbleReplyStarted.connect(self._on_bubble_reply_started)
             self.screen_companion.bubbleReplyStatus.connect(self._on_bubble_reply_status)
             self.screen_companion.bubbleReplyFailed.connect(self._on_bubble_reply_failed)
+            if hasattr(self.screen_companion, "liveWatchStateChanged"):
+                self.screen_companion.liveWatchStateChanged.connect(self._on_live_watch_state_changed)
 
     def _on_companion_memory_updated(self, _kind: str):
         conv = self.conversation_window
@@ -1631,15 +1988,86 @@ class Live2DWindow(QWidget):
         self._mood_sync_generation = getattr(self, "_mood_sync_generation", 0) + 1
         self.current_mood = mood
         self._schedule_mood_reset(mood)
+        if getattr(self, "_drag_optimizing", False) and not getattr(self, "_system_move_active", False):
+            end_opt = getattr(self, "_end_drag_optimization", None)
+            if end_opt is not None:
+                end_opt()
+        view = getattr(self, "view", None)
+        if (view is not None and hasattr(view, "updatesEnabled")
+                and not view.updatesEnabled() and not getattr(self, "_system_move_active", False)
+                and hasattr(view, "setUpdatesEnabled")):
+            view.setUpdatesEnabled(True)
+        if not getattr(self, "ready", False):
+            self._pending_mood = mood
         self.command("setMood", mood)
-        if self.desktop_menu is not None:
+        if view is not None and callable(getattr(view, "update", None)):
+            view.update()
+        menu = getattr(self, "desktop_menu", None)
+        if menu is not None:
             try:
-                self.desktop_menu.sync_mood(mood)
+                menu.sync_mood(mood)
             except RuntimeError:
                 pass
 
     def set_lip_sync_level(self, level: float):
         self.command("setLipSyncLevel", level)
+
+    def apply_voice_lip_sync(self, level: float):
+        if not getattr(self, "ready", False) or not self.isVisible() or getattr(self, "_render_paused", False):
+            return
+        self.set_lip_sync_level(level)
+
+    def is_voice_enabled(self) -> bool:
+        conv = getattr(self, "conversation_window", None)
+        vc = getattr(conv, "voice_controller", None)
+        return bool(vc is not None and vc.is_enabled())
+
+    def toggle_voice_enabled(self) -> bool:
+        conv = getattr(self, "conversation_window", None)
+        vc = getattr(conv, "voice_controller", None)
+        if vc is None:
+            return False
+        return bool(vc.toggle_enabled())
+
+    def _speak_companion(
+        self,
+        message: str,
+        *,
+        mood: str = "",
+        source_id: str = "companion",
+        on_ready=None,
+    ) -> bool:
+        conv = getattr(self, "conversation_window", None)
+        vc = getattr(conv, "voice_controller", None)
+        if vc is not None and message:
+            return bool(vc.speak_companion(message, mood=mood, source_id=source_id, on_ready=on_ready))
+        return False
+
+    def on_voice_state_changed(self, raw: str):
+        try:
+            state = json.loads(raw) if isinstance(raw, str) else {}
+        except ValueError:
+            return
+        if not isinstance(state, dict):
+            return
+        source_id = str(state.get("source_id") or "")
+        is_companion = source_id.startswith("companion")
+        is_loading_prompt = source_id == "companion:loading"
+        holding = bool(state.get("active")) and is_companion
+        speaking_now = bool(state.get("speaking")) and is_companion and not is_loading_prompt
+        was_speaking = bool(getattr(self, "_companion_voice_speaking", False))
+        self._companion_voice_speaking = speaking_now
+
+        bubble = getattr(self, "speech_bubble", None)
+        if bubble is not None and hasattr(bubble, "set_voice_hold"):
+            bubble.set_voice_hold(holding)
+
+        companion = getattr(self, "screen_companion", None)
+        if companion is not None:
+            if hasattr(companion, "set_voice_busy"):
+                companion.set_voice_busy(holding and not is_loading_prompt)
+            if speaking_now and not was_speaking and hasattr(companion, "mark_voice_playback_started"):
+                companion.mark_voice_playback_started()
 
     def read_state(self):
         self.view.page().runJavaScript("JSON.stringify(window.fireAgentLive2DState || {})", self.accept_state)
@@ -1663,7 +2091,11 @@ class Live2DWindow(QWidget):
             return
         if not self.ready:
             self.ready = True
+            pending = getattr(self, "_pending_mood", None)
+            self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
+            if pending:
+                self.set_mood(pending)
             print(f"Live2D ready: {self.state.get('modelName')}", flush=True)
         if self.check:
             if not self.verifying:
@@ -1699,6 +2131,9 @@ class Live2DWindow(QWidget):
         if update_mirror is not None:
             update_mirror()
         self._schedule_bubble_reposition(immediate=True)
+        reposition_bar = getattr(self, "_reposition_live_watch_bar", None)
+        if reposition_bar is not None:
+            reposition_bar()
         super().resizeEvent(event)
 
     def moveEvent(self, event):
@@ -1706,6 +2141,7 @@ class Live2DWindow(QWidget):
         if update_mirror is not None:
             update_mirror()
         self._schedule_bubble_reposition(immediate=False)
+        self._reposition_live_watch_bar()
         if not self.check and self.isVisible():
             self._position_save_timer.start()
         super().moveEvent(event)
@@ -1852,6 +2288,14 @@ class Live2DWindow(QWidget):
             return
         self._last_bubble_reposition_at = time.monotonic()
         bubble.reposition()
+        reposition_bar = getattr(self, "_reposition_live_watch_bar", None)
+        if reposition_bar is not None:
+            reposition_bar()
+
+    def _reposition_live_watch_bar(self):
+        bar = getattr(self, "live_watch_bar", None)
+        if bar is not None and bar.isVisible():
+            bar.reposition()
 
     def _clear_drag_state(self):
         self.tap_timer.stop()
@@ -1904,6 +2348,11 @@ class Live2DWindow(QWidget):
             self._cancel_pending_focus()
             self.tap_timer.stop()
             self.pending_tap = None
+            if (getattr(self, "_drag_optimizing", False)
+                    or getattr(self, "_system_move_active", False)
+                    or getattr(self, "_system_move_pending", False)):
+                self._system_move_active = False
+                self._end_drag_optimization()
             self.show_menu(event.globalPosition().toPoint())
 
     def mouseMoveEvent(self, event):
@@ -1983,6 +2432,7 @@ class Live2DWindow(QWidget):
 
     def set_width(self, width: int):
         self.resize(width, round(width * 0.7))
+        self._reposition_live_watch_bar()
         if not self.check:
             self.settings.setValue("width", width)
             self.settings.sync()
@@ -2047,6 +2497,8 @@ class Live2DWindow(QWidget):
             self.show()
         if self.speech_bubble is not None:
             self.speech_bubble.set_always_on_top(enabled)
+        if self.live_watch_bar is not None:
+            self.live_watch_bar.set_always_on_top(enabled)
         self.settings.setValue("always_on_top", enabled)
         self.settings.sync()
 
@@ -2113,7 +2565,7 @@ class Live2DWindow(QWidget):
         self.companion_bubble_duration_ms = max(4000, min(60000, bubble_duration * 1000))
         if self.screen_companion is None:
             return
-        self.screen_companion.configure(
+        config = dict(
             enabled=bool(prefs.get("screen_companion_enabled", False)),
             mode=str(prefs.get("screen_companion_mode", "smart")),
             interval_seconds=int(prefs.get("screen_companion_interval", 90)),
@@ -2124,7 +2576,92 @@ class Live2DWindow(QWidget):
             skip_fullscreen=bool(prefs.get("screen_companion_skip_fullscreen", True)),
             ignore_keywords=str(prefs.get("screen_companion_ignore", "")),
             memory_mode=str(prefs.get("screen_companion_memory_mode", "replies_and_habits")),
+            live_watch_pace=str(prefs.get("live_watch_pace", "normal")),
+            live_watch_allow_fullscreen=bool(prefs.get("live_watch_allow_fullscreen", True)),
+            live_watch_max_frames=int(prefs.get("live_watch_max_frames", 4)),
+            live_watch_buffer_seconds=int(prefs.get("live_watch_buffer_seconds", 45)),
         )
+        try:
+            self.screen_companion.configure(**config)
+        except TypeError:
+            for key in ("live_watch_pace", "live_watch_allow_fullscreen",
+                        "live_watch_max_frames", "live_watch_buffer_seconds"):
+                config.pop(key, None)
+            self.screen_companion.configure(**config)
+
+    def live_watch_state(self) -> dict:
+        companion = self.screen_companion
+        getter = getattr(companion, "live_watch_state", None)
+        return getter() if callable(getter) else {}
+
+    def is_live_watch_active(self) -> bool:
+        companion = self.screen_companion
+        getter = getattr(companion, "is_live_watch_active", None)
+        return bool(getter()) if callable(getter) else False
+
+    def start_live_watch(self, *, pace=None, scope=None, locked_hwnd: int = 0,
+                         locked_title: str = "", locked_process: str = "",
+                         allow_fullscreen=None) -> bool:
+        method = getattr(self.screen_companion, "start_live_watch", None)
+        return bool(method(pace=pace, scope=scope, locked_hwnd=locked_hwnd,
+                           locked_title=locked_title, locked_process=locked_process,
+                           allow_fullscreen=allow_fullscreen)) if callable(method) else False
+
+    def stop_live_watch(self) -> bool:
+        method = getattr(self.screen_companion, "stop_live_watch", None)
+        return bool(method()) if callable(method) else False
+
+    def toggle_live_watch(self) -> bool:
+        method = getattr(self.screen_companion, "toggle_live_watch", None)
+        return bool(method()) if callable(method) else False
+
+    def set_live_watch_paused(self, paused: bool) -> bool:
+        method = getattr(self.screen_companion, "set_live_watch_paused", None)
+        return bool(method(bool(paused))) if callable(method) else False
+
+    def set_live_watch_pace(self, pace: str) -> str:
+        method = getattr(self.screen_companion, "set_live_watch_pace", None)
+        return str(method(pace)) if callable(method) else pace
+
+    def lock_live_watch_window(self, hwnd: int, title: str = "", process_name: str = "") -> bool:
+        method = getattr(self.screen_companion, "lock_live_watch_window", None)
+        return bool(method(hwnd, title, process_name)) if callable(method) else False
+
+    def unlock_live_watch_window(self) -> bool:
+        method = getattr(self.screen_companion, "unlock_live_watch_window", None)
+        return bool(method()) if callable(method) else False
+
+    def list_watchable_windows(self) -> list[dict]:
+        method = getattr(self.screen_companion, "list_watchable_windows", None)
+        return method() if callable(method) else []
+
+    def ask_live_watch_recent(self, user_text: str = "") -> bool:
+        method = getattr(self.screen_companion, "ask_about_recent", None)
+        return bool(method(user_text or "刚才发生了什么？")) if callable(method) else False
+
+    def _on_live_watch_state_changed(self, state: dict):
+        state = state if isinstance(state, dict) else {}
+        if state.get("active"):
+            if self.live_watch_bar is None:
+                self.live_watch_bar = FireflyLiveWatchBar(self, self.current_theme(), self.current_accent())
+                self.live_watch_bar.pause_toggled.connect(self.set_live_watch_paused)
+                self.live_watch_bar.pace_cycled.connect(self.set_live_watch_pace)
+                self.live_watch_bar.ask_requested.connect(self._open_live_watch_ask)
+                self.live_watch_bar.stop_requested.connect(self.stop_live_watch)
+            self.live_watch_bar.update_state(state)
+        elif self.live_watch_bar is not None:
+            self.live_watch_bar.update_state(state)
+        if self.desktop_menu is not None:
+            self.desktop_menu.sync_live_watch(bool(state.get("active")))
+        if self.conversation_window is not None and not self._notifying_live_watch:
+            prefs = getattr(self.conversation_window, "preferences", None)
+            notify = getattr(prefs, "notify_live_watch_changed", None)
+            if callable(notify):
+                self._notifying_live_watch = True
+                try:
+                    notify(state)
+                finally:
+                    self._notifying_live_watch = False
 
     def is_screen_companion_active(self) -> bool:
         return bool(
@@ -2179,18 +2716,44 @@ class Live2DWindow(QWidget):
 
     def show_speech_bubble(self, message: str, *, mood: str = "", topic: str = "",
                            interactive: bool = True, duration_ms: int = 10000,
-                           quick_replies: list[str] | None = None, user_echo: str = ""):
-        if mood and self.ready:
-            self.set_mood(mood)
+                           quick_replies: list[str] | None = None, user_echo: str = "",
+                           live_watch: bool | None = None, speak: bool = True,
+                           sync_with_voice: bool = True, voice_source_id: str = "companion"):
+        def _present():
+            if mood and self.ready:
+                self.set_mood(mood)
+            if self.speech_bubble is None:
+                self.speech_bubble = FireflySpeechBubble(self)
+                self.speech_bubble.reply_requested.connect(self._continue_in_chat)
+                self.speech_bubble.quick_reply_submitted.connect(self._send_bubble_reply)
+                self.speech_bubble.snooze_requested.connect(self.snooze_screen_companion)
+            show_live = self.is_live_watch_active() if live_watch is None else bool(live_watch)
+            self.speech_bubble.show_message(
+                message, topic=topic, interactive=interactive, duration_ms=duration_ms,
+                quick_replies=quick_replies, user_echo=user_echo, live_watch=show_live,
+            )
+
+        if (
+            speak
+            and sync_with_voice
+            and self._speak_companion(message, mood=mood, source_id=voice_source_id, on_ready=_present)
+        ):
+            return
+        _present()
+        if speak and not sync_with_voice:
+            self._speak_companion(message, mood=mood, source_id=voice_source_id)
+
+    def _open_live_watch_ask(self):
         if self.speech_bubble is None:
             self.speech_bubble = FireflySpeechBubble(self)
             self.speech_bubble.reply_requested.connect(self._continue_in_chat)
             self.speech_bubble.quick_reply_submitted.connect(self._send_bubble_reply)
             self.speech_bubble.snooze_requested.connect(self.snooze_screen_companion)
-        self.speech_bubble.show_message(
-            message, topic=topic, interactive=interactive, duration_ms=duration_ms,
-            quick_replies=quick_replies, user_echo=user_echo,
-        )
+        state = self.live_watch_state()
+        locked_label = ""
+        if isinstance(state, dict) and state.get("scope") == "window":
+            locked_label = str(state.get("locked_title") or state.get("locked_process") or "")
+        self.speech_bubble.open_live_ask(locked_label=locked_label)
 
     def _on_companion_interaction(self, message: str, mood: str, topic: str):
         quick_replies = (
@@ -2205,13 +2768,27 @@ class Live2DWindow(QWidget):
 
     def _on_bubble_reply_ready(self, result: dict):
         if self.speech_bubble is not None and self.speech_bubble.isVisible():
-            self.speech_bubble.update_reply(
-                result.get("message", ""), mood=result.get("mood", ""),
-                quick_replies=result.get("quick_replies") or [],
-                user_echo=result.get("user_echo", ""),
-            )
+            msg = str(result.get("message") or "")
+            mood = str(result.get("mood") or "")
+            quick_replies = result.get("quick_replies") or []
+            user_echo = result.get("user_echo", "")
+
+            def _apply_reply():
+                if self.speech_bubble is not None and self.speech_bubble.isVisible():
+                    self.speech_bubble.update_reply(
+                        msg, mood=mood,
+                        quick_replies=quick_replies,
+                        user_echo=user_echo,
+                    )
+
+            if not self._speak_companion(msg, mood=mood, on_ready=_apply_reply):
+                _apply_reply()
 
     def _send_bubble_reply(self, text: str):
+        if self.is_live_watch_active() and self.ask_live_watch_recent(text):
+            if self.speech_bubble is not None:
+                self.speech_bubble.set_waiting(True)
+            return
         if self.screen_companion is None or not self.screen_companion.send_bubble_reply(text):
             if self.speech_bubble is not None:
                 self.speech_bubble.set_waiting(False)
@@ -2246,21 +2823,34 @@ class Live2DWindow(QWidget):
             self.speech_bubble.set_status(message, user_echo=user_text)
 
     def _on_companion_loading(self):
-        self.show_speech_bubble("我先瞄一眼屏幕…", mood="watch", interactive=False, duration_ms=30000)
+        self.show_speech_bubble(
+            "我先瞄一眼屏幕…",
+            mood="watch",
+            interactive=False,
+            duration_ms=30000,
+            voice_source_id="companion:loading",
+        )
 
     def _on_companion_notice(self, message: str):
-        self.show_speech_bubble(message, mood="thinking", interactive=False, duration_ms=4200)
+        self.show_speech_bubble(message, mood="thinking", interactive=False, duration_ms=4200, speak=False)
 
     def _continue_in_chat(self, message: str, topic: str):
         conv = self.conversation_window
         if conv is not None and hasattr(conv, "bridge"):
             session = self.screen_companion.session if self.screen_companion is not None else None
-            conv.bridge.continue_from_desktop_companion(
-                message, topic,
+            kwargs = dict(
                 observation=getattr(session, "observation", ""),
                 window_title=getattr(session, "window_title", ""),
                 turns=getattr(session, "turns", None),
             )
+            storyline_context = getattr(session, "storyline_context", "")
+            if storyline_context:
+                kwargs["storyline_context"] = storyline_context
+            try:
+                conv.bridge.continue_from_desktop_companion(message, topic, **kwargs)
+            except TypeError:
+                kwargs.pop("storyline_context", None)
+                conv.bridge.continue_from_desktop_companion(message, topic, **kwargs)
             conv.reveal()
         else:
             self.conversation_requested.emit()
@@ -2269,6 +2859,7 @@ class Live2DWindow(QWidget):
         screen = QApplication.primaryScreen().availableGeometry()
         self.move(screen.right() - self.width() - 35, screen.bottom() - self.height() - 35)
         self._update_auto_mirror(use_hysteresis=False)
+        self._reposition_live_watch_bar()
         self.settings.setValue("position", self.pos())
         self.settings.sync()
 
@@ -2290,6 +2881,8 @@ class Live2DWindow(QWidget):
             prefs.sync()
             if self.speech_bubble is not None:
                 self.speech_bubble.refresh_theme()
+            if self.live_watch_bar is not None:
+                self.live_watch_bar.refresh_theme()
         return self.current_theme()
 
     def current_accent(self) -> str:
@@ -2342,6 +2935,8 @@ class Live2DWindow(QWidget):
         menu = FireflyDesktopMenu(self, theme=self.current_theme(), accent=self.current_accent())
         menu.destroyed.connect(lambda *_: setattr(self, "desktop_menu", None) if self.desktop_menu is menu else None)
         self.desktop_menu = menu
+        menu.sync_live_watch(self.is_live_watch_active())
+        menu.sync_voice(self.is_voice_enabled())
         menu.popup_at(position)
         self.request_mood_sync()
 
@@ -2381,6 +2976,9 @@ class Live2DWindow(QWidget):
             if self.speech_bubble is not None:
                 self.speech_bubble.close()
                 self.speech_bubble = None
+            if self.live_watch_bar is not None:
+                self.live_watch_bar.close()
+                self.live_watch_bar = None
             self.poll.stop()
             self.deadline.stop()
             self._system_move_active = False
@@ -2488,6 +3086,8 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
                 window.conversation_window = conv
                 window.conversation_requested.connect(conv.reveal)
                 conv.bridge.mood.connect(window.set_mood)
+                conv.voice_controller.lipSyncLevelChanged.connect(window.apply_voice_lip_sync)
+                conv.voice_controller.stateChanged.connect(window.on_voice_state_changed)
                 conv.preferences.screenCompanionChanged.connect(
                     lambda raw: window.configure_screen_companion(json.loads(raw))
                 )
@@ -2512,6 +3112,8 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
                     window.screen_companion.stop()
                 if window.speech_bubble is not None:
                     window.speech_bubble.close()
+                if window.live_watch_bar is not None:
+                    window.live_watch_bar.close()
                 window.poll.stop()
                 window.deadline.stop()
                 window.tap_timer.stop()

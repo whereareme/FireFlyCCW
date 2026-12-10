@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="novel.css">
   <link rel="stylesheet" href="code.css">
   <link rel="stylesheet" href="emoji-picker.css">
+  <link rel="stylesheet" href="voice.css">
   <script defer src="qrc:///qtwebchannel/qwebchannel.js"></script>
   <script defer src="ui-controls.js"></script>
   <script defer src="model-picker.js"></script>
@@ -29,6 +30,7 @@
   <script defer src="novel.js"></script>
   <script defer src="turn-nav.js"></script>
   <script defer src="emoji-picker.js"></script>
+  <script defer src="voice.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body data-app-mode="chat">
@@ -835,6 +837,10 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.5"/><path d="M5.5 19a6.5 6.5 0 0 1 13 0"/></svg>
             <span>桌面角色</span>
           </button>
+          <button type="button" data-settings-section="voice">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>
+            <span>语音合成</span>
+          </button>
           <button type="button" data-settings-section="storage">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H10l2 2h5.5A2.5 2.5 0 0 1 20 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5Z"/></svg>
             <span>数据与存储</span>
@@ -1411,6 +1417,448 @@
         <div><span class="preference-label">立即互动一次</span><p>也可以随时右键桌面上的流萤，点击「看看屏幕」。</p></div>
         <button type="button" id="avatar-screen-now" class="secondary-button">看看我在干嘛</button>
       </div>
+      <div class="settings-divider" aria-hidden="true"></div>
+      <section class="live-watch-section" aria-labelledby="avatar-live-watch-heading">
+        <div class="live-watch-section-title">
+          <div>
+            <h3 id="avatar-live-watch-heading">一起看（实时陪看）</h3>
+            <p>陪你一起看视频、番剧、直播、游戏或浏览网页；可读取现有长期记忆自然接梗，但本模式下产生的对话与画面绝不写入长期记忆。</p>
+          </div>
+        </div>
+        <article id="avatar-live-watch-card" class="live-watch-status-card" aria-live="polite">
+          <div class="live-watch-status">
+            <span id="avatar-live-watch-dot" class="live-watch-dot" aria-hidden="true"></span>
+            <span id="avatar-live-watch-status">未开启</span>
+          </div>
+          <div class="live-watch-status-actions">
+            <button type="button" id="avatar-live-watch-toggle" class="primary-button">开启实时陪看</button>
+            <button type="button" id="avatar-live-watch-pause" class="secondary-button" hidden>暂停</button>
+          </div>
+        </article>
+        <div class="preference-row live-watch-target-row">
+          <div>
+            <label for="avatar-live-watch-target">陪看目标（全屏 / 锁定单窗口）</label>
+            <p>可锁定游戏、视频或 IDE 窗口；锁定后切去聊天或密码软件不会打断陪看，也自动隔离隐私。</p>
+          </div>
+          <div class="live-watch-target-controls">
+            <select id="avatar-live-watch-target">
+              <option value="screen">整个屏幕（自动跟随当前窗口）</option>
+            </select>
+            <button type="button" id="avatar-live-watch-refresh-windows" class="secondary-button">刷新窗口</button>
+          </div>
+        </div>
+        <div class="preference-row">
+          <div><label for="avatar-live-watch-pace">陪看节奏</label></div>
+          <select id="avatar-live-watch-pace">
+            <option value="quiet">安静（变化大时轻声陪一句，最省 Token）</option>
+            <option value="normal">正常（推荐，兼顾剧情连贯与节奏）</option>
+            <option value="lively">活泼（高频捕捉精彩瞬间与吐槽）</option>
+          </select>
+        </div>
+        <div class="preference-row">
+          <div><label for="avatar-live-watch-fullscreen">允许全屏陪看</label><p>开启实时陪看时允许观看全屏游戏与全屏视频（普通自动巡屏仍受上方全屏免打扰控制）。</p></div>
+          <input id="avatar-live-watch-fullscreen" type="checkbox" role="switch" checked>
+        </div>
+        <div class="preference-row">
+          <div><label for="avatar-live-watch-max-frames">每次发送关键帧数</label><p>触发互动时按时间顺序发送多张关键帧，让流萤看懂前因后果；不支持多图的模型将自动拼为时间轴故事板。</p></div>
+          <div class="size-control">
+            <div class="size-control-head"><output id="avatar-live-watch-max-frames-value" for="avatar-live-watch-max-frames">4 帧</output></div>
+            <input id="avatar-live-watch-max-frames" type="range" min="2" max="6" step="1" value="4">
+          </div>
+        </div>
+        <div class="preference-row">
+          <div><label for="avatar-live-watch-buffer-seconds">本地画面回溯时长</label><p>仅在本地内存保存近期画面轨迹（采样不消耗 Token），隐私窗口出现时立即自动清空。</p></div>
+          <div class="size-control">
+            <div class="size-control-head"><output id="avatar-live-watch-buffer-seconds-value" for="avatar-live-watch-buffer-seconds">45 秒</output></div>
+            <input id="avatar-live-watch-buffer-seconds" type="range" min="15" max="120" step="5" value="45">
+          </div>
+        </div>
+      </section>
+    </section>
+    <section id="voice-settings" class="settings-panel" hidden>
+      <div class="voice-hero-row">
+        <div class="voice-hero-left">
+          <input id="voice-enabled" type="checkbox" role="switch" aria-label="启用流萤语音播报">
+          <div class="voice-hero-copy">
+            <div class="voice-hero-title">
+              <label for="voice-enabled">流萤语音播报</label>
+              <span id="voice-hero-pill" class="voice-pill">未启用</span>
+            </div>
+            <p class="voice-hero-sub">仅在聊天模式和桌面陪伴生效，写作与编程模式自动保持静音。</p>
+          </div>
+        </div>
+        <div class="voice-hero-actions">
+          <button type="button" id="voice-start-and-test" class="primary-button">试听声音</button>
+          <button type="button" id="voice-stop-test" class="secondary-button" hidden>停止</button>
+        </div>
+      </div>
+
+      <div class="voice-segmented" role="group" aria-label="语音引擎选择">
+        <button type="button" class="voice-provider-tab" data-voice-provider="local_gptsovits" aria-pressed="true">
+          <strong>本地 GPT-SoVITS</strong>
+          <span>离线免费 · 高还原</span>
+        </button>
+        <button type="button" class="voice-provider-tab" data-voice-provider="cloud_fish" aria-pressed="false">
+          <strong>Fish Audio</strong>
+          <span>云端 · 填音色 ID</span>
+        </button>
+        <button type="button" class="voice-provider-tab" data-voice-provider="cloud_siliconflow" aria-pressed="false">
+          <strong>硅基流动</strong>
+          <span>国内直连 · 可上传克隆</span>
+        </button>
+      </div>
+
+      <div id="voice-pane-local">
+        <div class="voice-group-card">
+          <div id="voice-step-pack" class="voice-group-row" data-done="false">
+            <div class="voice-group-main">
+              <span class="voice-step-badge">1</span>
+              <div class="voice-group-copy">
+                <div class="voice-group-heading">
+                  <h3>流萤语音包</h3>
+                  <span id="voice-pack-pill" class="voice-pill">未导入</span>
+                </div>
+                <p id="voice-pack-summary" class="voice-group-desc">选择含 voice-pack.json 的语音包文件夹，一键导入模型权重与情绪参考音。</p>
+              </div>
+            </div>
+            <div class="voice-group-action">
+              <button type="button" id="voice-import-pack" class="secondary-button">导入语音包…</button>
+            </div>
+          </div>
+
+          <div id="voice-step-engine" class="voice-group-row" data-done="false">
+            <div class="voice-group-main">
+              <span class="voice-step-badge">2</span>
+              <div class="voice-group-copy">
+                <div class="voice-group-heading">
+                  <h3>GPT-SoVITS 整合包</h3>
+                  <span id="voice-gpu-pill" class="voice-pill" hidden></span>
+                </div>
+                <div id="voice-dir-meta" class="voice-meta-line" hidden>
+                  <span id="voice-dir-summary" class="voice-meta-path"></span>
+                </div>
+                <p id="voice-dir-hint" class="voice-group-desc">选择解压后的 GPT-SoVITS 根目录，由应用后台静默启停。</p>
+              </div>
+            </div>
+            <div class="voice-group-action">
+              <button type="button" id="voice-pick-gptsovits-dir" class="secondary-button">选择目录…</button>
+            </div>
+          </div>
+
+          <div class="voice-group-row">
+            <div class="voice-group-main">
+              <div class="voice-group-copy">
+                <div class="voice-group-heading"><label for="voice-auto-start">随应用自动启停语音引擎</label></div>
+                <p class="voice-group-desc">打开 FireFlyCCW 自动在后台拉起，退出时自动关闭释放显存。</p>
+              </div>
+            </div>
+            <div class="voice-group-action">
+              <input id="voice-auto-start" type="checkbox" role="switch">
+            </div>
+          </div>
+
+          <div id="voice-engine-banner" class="voice-engine-strip" data-state="stopped">
+            <div class="voice-engine-info">
+              <span class="voice-engine-dot" aria-hidden="true"></span>
+              <span id="voice-engine-text" class="voice-engine-text">语音引擎未启动</span>
+            </div>
+            <div class="voice-engine-actions">
+              <button type="button" id="voice-engine-start" class="text-button">启动引擎</button>
+              <button type="button" id="voice-engine-stop" class="text-button" hidden>停止引擎</button>
+              <button type="button" id="voice-engine-log" class="text-button">查看日志</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="voice-pane-fish" hidden>
+        <div class="voice-group-card">
+          <div class="voice-cloud-body">
+            <div class="voice-cloud-header">
+              <h3>Fish Audio 云端语音</h3>
+              <div>
+                <span id="voice-fish-key-badge" class="voice-key-badge" data-configured="false">未配置密钥</span>
+                <button type="button" id="voice-fish-key-clear" class="text-button" hidden>清除</button>
+              </div>
+            </div>
+            <p class="field-help">打开 fish.audio 声音页，复制网址末尾的 32 位模型 ID 填入即可。</p>
+            <div class="voice-field-grid single">
+              <div class="voice-field">
+                <label for="voice-fish-key">API Key</label>
+                <input id="voice-fish-key" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 API Key">
+              </div>
+              <div class="voice-field">
+                <label for="voice-fish-ref-id">音色 ID（reference_id）</label>
+                <input id="voice-fish-ref-id" type="text" placeholder="粘贴 32 位模型 ID">
+              </div>
+            </div>
+            <div class="voice-field-grid">
+              <div class="voice-field">
+                <label for="voice-fish-model">引擎版本</label>
+                <select id="voice-fish-model">
+                  <option value="s1">Fish Speech S1（推荐）</option>
+                  <option value="speech-1.6">speech-1.6</option>
+                  <option value="speech-1.5">speech-1.5</option>
+                </select>
+              </div>
+              <div class="voice-field">
+                <label for="voice-fish-speed">语速：<output id="voice-fish-speed-value" for="voice-fish-speed">1.00x</output></label>
+                <input id="voice-fish-speed" class="voice-range-row" type="range" min="0.6" max="1.6" step="0.05" value="1.0">
+              </div>
+            </div>
+            <div class="voice-field-grid single">
+              <div class="voice-field">
+                <label for="voice-fish-url">服务地址（默认官方，可填自定义反代）</label>
+                <input id="voice-fish-url" type="url" placeholder="https://api.fish.audio">
+              </div>
+            </div>
+            <div class="voice-cloud-actions">
+              <button type="button" id="voice-fish-save" class="secondary-button">保存配置</button>
+              <button type="button" id="voice-fish-test" class="primary-button">保存并试听</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="voice-pane-siliconflow" hidden>
+        <div class="voice-group-card">
+          <div class="voice-cloud-body">
+            <div class="voice-cloud-header">
+              <h3>硅基流动 SiliconFlow</h3>
+              <div>
+                <span id="voice-sf-key-badge" class="voice-key-badge" data-configured="false">未配置密钥</span>
+                <button type="button" id="voice-sf-key-clear" class="text-button" hidden>清除</button>
+              </div>
+            </div>
+            <p class="field-help">国内直连且兼容 OpenAI /audio/speech；可选官方女声，或上传流萤干声自动生成专属音色 URI。</p>
+            <div class="voice-field-grid single">
+              <div class="voice-field">
+                <label for="voice-sf-key">API Key</label>
+                <input id="voice-sf-key" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 API Key">
+              </div>
+            </div>
+            <div class="voice-field-grid">
+              <div class="voice-field">
+                <label for="voice-sf-url">服务地址（Base URL）</label>
+                <input id="voice-sf-url" type="url" placeholder="https://api.siliconflow.cn/v1">
+              </div>
+              <div class="voice-field">
+                <label for="voice-sf-model">模型 ID</label>
+                <input id="voice-sf-model" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B">
+              </div>
+            </div>
+            <div class="voice-field-grid single">
+              <div class="voice-field">
+                <label for="voice-sf-voice">音色 ID 或自定义 URI</label>
+                <input id="voice-sf-voice" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B:anna 或 speech:...">
+                <div class="voice-preset-chips">
+                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:anna">anna</button>
+                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:bella">bella</button>
+                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:claire">claire</button>
+                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:diana">diana</button>
+                </div>
+              </div>
+              <div class="voice-field">
+                <label for="voice-sf-speed">语速：<output id="voice-sf-speed-value" for="voice-sf-speed">1.00x</output></label>
+                <input id="voice-sf-speed" class="voice-range-row" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+              </div>
+            </div>
+
+            <details class="provider-drawer">
+              <summary class="provider-drawer-summary">
+                <div class="field-heading"><h3>上传本地干声生成专属音色 URI</h3><span class="provider-tag">克隆</span></div>
+                <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="provider-drawer-body">
+                <p class="field-help">上传 3~15 秒干净参考音频和对应文字，自动换取并填入专属 URI。</p>
+                <div class="voice-field-grid single">
+                  <div class="voice-field">
+                    <label for="voice-sf-upload-audio">参考音频（.wav / .mp3）</label>
+                    <div class="voice-path-row">
+                      <input id="voice-sf-upload-audio" type="text" placeholder="选择一段干净的参考音频">
+                      <button type="button" id="voice-sf-upload-pick" class="secondary-button">浏览…</button>
+                    </div>
+                  </div>
+                  <div class="voice-field">
+                    <label for="voice-sf-upload-text">参考音频台词</label>
+                    <input id="voice-sf-upload-text" type="text" placeholder="例如：我先做个示范，刚开始会有点黑，你要跟紧哦。">
+                  </div>
+                  <div class="voice-field">
+                    <label for="voice-sf-upload-name">音色标识（英文/数字/下划线）</label>
+                    <input id="voice-sf-upload-name" type="text" value="firefly_voice" placeholder="firefly_voice">
+                  </div>
+                </div>
+                <div class="settings-actions">
+                  <button type="button" id="voice-sf-upload-btn" class="secondary-button">上传并填入 URI</button>
+                </div>
+              </div>
+            </details>
+
+            <div class="voice-cloud-actions">
+              <button type="button" id="voice-sf-save" class="secondary-button">保存配置</button>
+              <button type="button" id="voice-sf-test" class="primary-button">保存并试听</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <p id="voice-status" class="settings-status" role="status" aria-live="polite"></p>
+
+      <div class="preference-row">
+        <div><label for="voice-auto-chat">聊天回复自动朗读</label><p>关闭时仍可点击单条消息右上角的「朗读」按钮重听。</p></div>
+        <input id="voice-auto-chat" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
+        <div><label for="voice-auto-companion">桌面陪伴与实时陪看自动朗读</label><p>气泡弹出时音画同步播放，并在开口后起算巡屏与陪看间隔。</p></div>
+        <input id="voice-auto-companion" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
+        <div><label for="voice-lip-sync">Live2D 口型同步</label><p>根据播放音频实时振幅驱动流萤嘴型张合。</p></div>
+        <input id="voice-lip-sync" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
+        <div><label for="voice-volume">播放音量</label><p>仅调整播报音量，不影响口型灵敏度。</p></div>
+        <div class="size-control">
+          <div class="size-control-head"><output id="voice-volume-value" for="voice-volume">85%</output></div>
+          <input id="voice-volume" class="voice-range-row" type="range" min="0" max="1" step="0.05" value="0.85">
+        </div>
+      </div>
+
+      <details class="provider-drawer">
+        <summary class="provider-drawer-summary">
+          <div class="field-heading"><h3>高级设置</h3><span class="provider-tag">进阶</span></div>
+          <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="provider-drawer-body">
+          <div class="preference-row">
+            <div><label for="voice-streaming-sentences">流式分句播报（低延迟）</label><p>按标点边生成边合成，首句更快开口。</p></div>
+            <input id="voice-streaming-sentences" type="checkbox" role="switch">
+          </div>
+          <div class="preference-row">
+            <div><label for="voice-lip-gain">口型灵敏度</label><p>微调说话时 Live2D 嘴巴张合幅度。</p></div>
+            <div class="size-control">
+              <div class="size-control-head"><output id="voice-lip-gain-value" for="voice-lip-gain">1.35x</output></div>
+              <input id="voice-lip-gain" class="voice-range-row" type="range" min="0.4" max="2.5" step="0.05" value="1.35">
+            </div>
+          </div>
+
+          <div id="voice-advanced-local">
+            <section class="voice-section-card" aria-labelledby="voice-gs-heading">
+              <h3 id="voice-gs-heading">本地 GPT-SoVITS 连接与默认参考音频</h3>
+              <div class="voice-field-grid">
+                <div class="voice-field">
+                  <label for="voice-base-url">本地服务地址</label>
+                  <input id="voice-base-url" type="url" placeholder="http://127.0.0.1:9880">
+                </div>
+                <div class="voice-field">
+                  <label for="voice-device">推理设备</label>
+                  <select id="voice-device">
+                    <option value="auto">自动检测（有 N 卡用 CUDA）</option>
+                    <option value="cuda">强制 CUDA（NVIDIA 显卡）</option>
+                    <option value="cpu">强制 CPU（无独显）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="voice-field-grid single">
+                <div class="voice-field">
+                  <label for="voice-ref-audio">默认参考音频路径（3~10 秒干净干声）</label>
+                  <div class="voice-path-row">
+                    <input id="voice-ref-audio" type="text" placeholder="例如 D:\GPT-SoVITS\ref\firefly_default.wav">
+                    <button type="button" id="voice-pick-ref-audio" class="secondary-button">浏览…</button>
+                  </div>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-prompt-text">默认参考音频对应的文字内容</label>
+                  <input id="voice-prompt-text" type="text" placeholder="填写参考音频里说的完整台词">
+                </div>
+              </div>
+              <div class="voice-field-grid">
+                <div class="voice-field">
+                  <label for="voice-prompt-lang">参考音频语言</label>
+                  <select id="voice-prompt-lang">
+                    <option value="zh">中文（zh）</option>
+                    <option value="all_zh">纯中文（all_zh）</option>
+                    <option value="ja">日语（ja）</option>
+                    <option value="en">英语（en）</option>
+                    <option value="auto">自动识别（auto）</option>
+                  </select>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-text-lang">合成文本语言</label>
+                  <select id="voice-text-lang">
+                    <option value="zh">中英混合（zh，推荐）</option>
+                    <option value="auto">自动识别（auto）</option>
+                    <option value="all_zh">纯中文（all_zh）</option>
+                    <option value="ja">日语（ja）</option>
+                    <option value="en">英语（en）</option>
+                  </select>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-split-method">GPT-SoVITS 内部切分</label>
+                  <select id="voice-split-method">
+                    <option value="cut5">按标点切（cut5，推荐）</option>
+                    <option value="cut0">不切（cut0，单句最短延迟）</option>
+                    <option value="cut1">凑四句一切（cut1）</option>
+                    <option value="cut2">凑50字一切（cut2）</option>
+                    <option value="cut3">按中文句号切（cut3）</option>
+                    <option value="cut4">按英文句号切（cut4）</option>
+                  </select>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-speed">语速倍率：<output id="voice-speed-value" for="voice-speed">1.00x</output></label>
+                  <input id="voice-speed" class="voice-range-row" type="range" min="0.7" max="1.4" step="0.05" value="1.0">
+                </div>
+              </div>
+            </section>
+
+            <section class="voice-section-card">
+              <h3>模型权重路径（.ckpt / .pth）</h3>
+              <div class="voice-field-grid single">
+                <div class="voice-field">
+                  <label for="voice-gpt-weights">GPT 权重路径（.ckpt）</label>
+                  <div class="voice-path-row">
+                    <input id="voice-gpt-weights" type="text" placeholder="例如 D:\GPT-SoVITS\GPT_weights_v4\firefly_v4-e8.ckpt">
+                    <button type="button" id="voice-pick-gpt-weights" class="secondary-button">浏览…</button>
+                  </div>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-sovits-weights">SoVITS 权重路径（.pth）</label>
+                  <div class="voice-path-row">
+                    <input id="voice-sovits-weights" type="text" placeholder="例如 D:\GPT-SoVITS\SoVITS_weights_v4\firefly_v4_e8_s5680_l8.pth">
+                    <button type="button" id="voice-pick-sovits-weights" class="secondary-button">浏览…</button>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-actions">
+                <button type="button" id="voice-apply-weights" class="secondary-button">立即切换权重</button>
+              </div>
+            </section>
+
+            <details class="provider-drawer">
+              <summary class="provider-drawer-summary">
+                <div class="field-heading"><h3>按情绪映射参考音频</h3><span id="voice-emotion-count" class="provider-tag">0 项已配</span></div>
+                <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="provider-drawer-body">
+                <p class="field-help">日常微笑/陪看使用温柔默认参考音；遇到明确开心、难过、生气、害羞等情绪时自动切换。</p>
+                <div id="voice-emotion-list" class="voice-emotion-list"></div>
+              </div>
+            </details>
+          </div>
+
+          <div class="voice-advanced-footer">
+            <div class="voice-field-grid single">
+              <div class="voice-field">
+                <label for="voice-test-text">自定义试听台词</label>
+                <input id="voice-test-text" type="text" placeholder="你好呀，能听见我的声音吗？今天也一起加油吧。">
+              </div>
+            </div>
+            <div class="settings-actions">
+              <button type="button" id="voice-save" class="primary-button">保存高级设置</button>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
     <section id="storage-settings" class="settings-panel" hidden>
       <p class="panel-intro">对话记录、模型配置和缓存保存在本机。</p>

@@ -60,6 +60,8 @@ from fireflyccw.thinking import (
     ThinkingStream, bounded_thinking, needs_chinese_translation, translate_reasoning_to_chinese,
 )
 from fireflyccw.usage import TokenUsageStore, UsageBridge
+from fireflyccw.voice import VoiceBridge, VoiceController, VoiceSettings
+from fireflyccw.voice.player import infer_voice_mood
 from fireflyccw.memory import (
     MemoryBridge, MemoryJobQueue, collect_modified_documents, extract_chat_turn, extract_writing_turn,
 )
@@ -793,6 +795,7 @@ class ConversationBridge(QObject):
         self.review_bridge = None
         self.memory_bridge = None
         self.usage_bridge = None
+        self.voice_controller = None
         self.thinkingTranslated.connect(self._apply_translated_thinking, Qt.ConnectionType.QueuedConnection)
         self.review_summary = None
         self.live = None
@@ -1663,6 +1666,8 @@ class ConversationBridge(QObject):
 
     @Slot()
     def cancelRequest(self):
+        if self.voice_controller is not None:
+            self.voice_controller.stop()
         if self.worker is not None:
             self.worker.cancel()
         self.pending_approval = None
@@ -1746,7 +1751,7 @@ class ConversationBridge(QObject):
             self.publish()
 
     def continue_from_desktop_companion(
-        self, message: str, topic: str = "", *, observation: str = "",
+        self, message: str, topic: str = "", *, observation: str = "", storyline_context: str = "",
         window_title: str = "", turns: list[dict] | None = None,
     ):
         text = " ".join(str(message or "").split()).strip()
@@ -1776,6 +1781,7 @@ class ConversationBridge(QObject):
             "topic": " ".join(str(topic or "").split())[:120],
             "window_title": " ".join(str(window_title or "").split())[:200],
             "observation": " ".join(str(observation or "").split())[:400],
+            "storyline_context": " ".join(str(storyline_context or "").split())[:750],
             "turns": [
                 {"role": item.get("role"), "content": " ".join(str(item.get("content") or "").split())[:500]}
                 for item in (turns or [{"role": "assistant", "content": text}])
@@ -2480,6 +2486,8 @@ class ConversationBridge(QObject):
         self.worker.finished.connect(self.finished)
         if self.mode == "chat":
             self.mood.emit("thinking")
+            if not compose and self.voice_controller is not None:
+                self.voice_controller.begin_chat_stream(f"turn:{key}:{message_id}", user_text=text)
         self.publish()
         self.worker.start()
 
@@ -2493,6 +2501,10 @@ class ConversationBridge(QObject):
             **value, "conversation_id": key, "message_id": message_id,
             "mode": self.live["mode"],
         }
+        if self.live["mode"] == "chat" and self.voice_controller is not None:
+            self.voice_controller.feed_chat_stream(
+                f"turn:{key}:{message_id}", str(self.live.get("content") or ""),
+            )
         remaining = 0.07 - (time.monotonic() - self.last_stream_push)
         if immediate or remaining <= 0:
             self.flush_stream()
@@ -2584,7 +2596,18 @@ class ConversationBridge(QObject):
         self.stream_timer.stop()
         self.live = None
         if mode == "chat":
-            self.mood.emit(infer_chat_mood(user_content, text, error=bool(error)))
+            inferred_mood = infer_chat_mood(user_content, text, error=bool(error))
+            self.mood.emit(inferred_mood)
+            if self.voice_controller is not None:
+                if error:
+                    self.voice_controller.stop()
+                else:
+                    self.voice_controller.finish_chat_stream(
+                        f"turn:{key}:{message_id}",
+                        text,
+                        mood=infer_voice_mood(user_content, text),
+                        final_source_id=str(assistant_id),
+                    )
         self.publish()
 
     @Slot()
@@ -2677,6 +2700,24 @@ class ConversationWindow(QMainWindow):
         self._freeze_timer.setSingleShot(True)
         self._freeze_timer.timeout.connect(self._freeze_if_hidden)
         self.channel.registerObject("novel", self.novel)
+        self.voice_controller = VoiceController(
+            settings=VoiceSettings(path=root / "voice-settings.json", environ=settings_environ),
+            parent=self,
+        )
+        self.bridge.voice_controller = self.voice_controller
+        self.voice = VoiceBridge(
+            self.voice_controller,
+            self,
+            file_picker=lambda title, start, flt: QFileDialog.getOpenFileName(
+                self, title, start, flt
+            )[0],
+            folder_picker=lambda title, start: QFileDialog.getExistingDirectory(
+                self, title, start
+            ),
+            open_path=lambda target: QDesktopServices.openUrl(QUrl.fromLocalFile(target)),
+        )
+        self.channel.registerObject("voice", self.voice)
+        QTimer.singleShot(450, self.voice_controller.maybe_auto_start_engine)
         self.view.page().setWebChannel(self.channel)
         self.setCentralWidget(self.view)
         self.view.load(QUrl.fromLocalFile(str(WEB / "index.html")))
@@ -2789,6 +2830,9 @@ class ConversationWindow(QMainWindow):
                 if settings_worker is not None and settings_worker.isRunning():
                     settings_worker.wait(3000)
         self.preferences.shutdown_updater()
+        voice_controller = getattr(self, "voice_controller", None)
+        if voice_controller is not None:
+            voice_controller.shutdown()
         worker = self.bridge.worker
         deferred_store_close = False
         if worker is not None:

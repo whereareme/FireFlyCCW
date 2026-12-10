@@ -52,6 +52,15 @@ MIN_BUBBLE_DURATION = 4
 MAX_BUBBLE_DURATION = 60
 DEFAULT_RANDOM_INTERVAL_MIN = 120
 DEFAULT_RANDOM_INTERVAL_MAX = 600
+LIVE_WATCH_PACES = {"quiet", "normal", "lively"}
+DEFAULT_LIVE_WATCH_PACE = "normal"
+DEFAULT_LIVE_WATCH_ALLOW_FULLSCREEN = True
+DEFAULT_LIVE_WATCH_MAX_FRAMES = 4
+MIN_LIVE_WATCH_MAX_FRAMES = 2
+MAX_LIVE_WATCH_MAX_FRAMES = 6
+DEFAULT_LIVE_WATCH_BUFFER_SECONDS = 45
+MIN_LIVE_WATCH_BUFFER_SECONDS = 15
+MAX_LIVE_WATCH_BUFFER_SECONDS = 120
 CODE_DEFAULT_MODES = {"implement", "plan", "debug", "review"}
 CODE_SETTING_DEFAULTS = {
     "code_default_mode": "implement",
@@ -203,6 +212,7 @@ class PreferencesBridge(QObject):
     themeChanged = Signal(str)
     paletteChanged = Signal(str)
     screenCompanionChanged = Signal(str)
+    liveWatchChanged = Signal(str)
     updateProgress = Signal(str)
     updateCompleted = Signal(str)
 
@@ -214,6 +224,57 @@ class PreferencesBridge(QObject):
         self._update_worker = None
         self._update_manifest = None
         self._update_installing = False
+
+    def _live_watch_state(self, *, pace=None, allow_fullscreen=None):
+        if not isinstance(pace, str) or pace not in LIVE_WATCH_PACES:
+            pace = self.settings.value("live_watch_pace", DEFAULT_LIVE_WATCH_PACE)
+            if not isinstance(pace, str) or pace not in LIVE_WATCH_PACES:
+                pace = DEFAULT_LIVE_WATCH_PACE
+        if allow_fullscreen is None:
+            allow_fullscreen = _parse_bool(
+                self.settings.value(
+                    "live_watch_allow_fullscreen",
+                    DEFAULT_LIVE_WATCH_ALLOW_FULLSCREEN,
+                ),
+                default=DEFAULT_LIVE_WATCH_ALLOW_FULLSCREEN,
+            )
+        fallback = {
+            "active": False,
+            "paused": False,
+            "pace": pace,
+            "scope": "screen",
+            "locked_hwnd": 0,
+            "locked_title": "",
+            "locked_process": "",
+            "buffered_frames": 0,
+            "span_seconds": 0.0,
+            "privacy_paused": False,
+            "window_missing": False,
+            "storyline_count": 0,
+            "allow_fullscreen": allow_fullscreen,
+        }
+        getter = getattr(self.desktop, "live_watch_state", None)
+        if not callable(getter):
+            return fallback
+        try:
+            state = getter()
+        except Exception:
+            return fallback
+        if not isinstance(state, dict):
+            return fallback
+        resolved = dict(fallback)
+        for key in fallback:
+            if key in state:
+                resolved[key] = state[key]
+        if not isinstance(resolved["pace"], str) or resolved["pace"] not in LIVE_WATCH_PACES:
+            resolved["pace"] = pace
+        if not isinstance(resolved["scope"], str) or resolved["scope"] not in {"screen", "window"}:
+            resolved["scope"] = "screen"
+        if isinstance(resolved["locked_hwnd"], bool) or not isinstance(resolved["locked_hwnd"], int) or resolved["locked_hwnd"] < 0:
+            resolved["locked_hwnd"] = 0
+        if not isinstance(resolved["allow_fullscreen"], bool):
+            resolved["allow_fullscreen"] = allow_fullscreen
+        return resolved
 
     def current(self):
         start_mode = self.settings.value("start_mode", "chat")
@@ -286,6 +347,31 @@ class PreferencesBridge(QObject):
             interval_max = interval_min
         screen_skip_fullscreen = _parse_bool(self.settings.value("screen_companion_skip_fullscreen", True), default=True)
         screen_ignore = str(self.settings.value("screen_companion_ignore", "") or "").strip()[:500]
+        live_watch_pace = self.settings.value("live_watch_pace", DEFAULT_LIVE_WATCH_PACE)
+        if not isinstance(live_watch_pace, str) or live_watch_pace not in LIVE_WATCH_PACES:
+            live_watch_pace = DEFAULT_LIVE_WATCH_PACE
+        live_watch_allow_fullscreen = _parse_bool(
+            self.settings.value(
+                "live_watch_allow_fullscreen",
+                DEFAULT_LIVE_WATCH_ALLOW_FULLSCREEN,
+            ),
+            default=DEFAULT_LIVE_WATCH_ALLOW_FULLSCREEN,
+        )
+        live_watch_max_frames = _parse_persisted_int(
+            self.settings.value("live_watch_max_frames", DEFAULT_LIVE_WATCH_MAX_FRAMES),
+            MIN_LIVE_WATCH_MAX_FRAMES, MAX_LIVE_WATCH_MAX_FRAMES,
+        )
+        if live_watch_max_frames is None:
+            live_watch_max_frames = DEFAULT_LIVE_WATCH_MAX_FRAMES
+        live_watch_buffer_seconds = _parse_persisted_int(
+            self.settings.value(
+                "live_watch_buffer_seconds",
+                DEFAULT_LIVE_WATCH_BUFFER_SECONDS,
+            ),
+            MIN_LIVE_WATCH_BUFFER_SECONDS, MAX_LIVE_WATCH_BUFFER_SECONDS,
+        )
+        if live_watch_buffer_seconds is None:
+            live_watch_buffer_seconds = DEFAULT_LIVE_WATCH_BUFFER_SECONDS
         try:
             autostart_supported = is_autostart_supported()
             launch_at_startup = get_autostart_enabled()
@@ -297,6 +383,11 @@ class PreferencesBridge(QObject):
             or os.environ.get("FIREFLY_UPDATE_URL")
             or ""
         ).strip()
+        width_getter = getattr(self.desktop, "width", None)
+        try:
+            avatar_width = width_getter() if callable(width_getter) else 430
+        except Exception:
+            avatar_width = 430
         return {
             "start_mode": start_mode,
             "chat_expression_frequency": chat_expression_frequency,
@@ -307,8 +398,8 @@ class PreferencesBridge(QObject):
             "theme": theme,
             "font_size": font_size,
             "desktop_available": self.desktop is not None,
-            "avatar_width": self.desktop.width() if self.desktop else 430,
-            "avatar_on_top": self.desktop.always_on_top if self.desktop else True,
+            "avatar_width": avatar_width,
+            "avatar_on_top": getattr(self.desktop, "always_on_top", True) if self.desktop else True,
             "avatar_mirror_mode": getattr(self.desktop, "mirror_mode", "auto") if self.desktop else "auto",
             "screen_companion_enabled": screen_enabled,
             "screen_companion_mode": screen_mode,
@@ -321,6 +412,14 @@ class PreferencesBridge(QObject):
             "screen_companion_interval_max": interval_max,
             "screen_companion_skip_fullscreen": screen_skip_fullscreen,
             "screen_companion_ignore": screen_ignore,
+            "live_watch_pace": live_watch_pace,
+            "live_watch_allow_fullscreen": live_watch_allow_fullscreen,
+            "live_watch_max_frames": live_watch_max_frames,
+            "live_watch_buffer_seconds": live_watch_buffer_seconds,
+            "live_watch_state": self._live_watch_state(
+                pace=live_watch_pace,
+                allow_fullscreen=live_watch_allow_fullscreen,
+            ),
             "data_path": str(self.root.resolve()),
             "auto_clean_cache": auto_clean_cache,
             "paper_cache_limit_mb": paper_cache_limit_mb,
@@ -885,6 +984,27 @@ class PreferencesBridge(QObject):
         if not isinstance(ignore, str) or len(ignore) > 500 or any(ord(c) < 32 and c not in "\t\n\r" for c in ignore):
             return self.result(False, "隐私屏蔽关键词格式无效。")
         ignore = ignore.strip()
+        live_watch_pace = payload.get("live_watch_pace", current["live_watch_pace"])
+        if not isinstance(live_watch_pace, str) or live_watch_pace not in LIVE_WATCH_PACES:
+            return self.result(False, "实时陪看节奏无效。")
+        live_watch_allow_fullscreen = payload.get(
+            "live_watch_allow_fullscreen",
+            current["live_watch_allow_fullscreen"],
+        )
+        if not isinstance(live_watch_allow_fullscreen, bool):
+            return self.result(False, "实时陪看全屏设置无效。")
+        live_watch_max_frames = _parse_strict_int(
+            payload.get("live_watch_max_frames", current["live_watch_max_frames"]),
+            MIN_LIVE_WATCH_MAX_FRAMES, MAX_LIVE_WATCH_MAX_FRAMES,
+        )
+        if live_watch_max_frames is None:
+            return self.result(False, f"每次发送关键帧数应为 {MIN_LIVE_WATCH_MAX_FRAMES}–{MAX_LIVE_WATCH_MAX_FRAMES} 的整数。")
+        live_watch_buffer_seconds = _parse_strict_int(
+            payload.get("live_watch_buffer_seconds", current["live_watch_buffer_seconds"]),
+            MIN_LIVE_WATCH_BUFFER_SECONDS, MAX_LIVE_WATCH_BUFFER_SECONDS,
+        )
+        if live_watch_buffer_seconds is None:
+            return self.result(False, f"本地画面回溯时长应为 {MIN_LIVE_WATCH_BUFFER_SECONDS}–{MAX_LIVE_WATCH_BUFFER_SECONDS} 秒的整数。")
         updates = {
             "screen_companion_enabled": enabled,
             "screen_companion_mode": mode,
@@ -897,6 +1017,10 @@ class PreferencesBridge(QObject):
             "screen_companion_interval_max": interval_max,
             "screen_companion_skip_fullscreen": skip_fullscreen,
             "screen_companion_ignore": ignore,
+            "live_watch_pace": live_watch_pace,
+            "live_watch_allow_fullscreen": live_watch_allow_fullscreen,
+            "live_watch_max_frames": live_watch_max_frames,
+            "live_watch_buffer_seconds": live_watch_buffer_seconds,
         }
         old = {key: self.settings.value(key) for key in updates}
         for key, value in updates.items():
@@ -914,6 +1038,109 @@ class PreferencesBridge(QObject):
         self.screenCompanionChanged.emit(snap)
         self.changed.emit(snap)
         return self.result(True, "屏幕陪伴设置已保存并生效。", preferences=current)
+
+    def notify_live_watch_changed(self, state: dict | None = None):
+        resolved_state = self._live_watch_state() if state is None else self._live_watch_state(
+            pace=state.get("pace") if isinstance(state, dict) else None,
+            allow_fullscreen=state.get("allow_fullscreen") if isinstance(state, dict) else None,
+        )
+        if isinstance(state, dict):
+            resolved_state.update({key: value for key, value in state.items() if key in resolved_state})
+        payload = json.dumps(resolved_state, ensure_ascii=False)
+        self.liveWatchChanged.emit(payload)
+        self.changed.emit(self.snapshot())
+
+    @Slot(str, result=str)
+    def startLiveWatch(self, payload_json: str = "{}"):
+        starter = getattr(self.desktop, "start_live_watch", None)
+        if self.desktop is None or not callable(starter):
+            return self.result(False, "桌面角色尚未启动，请启动桌面应用后开启实时陪看。")
+        try:
+            payload = json.loads(payload_json or "{}")
+        except (TypeError, ValueError):
+            return self.result(False, "实时陪看设置无效。")
+        if not isinstance(payload, dict):
+            return self.result(False, "实时陪看设置无效。")
+        pace = payload.get("pace")
+        if pace is not None and (not isinstance(pace, str) or pace not in LIVE_WATCH_PACES):
+            return self.result(False, "实时陪看节奏无效。")
+        scope = payload.get("scope", "screen")
+        if not isinstance(scope, str) or scope not in {"screen", "window"}:
+            return self.result(False, "实时陪看目标无效。")
+        locked_hwnd = payload.get("locked_hwnd", 0)
+        if isinstance(locked_hwnd, bool) or not isinstance(locked_hwnd, int) or locked_hwnd < 0:
+            return self.result(False, "锁定窗口句柄无效。")
+        allow_fullscreen = payload.get("allow_fullscreen")
+        if allow_fullscreen is not None and not isinstance(allow_fullscreen, bool):
+            return self.result(False, "实时陪看全屏设置无效。")
+        try:
+            started = bool(starter(
+                pace=pace,
+                scope=scope,
+                locked_hwnd=locked_hwnd,
+                locked_title=payload.get("locked_title", "") if isinstance(payload.get("locked_title", ""), str) else "",
+                locked_process=payload.get("locked_process", "") if isinstance(payload.get("locked_process", ""), str) else "",
+                allow_fullscreen=allow_fullscreen,
+            ))
+        except Exception:
+            started = False
+        if started:
+            self.notify_live_watch_changed()
+            return self.result(True, "已开启实时陪看，流萤会持续留意画面前后变化。")
+        return self.result(False, "未能开启实时陪看（请先配置支持看图的模型，或检查锁定窗口是否有效）。")
+
+    @Slot(result=str)
+    def stopLiveWatch(self):
+        stopper = getattr(self.desktop, "stop_live_watch", None)
+        if self.desktop is None or not callable(stopper):
+            return self.result(False, "桌面角色尚未启动。")
+        try:
+            stopper()
+        except Exception:
+            return self.result(False, "未能结束实时陪看。")
+        self.notify_live_watch_changed()
+        return self.result(True, "已结束实时陪看。")
+
+    @Slot(result=str)
+    def toggleLiveWatch(self):
+        toggler = getattr(self.desktop, "toggle_live_watch", None)
+        if self.desktop is None or not callable(toggler):
+            return self.result(False, "桌面角色尚未启动。")
+        try:
+            active = bool(toggler())
+        except Exception:
+            return self.result(False, "实时陪看切换失败。")
+        self.notify_live_watch_changed()
+        return self.result(True, "已开启实时陪看，流萤会持续留意画面前后变化。" if active else "已结束实时陪看。")
+
+    @Slot(bool, result=str)
+    def setLiveWatchPaused(self, paused: bool):
+        setter = getattr(self.desktop, "set_live_watch_paused", None)
+        if self.desktop is None or not callable(setter):
+            return self.result(False, "桌面角色尚未启动。")
+        try:
+            setter(bool(paused))
+        except Exception:
+            return self.result(False, "实时陪看暂停状态切换失败。")
+        self.notify_live_watch_changed()
+        return self.result(True, "已暂停实时陪看。" if paused else "已继续实时陪看。")
+
+    @Slot(result=str)
+    def listWatchableWindows(self):
+        lister = getattr(self.desktop, "list_watchable_windows", None)
+        if self.desktop is None or not callable(lister):
+            return json.dumps({"ok": False, "windows": [], "message": "桌面角色尚未启动。"}, ensure_ascii=False)
+        try:
+            windows = lister()
+        except Exception:
+            windows = []
+        if not isinstance(windows, list):
+            windows = []
+        return json.dumps({"ok": True, "windows": windows}, ensure_ascii=False)
+
+    @Slot(result=str)
+    def liveWatchState(self):
+        return json.dumps({"ok": True, "state": self._live_watch_state()}, ensure_ascii=False)
 
     @Slot(result=str)
     def triggerScreenCompanionNow(self):

@@ -1049,6 +1049,162 @@ if (JSON.stringify(focusCalls.at(-1)) !== JSON.stringify([90, 120])) {{
             stub.close()
             app.processEvents()
 
+    def test_right_click_mood_retries_rejected_motion_cancels_stale_and_restores_same_expression(self):
+        script = f"""
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync({json.dumps(str(RENDERER))}, "utf8");
+const window = {{}};
+const stage = {{ clientWidth: 200, clientHeight: 200 }};
+const status = {{ textContent: "" }};
+const events = [];
+let motionAttempts = 0;
+let resolveSlowSmile = null;
+let currentExpr = null;
+
+const motionState = {{
+  currentGroup: null,
+  currentIndex: null,
+  reset() {{
+    this.currentGroup = null;
+    this.currentIndex = null;
+    events.push("state.reset");
+  }},
+}};
+const expressionManager = {{
+  restoreExpression() {{ events.push("restoreExpression"); }},
+}};
+
+const model = {{
+  scale: {{ set() {{}} }},
+  internalModel: {{
+    coreModel: {{
+      getParameterCount: () => 1,
+      getParameterDefaultValue: () => 0,
+      setParameterValueByIndex() {{ events.push("resetCore"); }},
+      saveParameters() {{}},
+      setParameterValueById() {{}},
+    }},
+    motionManager: {{
+      state: motionState,
+      expressionManager,
+      stopAllMotions() {{
+        motionState.currentGroup = null;
+        motionState.currentIndex = null;
+        events.push("stopAllMotions");
+      }},
+    }},
+    focusController: {{ focus() {{}} }},
+    on() {{}},
+  }},
+  getLocalBounds: () => ({{ x: 0, y: 0, width: 100, height: 100 }}),
+  getBounds: () => ({{ x: 0, y: 0, width: 100, height: 100 }}),
+  expression: async name => {{
+    events.push("expr:" + name);
+    if (name === currentExpr) return false;
+    currentExpr = name;
+    return true;
+  }},
+  motion: (group, index, priority) => {{
+    motionAttempts += 1;
+    events.push(`motion:${{group}}:${{index}}:${{priority}}`);
+    if (group === "表情组" && index === 1 && motionAttempts === 2) {{
+      return Promise.resolve(false);
+    }}
+    if (group === "Tick2" && index === 0) {{
+      return new Promise(resolve => {{
+        resolveSlowSmile = () => {{
+          motionState.currentGroup = group;
+          motionState.currentIndex = index;
+          resolve(true);
+        }};
+      }});
+    }}
+    motionState.currentGroup = group;
+    motionState.currentIndex = index;
+    return Promise.resolve(true);
+  }},
+  focus() {{}},
+}};
+
+const config = {{
+  enabled: true,
+  modelUrl: "model.json",
+  modelName: "test",
+  motionGroups: {{
+    "表情组": ["回正", "点燃星海（点击）", "嘻嘻（按键）"],
+    "其他组#2": ["回正", "猫耳（点击）"],
+    Tick2: ["笑一笑（待机）"],
+  }},
+  motionDurations: {{
+    "表情组:回正": 1.633,
+    "表情组:点燃星海（点击）": 2.467,
+    "表情组:嘻嘻（按键）": 1.633,
+    "Tick2:笑一笑（待机）": 10.333,
+  }},
+  motionSounds: {{}},
+}};
+
+const PIXI = {{
+  live2d: {{ config: {{}}, Live2DModel: {{ from: async () => model }} }},
+  Application: function() {{
+    return {{
+      renderer: {{ gl: {{}} }},
+      stage: {{ addChild() {{}} }},
+      ticker: {{ maxFPS: 0, started: true, add() {{}}, start() {{}}, stop() {{}} }},
+      start() {{}},
+      stop() {{}},
+      destroy() {{}},
+    }};
+  }},
+}};
+window.PIXI = PIXI;
+window.Live2DCubismCore = {{}};
+
+const context = {{
+  window, PIXI, console, Promise, Math,
+  setTimeout: () => 1, clearTimeout() {{}},
+  setInterval: () => 2, clearInterval() {{}},
+  ResizeObserver: class {{ observe() {{}} disconnect() {{}} }},
+  fetch: async () => ({{ ok: true, json: async () => config }}),
+  document: {{ hidden: false, querySelector(s) {{ return s === "#stage" ? stage : s === "#status" ? status : {{}}; }} }},
+}};
+
+vm.runInNewContext(source, context);
+await new Promise(r => globalThis.setTimeout(r, 10));
+
+// 1. Rejected motion retries once cleanly.
+events.length = 0;
+window.fireAgentLive2D.setMood("ignite");
+await new Promise(r => globalThis.setTimeout(r, 10));
+const igniteCalls = events.filter(e => e === "motion:表情组:1:3");
+if (igniteCalls.length !== 2) throw new Error("Expected retry on rejected ignite motion, got " + JSON.stringify(events));
+if (motionState.currentGroup !== "表情组" || motionState.currentIndex !== 1) throw new Error("Retry did not leave ignite playing");
+
+// 2. Repeated same expression calls restoreExpression().
+events.length = 0;
+window.fireAgentLive2D.setMood("happy");
+await new Promise(r => globalThis.setTimeout(r, 5));
+events.length = 0;
+window.fireAgentLive2D.setMood("happy");
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (!events.includes("restoreExpression")) throw new Error("Expected restoreExpression on repeated happy: " + JSON.stringify(events));
+
+// 3. Stale slow-loading motion resolving after switching to cat is stopped, and cat resets core before expression.
+events.length = 0;
+window.fireAgentLive2D.setMood("smile");
+window.fireAgentLive2D.setMood("cat");
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (events.indexOf("resetCore") > events.indexOf("expr:expression2.exp3")) {{
+  throw new Error("Expected resetCore before expression for cat: " + JSON.stringify(events));
+}}
+resolveSlowSmile();
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (motionState.currentGroup !== null) throw new Error("Stale smile motion was not stopped after switching to cat");
+"""
+        _run_node(script)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,6 +124,7 @@ const searchQuotaState = {
   tavily: {status: "idle"},
 };
 let preferencesBridge, preferencesState = {start_mode: "chat", send_key: "enter"};
+let liveWatchWindows = [];
 let updateManifest = null;
 let updateReleaseUrl = "";
 let updateCheckResult = null;
@@ -1281,7 +1282,12 @@ function messageBlock(item, mode, enter) {
   block.className = `message ${item.role}`;
   block.dataset.messageId = String(item.id);
   if (enter) block.classList.add("message-enter");
-  if (item.role === "assistant") block.append(assistantLabel(mode));
+  if (item.role === "assistant") {
+    const label = assistantLabel(mode);
+    const voiceBtn = window.FireflyVoice?.createMessageButton?.(item, mode);
+    if (voiceBtn) label.append(voiceBtn);
+    block.append(label);
+  }
   if (item.attachments?.length) {
     const attachments = document.createElement("div");
     attachments.className = "attachments message-attachments";
@@ -1899,6 +1905,27 @@ function applyPreferences(raw) {
     if ($("avatar-screen-now")) $("avatar-screen-now").disabled = !preferencesState.desktop_available;
     renderAvatarCompanionModel();
   }
+  if ($("avatar-live-watch-pace")) {
+    $("avatar-live-watch-pace").value = ["quiet", "normal", "lively"].includes(preferencesState.live_watch_pace)
+      ? preferencesState.live_watch_pace : "normal";
+    $("avatar-live-watch-fullscreen").checked = preferencesState.live_watch_allow_fullscreen !== false;
+    const maxFrames = Math.max(2, Math.min(6, Number(preferencesState.live_watch_max_frames) || 4));
+    $("avatar-live-watch-max-frames").value = String(maxFrames);
+    $("avatar-live-watch-max-frames-value").textContent = `${maxFrames} 帧`;
+    const bufferSeconds = Math.max(15, Math.min(120, Number(preferencesState.live_watch_buffer_seconds) || 45));
+    $("avatar-live-watch-buffer-seconds").value = String(bufferSeconds);
+    $("avatar-live-watch-buffer-seconds-value").textContent = `${bufferSeconds} 秒`;
+    const liveState = preferencesState.live_watch_state || {};
+    if (liveState.scope === "window" && liveState.locked_hwnd) {
+      const target = `window:${liveState.locked_hwnd}`;
+      if ([...$("avatar-live-watch-target").options].some(option => option.value === target)) {
+        $("avatar-live-watch-target").value = target;
+      }
+    } else if (!liveState.active) {
+      $("avatar-live-watch-target").value = $("avatar-live-watch-target").value || "screen";
+    }
+  }
+  renderLiveWatchState(preferencesState.live_watch_state);
   const colorPreset = preferencesState.color_preset || "firefly";
   document.querySelectorAll("[data-color-preset]").forEach(button => {
     button.setAttribute("aria-pressed", String(button.dataset.colorPreset === colorPreset && !preferencesState.custom_accent && !preferencesState.custom_code));
@@ -2447,14 +2474,14 @@ function focusSettingsTitle() {
   $("settings-title")?.focus({preventScroll: true});
 }
 function setSettingsPage(section) {
-  const titles = {general: "常规", models: "模型服务", search: "联网搜索", usage: "Token 统计", chat: "聊天模式", writing: "写作模式", code: "编程模式", avatar: "桌面角色", storage: "数据与存储"};
-  for (const [key, id] of Object.entries({general: "general-settings", models: "provider-home", search: "search-settings", usage: "usage-settings", chat: "chat-settings", writing: "writing-settings", code: "code-settings", avatar: "avatar-settings", storage: "storage-settings"})) {
+  const titles = {general: "常规", models: "模型服务", search: "联网搜索", usage: "Token 统计", chat: "聊天模式", writing: "写作模式", code: "编程模式", avatar: "桌面角色", voice: "语音合成", storage: "数据与存储"};
+  for (const [key, id] of Object.entries({general: "general-settings", models: "provider-home", search: "search-settings", usage: "usage-settings", chat: "chat-settings", writing: "writing-settings", code: "code-settings", avatar: "avatar-settings", voice: "voice-settings", storage: "storage-settings"})) {
     $(id).hidden = key !== section;
   }
   $("settings-form").hidden = true;
   $("settings-back").hidden = true;
   $("settings-title").textContent = titles[section];
-  $("preferences-status").hidden = ["models", "search", "usage", "writing", "code"].includes(section);
+  $("preferences-status").hidden = ["models", "search", "usage", "writing", "code", "voice"].includes(section);
   $("preferences-status").textContent = "";
   if ($("code-settings-status") && section !== "code") $("code-settings-status").textContent = "";
   if (section === "chat") window.FireflyMemory?.openChat();
@@ -2473,6 +2500,7 @@ function selectSettingsSection(section) {
   cancelSettingsRequest();
   setSettingsPage(section);
   if (section === "usage") window.usageUI?.open();
+  if (section === "voice") window.FireflyVoice?.openSettings?.();
   if (section === "search" && settingsState?.search) {
     renderSearchSettings();
     searchStatus("");
@@ -2480,12 +2508,13 @@ function selectSettingsSection(section) {
   }
   if (section === "avatar") {
     preferencesBridge.snapshot(raw => {
-    applyPreferences(raw);
-    if (!updateAutoChecked && preferencesState.auto_update_check !== false) {
-      updateAutoChecked = true;
-      setTimeout(() => startUpdateCheck({silent: true}), 1500);
-    }
-  });
+      applyPreferences(raw);
+      refreshWatchableWindows();
+      if (!updateAutoChecked && preferencesState.auto_update_check !== false) {
+        updateAutoChecked = true;
+        setTimeout(() => startUpdateCheck({silent: true}), 1500);
+      }
+    });
     renderAvatarCompanionModel();
   }
   if (section === "storage") {
@@ -2595,6 +2624,10 @@ function saveScreenCompanion() {
     skip_fullscreen: $("avatar-screen-skip-fullscreen").checked,
     ignore: $("avatar-screen-ignore").value,
     memory_mode: $("avatar-screen-memory-mode")?.value || "replies_and_habits",
+    live_watch_pace: $("avatar-live-watch-pace")?.value || "normal",
+    live_watch_allow_fullscreen: $("avatar-live-watch-fullscreen")?.checked !== false,
+    live_watch_max_frames: Number($("avatar-live-watch-max-frames")?.value || 4),
+    live_watch_buffer_seconds: Number($("avatar-live-watch-buffer-seconds")?.value || 45),
   }), preferenceResult);
 }
 if ($("avatar-screen-enabled")) {
@@ -2627,6 +2660,134 @@ if ($("avatar-screen-enabled")) {
   $("avatar-screen-skip-fullscreen").onchange = saveScreenCompanion;
   $("avatar-screen-ignore").onchange = saveScreenCompanion;
   $("avatar-screen-now").onclick = () => preferencesBridge?.triggerScreenCompanionNow?.(preferenceResult);
+}
+function liveWatchState() {
+  return preferencesState.live_watch_state && typeof preferencesState.live_watch_state === "object"
+    ? preferencesState.live_watch_state : {
+      active: false, paused: false, pace: "normal", scope: "screen", locked_hwnd: 0,
+      locked_title: "", locked_process: "", buffered_frames: 0, span_seconds: 0,
+      privacy_paused: false, window_missing: false, storyline_count: 0, allow_fullscreen: true,
+    };
+}
+function renderLiveWatchState(state = liveWatchState()) {
+  const dot = $("avatar-live-watch-dot");
+  const status = $("avatar-live-watch-status");
+  const toggle = $("avatar-live-watch-toggle");
+  const pause = $("avatar-live-watch-pause");
+  if (!dot || !status || !toggle || !pause) return;
+  if ($("avatar-live-watch-pace") && ["quiet", "normal", "lively"].includes(state?.pace)) {
+    $("avatar-live-watch-pace").value = state.pace;
+  }
+  if ($("avatar-live-watch-fullscreen") && typeof state?.allow_fullscreen === "boolean") {
+    $("avatar-live-watch-fullscreen").checked = state.allow_fullscreen;
+  }
+  if ($("avatar-live-watch-target") && state?.scope === "screen") {
+    $("avatar-live-watch-target").value = "screen";
+  }
+  const active = state?.active === true;
+  const paused = state?.paused === true;
+  const privacyPaused = state?.privacy_paused === true;
+  dot.className = `live-watch-dot${active ? " is-active" : ""}${paused ? " is-paused" : ""}${privacyPaused ? " is-privacy" : ""}`;
+  if (privacyPaused) status.textContent = "隐私窗口回避中";
+  else if (!active) status.textContent = "未开启";
+  else if (paused) status.textContent = "已暂停";
+  else if (state.scope === "window") {
+    const title = state.locked_title || state.locked_process || "已锁定窗口";
+    status.textContent = `实时陪看中 · 锁定窗口：${title}`;
+  } else {
+    status.textContent = `实时陪看中 · 全屏 · 已缓冲 ${Number(state.buffered_frames) || 0} 帧`;
+  }
+  toggle.textContent = active ? "停止陪看" : "开启实时陪看";
+  toggle.disabled = preferencesState.desktop_available !== true;
+  pause.hidden = !active;
+  pause.textContent = paused ? "继续" : "暂停";
+  pause.disabled = preferencesState.desktop_available !== true;
+  $("avatar-live-watch-card")?.classList.toggle("is-active", active);
+  $("avatar-live-watch-card")?.classList.toggle("is-paused", paused);
+  $("avatar-live-watch-card")?.classList.toggle("is-privacy", privacyPaused);
+}
+function selectedLiveWatchTarget() {
+  const value = $("avatar-live-watch-target")?.value || "screen";
+  if (!value.startsWith("window:")) return {scope: "screen", locked_hwnd: 0, locked_title: "", locked_process: ""};
+  const hwnd = Number(value.slice(7));
+  const item = liveWatchWindows.find(window => Number(window.hwnd) === hwnd);
+  const state = liveWatchState();
+  return {
+    scope: "window",
+    locked_hwnd: Number.isInteger(hwnd) && hwnd >= 0 ? hwnd : 0,
+    locked_title: item?.title || (state.locked_hwnd === hwnd ? state.locked_title : ""),
+    locked_process: item?.process_name || (state.locked_hwnd === hwnd ? state.locked_process : ""),
+  };
+}
+function startLiveWatchFromControls(callback = preferenceResult) {
+  if (!preferencesBridge?.startLiveWatch) return;
+  const target = selectedLiveWatchTarget();
+  preferencesBridge.startLiveWatch(JSON.stringify({
+    ...target,
+    pace: $("avatar-live-watch-pace")?.value || "normal",
+    allow_fullscreen: $("avatar-live-watch-fullscreen")?.checked !== false,
+  }), callback);
+}
+function refreshWatchableWindows() {
+  if (!preferencesBridge?.listWatchableWindows) return;
+  const select = $("avatar-live-watch-target");
+  if (!select) return;
+  const previous = select.value || "screen";
+  preferencesBridge.listWatchableWindows(raw => {
+    const result = parseBridgePayload(raw, {ok: false, windows: []});
+    liveWatchWindows = Array.isArray(result.windows) ? result.windows : [];
+    const state = liveWatchState();
+    const lockedValue = state.scope === "window" && state.locked_hwnd
+      ? `window:${state.locked_hwnd}` : "";
+    const values = new Map(liveWatchWindows
+      .filter(item => item && item.hwnd != null)
+      .map(item => [`window:${item.hwnd}`, item]));
+    if (lockedValue && !values.has(lockedValue)) {
+      liveWatchWindows.push({
+        hwnd: state.locked_hwnd, title: state.locked_title || "已锁定窗口",
+        process_name: state.locked_process || "", display_label: state.locked_title || "已锁定窗口",
+        is_fullscreen: false, is_minimized: false,
+      });
+    }
+    select.replaceChildren(new Option("整个屏幕（自动跟随当前窗口）", "screen"));
+    for (const item of liveWatchWindows) {
+      if (item == null || item.hwnd == null) continue;
+      const option = new Option(
+        item.display_label || item.title || item.process_name || `窗口 ${item.hwnd}`,
+        `window:${item.hwnd}`,
+      );
+      option.disabled = item.is_minimized === true;
+      select.append(option);
+    }
+    const preferred = [previous, lockedValue, "screen"].find(value => value && [...select.options].some(option => option.value === value));
+    select.value = preferred || "screen";
+  });
+}
+if ($("avatar-live-watch-refresh-windows")) $("avatar-live-watch-refresh-windows").onclick = refreshWatchableWindows;
+if ($("avatar-live-watch-toggle")) $("avatar-live-watch-toggle").onclick = () => {
+  if (liveWatchState().active) preferencesBridge?.stopLiveWatch?.(preferenceResult);
+  else startLiveWatchFromControls();
+};
+if ($("avatar-live-watch-target")) $("avatar-live-watch-target").onchange = () => {
+  if (liveWatchState().active) startLiveWatchFromControls();
+};
+if ($("avatar-live-watch-pause")) $("avatar-live-watch-pause").onclick = () => {
+  const state = liveWatchState();
+  preferencesBridge?.setLiveWatchPaused?.(!state.paused, preferenceResult);
+};
+if ($("avatar-live-watch-pace")) $("avatar-live-watch-pace").onchange = saveScreenCompanion;
+if ($("avatar-live-watch-fullscreen")) $("avatar-live-watch-fullscreen").onchange = saveScreenCompanion;
+if ($("avatar-live-watch-max-frames")) {
+  $("avatar-live-watch-max-frames").oninput = () => {
+    $("avatar-live-watch-max-frames-value").textContent = `${$("avatar-live-watch-max-frames").value} 帧`;
+  };
+  $("avatar-live-watch-max-frames").onchange = saveScreenCompanion;
+}
+if ($("avatar-live-watch-buffer-seconds")) {
+  $("avatar-live-watch-buffer-seconds").oninput = () => {
+    $("avatar-live-watch-buffer-seconds-value").textContent = `${$("avatar-live-watch-buffer-seconds").value} 秒`;
+  };
+  $("avatar-live-watch-buffer-seconds").onchange = saveScreenCompanion;
 }
 $("avatar-screen-model-pick").onclick = () => openProviderModelPicker("companion", $("avatar-screen-model-pick"));
 $("avatar-screen-model-follow").onclick = () => {
@@ -3430,10 +3591,19 @@ new QWebChannel(qt.webChannelTransport, channel => {
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
   window.FireflyReading?.init(channel.objects.reading, bridge);
   window.FireflyNovel?.init(channel.objects.novel, bridge);
+  window.FireflyVoice?.init(channel.objects.voice);
   window.usageUI?.bind(channel.objects.usage);
   window.reviewUI.bind(channel.objects.review);
   window.workspaceUI?.bind(bridge, channel.objects.review);
   preferencesBridge.changed.connect(applyPreferences);
+  if (preferencesBridge?.liveWatchChanged) {
+    preferencesBridge.liveWatchChanged.connect(raw => {
+      const liveState = parseBridgePayload(raw, null);
+      if (!liveState || typeof liveState !== "object") return;
+      preferencesState.live_watch_state = liveState;
+      renderLiveWatchState(liveState);
+    });
+  }
   preferencesBridge.updateProgress.connect(raw => {
     const payload = parseBridgePayload(raw, {});
     renderUpdateProgress(payload);
