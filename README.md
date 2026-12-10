@@ -236,6 +236,7 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 在桌面端左下角「设置 → 语音合成」中可自由选择以下方案（仅聊天与桌面陪伴播报，写作和编程模式保持静音）：
 
 - **本地 GPT-SoVITS v4（推荐，免费离线）**：
+  - **硬件要求**：推荐 **NVIDIA 独立显卡（6GB 及以上显存，支持 CUDA）**；4GB 显存可开启半精度（FP16）尝试；无 NVIDIA 独显 / 仅核显或纯 CPU 电脑建议直接选下方云端 TTS。
   1. 从 [GitHub Releases](https://github.com/whereareme/FireFlyCCW/releases) 下载可选附件 `firefly-v4-voice-pack.zip` 并解压（仅供个人学习与体验，严禁商用）；
   2. 下载官方 **GPT-SoVITS v4 Windows 整合包**（[官方中文语雀文档与国内网盘](https://www.yuque.com/baicaigongchang1145haoyuangong/ib3g1e) / [Hugging Face](https://huggingface.co/lj1995/GPT-SoVITS-windows-package)）并解压到纯英文目录；
   3. 在设置页分别选择语音包文件夹和 GPT-SoVITS 整合包根目录，点击启动/测试即可自动后台托管运行（退出桌宠自动关闭释放显存）。

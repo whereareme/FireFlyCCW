@@ -19,8 +19,9 @@
 ### 优化与修复
 - **修复 Live2D 表情与动作切换稳定性问题**：完善动作切换时的状态机重置、重复触发同一表情的恢复逻辑与渲染循环唤醒，减少表情偶发不生效或残影。
 
-### 流萤本地语音包附件（可选下载）
+### 流萤本地语音包附件与硬件要求（可选下载）
 - 本版本 Release 附件提供 **`firefly-v4-voice-pack.zip`**（约 198 MB，含流萤 v4 模型权重、默认与 7 组情绪参考音及调优参数）。
+- **硬件要求**：本地运行 GPT-SoVITS v4 推荐 **NVIDIA 独立显卡（6GB 及以上显存，支持 CUDA）**；4GB 显存需开启半精度（FP16），速度会略慢；**无 NVIDIA 独显 / 仅核显或纯 CPU 电脑不建议本地运行，请直接使用免显卡的云端 TTS（Fish Audio / 硅基流动）**。
 - 如需使用本地语音，请另行下载官方 **GPT-SoVITS v4 Windows 整合包**（[中文语雀文档与国内网盘](https://www.yuque.com/baicaigongchang1145haoyuangong/ib3g1e) / [Hugging Face](https://huggingface.co/lj1995/GPT-SoVITS-windows-package)），在「设置 → 语音合成 → 本地 GPT-SoVITS」分别导入语音包与绑定整合包目录即可一键启动。语音包仅供个人学习与桌面陪伴体验，严禁商用。
 
 ## v0.2.0 (2026-12-09)
