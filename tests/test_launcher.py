@@ -609,3 +609,172 @@ def test_restart_command_defaults_to_python(tmp_path: Path):
         "desktop",
     ]
 
+
+def test_restart_command_prefers_native_exe_for_pending_wheel(tmp_path: Path):
+    bundle = tmp_path / "FireFlyCCW (exe)"
+    (bundle / "app").mkdir(parents=True)
+    executable = bundle / "app" / "python" / "python.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"")
+    (bundle / "app" / "pending-wheel.txt").write_text("fireflyccw-0.3.1-py3-none-any.whl\n")
+    (bundle / "FireFlyCCW.exe").write_bytes(b"MZ")
+    (bundle / "start-fireflyccw.cmd").write_text("@echo off\n", encoding="ascii")
+
+    assert desktop._restart_command(executable=executable, platform="win32") == [
+        str(bundle / "FireFlyCCW.exe"),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native FireFlyCCW.exe launcher tests")
+def test_native_exe_launcher_install_mirror_fallback_repair_and_pending_wheel(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "build_windows_release", REPO_ROOT / "scripts" / "build_windows_release.py"
+    )
+    assert spec is not None and spec.loader is not None
+    build_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_mod)
+
+    compiled_exe = build_mod.compile_windows_launcher(
+        repo_root=REPO_ROOT,
+        output_exe=tmp_path / "compiled" / "FireFlyCCW.exe",
+        version="0.3.1",
+    )
+    assert compiled_exe.is_file() and compiled_exe.stat().st_size > 10_000
+
+    # 1) Installed mode: first run falls back across mirrors, writes APPDATA log, caches on 2nd run, clears on --repair
+    bundle = tmp_path / "FireFlyCCW (Installed) & Test"
+    app_dir = bundle / "app"
+    bundled_py_dir = app_dir / "python"
+    bundled_py_dir.mkdir(parents=True)
+    shutil.copy2(compiled_exe, bundle / "FireFlyCCW.exe")
+    (app_dir / "dist-mode.txt").write_text("installed\r\n", encoding="ascii")
+    (app_dir / "fireflyccw-0.3.1-py3-none-any.whl").write_bytes(b"fake-wheel")
+    (app_dir / "requirements.lock.txt").write_text("pydantic==2.12.0\r\nhttpx==0.28.1\r\n", encoding="utf-8")
+    (app_dir / ".python-version").write_text("3.12\r\n", encoding="ascii")
+    (app_dir / "package-stamp.txt").write_text("0.3.1-exetest\r\n", encoding="ascii")
+    (bundled_py_dir / "python.exe").write_bytes(b"placeholder")
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    uv_calls_log = tmp_path / "uv-exe-calls.log"
+    real_python = sys.executable
+    fake_uv_py = tmp_path / "fake_uv.py"
+    fake_uv_py.write_text(
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"log_path = Path({str(uv_calls_log)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with log_path.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(args) + '\\n')\n"
+        "if args and args[0] == '--version':\n"
+        "    print('uv 0.9.0-test')\n"
+        "    sys.exit(0)\n"
+        "if args and args[0] == 'venv':\n"
+        f"    sys.exit(subprocess.call([{str(real_python)!r}, '-m', 'venv', '--without-pip', '.venv']))\n"
+        "if args and args[0] == 'pip':\n"
+        "    joined = ' '.join(args)\n"
+        "    if 'mirror1.example' in joined:\n"
+        "        sys.exit(2)\n"
+        "    print('Resolved 2 packages in 0.2s', file=sys.stderr)\n"
+        "    print('Downloading pydantic', file=sys.stderr)\n"
+        "    print('Installed 2 packages in 0.1s', file=sys.stderr)\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    (fake_bin / "uv.cmd").write_text(
+        f"@echo off\r\n\"{real_python}\" \"{fake_uv_py}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+        encoding="ascii",
+    )
+
+    appdata = tmp_path / "appdata"
+    env = {
+        "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+        "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+        "PATH": f"{fake_bin};{os.path.join(os.environ.get('SystemRoot', r'C:\\Windows'), 'System32')}",
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
+        "APPDATA": str(appdata),
+        "USERPROFILE": str(tmp_path / "home"),
+        "LOCALAPPDATA": str(tmp_path / "local"),
+        "FIREFLY_PYPI_MIRRORS": "https://mirror1.example/simple https://mirror2.example/simple",
+    }
+
+    first = subprocess.run(
+        [str(bundle / "FireFlyCCW.exe"), "--setup-only", "--no-ui"],
+        env=env,
+        timeout=30,
+    )
+    assert first.returncode == 0
+    assert (bundle / ".venv" / ".fireflyccw-env-stamp").is_file()
+    installed_log = appdata / "FireFlyCCW" / ".fireflycw" / "logs" / "launcher.log"
+    assert installed_log.is_file()
+    assert not (bundle / ".fireflycw").exists()
+    calls = uv_calls_log.read_text(encoding="utf-8")
+    assert "--no-python-downloads" in calls
+    assert "mirror1.example" in calls
+    assert "mirror2.example" in calls
+    assert "--no-deps --force-reinstall" in calls
+    assert "Mirror failed with exit code 2; trying next mirror" in installed_log.read_text(encoding="utf-8")
+
+    # 2) Cached second run skips uv completely
+    uv_calls_log.unlink()
+    second = subprocess.run(
+        [str(bundle / "FireFlyCCW.exe"), "--setup-only", "--no-ui"],
+        env=env,
+        timeout=30,
+    )
+    assert second.returncode == 0
+    assert not uv_calls_log.exists()
+
+    # 3) Repair flag forces venv --clear
+    repaired = subprocess.run(
+        [str(bundle / "FireFlyCCW.exe"), "--repair", "--no-ui"],
+        env=env,
+        timeout=30,
+    )
+    assert repaired.returncode == 0
+    assert "--clear" in uv_calls_log.read_text(encoding="utf-8")
+
+    # 4) Portable mode applies pending offline wheel without creating .venv
+    portable = tmp_path / "FireFlyCCW (PortablePending)"
+    p_app = portable / "app"
+    p_py = p_app / "python"
+    p_py.mkdir(parents=True)
+    shutil.copy2(compiled_exe, portable / "FireFlyCCW.exe")
+    (p_app / "dist-mode.txt").write_text("portable\r\n", encoding="ascii")
+    wheel_name = "fireflyccw-0.3.2-py3-none-any.whl"
+    (p_app / wheel_name).write_bytes(b"fake-wheel")
+    (p_app / "requirements.lock.txt").write_text("pydantic==2.12.0\r\n", encoding="utf-8")
+    (p_app / "package-stamp.txt").write_text("0.3.2-new\r\n", encoding="ascii")
+    (p_app / "pending-wheel.txt").write_text(wheel_name + "\r\n", encoding="ascii")
+    (p_py / ".fireflyccw-env-stamp").write_text("0.3.1-old\r\n", encoding="ascii")
+    shutil.copy2(sys.executable, p_py / "python.exe")
+
+    uv_calls_log.unlink()
+    pending_run = subprocess.run(
+        [str(portable / "FireFlyCCW.exe"), "--setup-only", "--no-ui"],
+        env=env,
+        timeout=30,
+    )
+    assert pending_run.returncode == 0
+    p_calls = uv_calls_log.read_text(encoding="utf-8")
+    for flag in ("--offline", "--link-mode=copy", "--cache-dir", "--no-deps", "--reinstall"):
+        assert flag in p_calls
+    assert not (portable / ".venv").exists()
+    assert not (p_app / "pending-wheel.txt").exists()
+    assert (p_py / ".fireflyccw-env-stamp").read_bytes() == (p_app / "package-stamp.txt").read_bytes()
+
+    # 5) Real GUI window preview render smoke test
+    preview_png = tmp_path / "launcher-preview.png"
+    gui_run = subprocess.run(
+        [str(bundle / "FireFlyCCW.exe"), "--preview-screenshot", str(preview_png)],
+        env=env,
+        timeout=30,
+    )
+    assert gui_run.returncode == 0
+    assert preview_png.is_file() and preview_png.stat().st_size > 2_000
+
+

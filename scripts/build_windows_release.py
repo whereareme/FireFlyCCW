@@ -67,6 +67,93 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def find_csc_executable() -> Path:
+    candidates: list[Path] = []
+    win_dir = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    candidates.extend(
+        [
+            win_dir / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+            win_dir / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+        ]
+    )
+    which_csc = shutil.which("csc")
+    if which_csc:
+        candidates.append(Path(which_csc))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise RuntimeError(
+        "Could not locate Windows .NET C# compiler (csc.exe) to build FireFlyCCW.exe."
+    )
+
+
+def _normalize_assembly_version(version: str) -> str:
+    parts: list[str] = []
+    for token in version.split("-")[0].split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        parts.append(digits or "0")
+    while len(parts) < 4:
+        parts.append("0")
+    return ".".join(parts[:4])
+
+
+def compile_windows_launcher(
+    *,
+    repo_root: Path,
+    output_exe: Path,
+    version: str,
+) -> Path:
+    """Compile packaging/windows/launcher/FireFlyLauncher.cs into a native GUI FireFlyCCW.exe."""
+    source_cs = repo_root / "packaging" / "windows" / "launcher" / "FireFlyLauncher.cs"
+    if not source_cs.is_file():
+        raise FileNotFoundError(f"Missing Windows launcher source: {source_cs}")
+    icon_src = repo_root / "src" / "fireflyccw" / "conversation" / "web" / "assets" / "firefly_avatar.ico"
+    if not icon_src.is_file():
+        raise FileNotFoundError(f"Missing application icon: {icon_src}")
+
+    csc_exe = find_csc_executable()
+    output_exe = output_exe.resolve()
+    output_exe.parent.mkdir(parents=True, exist_ok=True)
+
+    asm_version = _normalize_assembly_version(version)
+    version_cs = output_exe.parent / "FireFlyLauncherVersion.g.cs"
+    version_cs.write_text(
+        "using System.Reflection;\n"
+        f"[assembly: AssemblyVersion(\"{asm_version}\")]\n"
+        f"[assembly: AssemblyFileVersion(\"{asm_version}\")]\n"
+        f"[assembly: AssemblyInformationalVersion(\"{version}\")]\n",
+        encoding="utf-8",
+    )
+    try:
+        run_checked(
+            [
+                str(csc_exe),
+                "/nologo",
+                "/utf8output",
+                "/codepage:65001",
+                "/warnaserror",
+                "/optimize+",
+                "/platform:anycpu",
+                "/target:winexe",
+                f"/win32icon:{icon_src.resolve()}",
+                "/r:System.dll",
+                "/r:System.Core.dll",
+                "/r:System.Drawing.dll",
+                "/r:System.Windows.Forms.dll",
+                f"/out:{output_exe}",
+                str(source_cs.resolve()),
+                str(version_cs.resolve()),
+            ],
+            cwd=repo_root,
+        )
+    finally:
+        version_cs.unlink(missing_ok=True)
+
+    if not output_exe.is_file():
+        raise RuntimeError(f"Expected compiled launcher was not created: {output_exe}")
+    return output_exe
+
+
 def find_uv_executable() -> Path:
     candidates: list[Path] = []
     which_uv = shutil.which("uv")
@@ -249,18 +336,18 @@ def make_user_guide(*, version: str, mode: str, preinstalled: bool = False) -> s
         step2 = (
             "2. 开箱即用（全量离线包，无需下载依赖）\n"
             "   - 本便携包已内置独立 Python 3.12 与全部运行依赖，解压后即可直接离线启动。\n"
-            "   - 双击 start-fireflyccw.cmd 直接启动 Live2D 与三模式对话窗口，无需等待依赖下载。\n"
+            "   - 双击 FireFlyCCW.exe 直接启动 Live2D 与三模式对话窗口，无命令行黑框。\n"
             "   - 打开界面无需先配置 API Key；进入软件后可在左下角「设置」中接入 DeepSeek、通义千问、\n"
             "     智谱 GLM、Kimi、硅基流动、本地 Ollama 或 OpenAI/Anthropic 兼容接口。\n\n"
         )
     else:
         title = f"FireFlyCCW v{version} ({'Windows 便携版' if mode == 'portable' else 'Windows 安装版'}) 使用说明"
         step2 = (
-            "2. 首次启动自动安装依赖（无需梯子，正常联网即可）\n"
+            "2. 首次启动可视化进度条自动安装依赖（无需梯子，正常联网即可）\n"
             "   - 本包已内置 uv 与独立 Python 3.12 运行时，无需访问 GitHub 或手动装 Python。\n"
-            "   - 首次启动会自动从国内镜像源（清华大学 → 阿里云 → 腾讯云 → PyPI 官方源自动切换）\n"
-            "     下载运行依赖到程序自带的 .venv 目录，一般 15~60 秒完成，请耐心等待不要关闭黑框。\n"
-            "   - 安装完成后自动启动 Live2D 与三模式对话窗口；后续启动直接复用本地环境秒开。\n"
+            "   - 首次打开 FireFlyCCW.exe 会弹出图形化进度窗口，自动从国内镜像源\n"
+            "     （清华大学 → 阿里云 → 腾讯云 → PyPI 官方源自动切换）下载运行依赖，一般 15~60 秒完成。\n"
+            "   - 安装完成后自动打开 Live2D 与三模式对话窗口；后续启动无黑框直接秒开。\n"
             "   - 打开界面无需先配置 API Key；进入软件后可在左下角「设置」中接入 DeepSeek、通义千问、\n"
             "     智谱 GLM、Kimi、硅基流动、本地 Ollama 或 OpenAI/Anthropic 兼容接口。\n\n"
         )
@@ -269,7 +356,7 @@ def make_user_guide(*, version: str, mode: str, preinstalled: bool = False) -> s
         "============================================================\n\n"
         "1. 启动方法\n"
         "   - 便携版请先将压缩包完整解压到普通文件夹（不要在压缩包预览中直接双击）。\n"
-        "   - 双击 start-fireflyccw.cmd（安装版可直接点桌面或开始菜单中的 FireFlyCCW 图标）。\n\n"
+        "   - 双击 FireFlyCCW.exe（安装版可直接点桌面或开始菜单中的 FireFlyCCW 图标；命令行兼容入口仍保留 start-fireflyccw.cmd）。\n\n"
         + step2
         + "3. 自定义镜像或代理（可选，用于热更新或环境修复）\n"
         "   - 如需指定自定义镜像或公司代理，可在终端设置环境变量后再启动：\n"
@@ -296,10 +383,11 @@ def make_install_notice(version: str) -> str:
         "What is included & what happens on first launch:\n"
         "1. uv and standalone Python 3.12 are ALREADY bundled inside this package\n"
         "   (no GitHub/astral.sh access required).\n"
-        "2. On first launch, FireFlyCCW automatically downloads locked Python\n"
-        "   packages into its private .venv using fast domestic PyPI mirrors\n"
+        "2. On first launch, FireFlyCCW.exe shows a visual setup progress window\n"
+        "   and automatically downloads locked Python packages into its private\n"
+        "   .venv using fast domestic PyPI mirrors\n"
         "   (Tsinghua -> Aliyun -> Tencent -> official PyPI fallback).\n"
-        "3. Subsequent launches reuse the local environment directly.\n\n"
+        "3. Subsequent launches open FireFlyCCW directly without any console window.\n\n"
         "User data & logs are stored in:\n"
         "  %APPDATA%\\FireFlyCCW\\.fireflycw\\\n"
         "Upgrading or uninstalling preserves your conversations and settings.\n\n"
@@ -394,6 +482,7 @@ def populate_bundle(
     mode: str,
     bundled_uv: Path | None,
     bundled_python_dir: Path | None,
+    launcher_exe: Path | None = None,
     preinstall_deps: bool = False,
 ) -> None:
     if target_dir.exists():
@@ -405,6 +494,7 @@ def populate_bundle(
     shutil.copy2(requirements_path, app_dir / "requirements.lock.txt")
     shutil.copy2(repo_root / ".python-version", app_dir / ".python-version")
     write_crlf(app_dir / "package-stamp.txt", stamp_text + "\n", encoding="ascii")
+    write_crlf(app_dir / "dist-mode.txt", mode + "\n", encoding="ascii")
 
     runtime_launcher = (repo_root / "packaging" / "windows" / "runtime-launcher.cmd").read_text(
         encoding="ascii"
@@ -415,6 +505,13 @@ def populate_bundle(
     if not icon_src.is_file():
         raise FileNotFoundError(f"Missing application icon: {icon_src}")
     shutil.copy2(icon_src, app_dir / "firefly_avatar.ico")
+    avatar_png_src = repo_root / "src" / "fireflyccw" / "conversation" / "web" / "assets" / "firefly_avatar.png"
+    if avatar_png_src.is_file():
+        shutil.copy2(avatar_png_src, app_dir / "firefly_avatar.png")
+    if launcher_exe is not None:
+        if not launcher_exe.is_file():
+            raise FileNotFoundError(f"Missing compiled Windows launcher EXE: {launcher_exe}")
+        shutil.copy2(launcher_exe, target_dir / "FireFlyCCW.exe")
 
     if bundled_uv is not None:
         bin_dir = app_dir / "bin"
@@ -630,6 +727,12 @@ def main() -> int:
     ]
     stamp_text = f"{version}-{hashlib.sha256(':'.join(stamp_parts).encode('ascii')).hexdigest()[:12]}"
 
+    launcher_exe = compile_windows_launcher(
+        repo_root=repo_root,
+        output_exe=staging_dir / "FireFlyCCW.exe",
+        version=version,
+    )
+
     portable_dir = staging_dir / "portable"
     populate_bundle(
         repo_root=repo_root,
@@ -641,6 +744,7 @@ def main() -> int:
         mode="portable",
         bundled_uv=bundled_uv,
         bundled_python_dir=bundled_python_dir,
+        launcher_exe=launcher_exe,
         preinstall_deps=not args.no_bundle_runtime and not args.slim_portable,
     )
     portable_zip = create_portable_zip(
@@ -660,6 +764,7 @@ def main() -> int:
         mode="installed",
         bundled_uv=bundled_uv,
         bundled_python_dir=bundled_python_dir,
+        launcher_exe=launcher_exe,
     )
     installer_exe = build_installer(
         repo_root=repo_root,

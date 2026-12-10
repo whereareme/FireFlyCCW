@@ -2,7 +2,7 @@
 ; Built via scripts/build_windows_release.py
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\staging\installer"
@@ -11,7 +11,7 @@
   #define OutputDir "..\..\dist\release"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "FireFlyCCW-v0.3.0-windows-setup"
+  #define OutputBaseFilename "FireFlyCCW-v0.3.1-windows-setup"
 #endif
 
 [Setup]
@@ -49,15 +49,15 @@ Name: "desktopicon"; Description: "Create a desktop shortcut (FireFlyCCW)"; Grou
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\FireFlyCCW"; Filename: "{app}\start-fireflyccw.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"
-Name: "{group}\Repair FireFlyCCW Environment"; Filename: "{app}\repair-env.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"
+Name: "{group}\FireFlyCCW"; Filename: "{app}\FireFlyCCW.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"
+Name: "{group}\Repair FireFlyCCW Environment"; Filename: "{app}\FireFlyCCW.exe"; Parameters: "--repair"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"
 Name: "{group}\Open FireFlyCCW Logs"; Filename: "{app}\open-logs.cmd"; WorkingDir: "{app}"
 Name: "{group}\Quick Start Guide"; Filename: "{app}\README-Windows.txt"; WorkingDir: "{app}"
 Name: "{group}\Uninstall FireFlyCCW"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\FireFlyCCW"; Filename: "{app}\start-fireflyccw.cmd"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"; Tasks: desktopicon
+Name: "{autodesktop}\FireFlyCCW"; Filename: "{app}\FireFlyCCW.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app\firefly_avatar.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\start-fireflyccw.cmd"; Description: "Launch FireFlyCCW now (first run automatically downloads Python 3.12 and dependencies)"; Flags: nowait postinstall skipifsilent shellexec
+Filename: "{app}\FireFlyCCW.exe"; Description: "Launch FireFlyCCW now (first run shows a progress bar while preparing dependencies)"; Flags: nowait postinstall skipifsilent shellexec
 
 [UninstallDelete]
 ; Remove managed runtime environment while preserving user data under %APPDATA%\FireFlyCCW\.fireflycw

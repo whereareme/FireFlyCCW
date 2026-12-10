@@ -75,7 +75,8 @@ def _packaged_bundle_root(executable: str | Path | None = None) -> Path | None:
     executable_path = Path(executable or sys.executable).resolve()
     for candidate in (executable_path.parent.parent.parent, executable_path.parent.parent):
         if (candidate / "app").is_dir() and (
-            (candidate / "start-fireflyccw.cmd").is_file()
+            (candidate / "FireFlyCCW.exe").is_file()
+            or (candidate / "start-fireflyccw.cmd").is_file()
             or (candidate / "app" / "runtime-launcher.cmd").is_file()
         ):
             return candidate
@@ -86,10 +87,11 @@ def _restart_command(*, executable: str | Path | None = None, platform: str | No
     current_platform = sys.platform if platform is None else platform
     bundle_root = _packaged_bundle_root(executable)
     if current_platform == "win32" and bundle_root is not None:
-        if (bundle_root / "app" / "pending-wheel.txt").is_file() and (
-            bundle_root / "start-fireflyccw.cmd"
-        ).is_file():
-            return ["cmd.exe", "/c", str(bundle_root / "start-fireflyccw.cmd")]
+        if (bundle_root / "app" / "pending-wheel.txt").is_file():
+            if (bundle_root / "FireFlyCCW.exe").is_file():
+                return [str(bundle_root / "FireFlyCCW.exe")]
+            if (bundle_root / "start-fireflyccw.cmd").is_file():
+                return ["cmd.exe", "/c", str(bundle_root / "start-fireflyccw.cmd")]
     return [str(executable or sys.executable), "-m", "fireflyccw.cli", "desktop"]
 
 
@@ -3149,7 +3151,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         bundle_root = _packaged_bundle_root()
         subprocess.Popen(
             restart_command,
-            cwd=str(bundle_root if restart_command[0].lower() == "cmd.exe" and bundle_root else PROJECT_ROOT),
+            cwd=str(bundle_root if (restart_command[0].lower() == "cmd.exe" or restart_command[0].lower().endswith("fireflyccw.exe")) and bundle_root else PROJECT_ROOT),
             env=environment,
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )

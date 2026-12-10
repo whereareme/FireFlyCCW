@@ -113,19 +113,24 @@ jobs:
           if (Test-Path $extractRoot) { Remove-Item -Recurse -Force $extractRoot }
           Expand-Archive -Path $zip.FullName -DestinationPath $extractRoot -Force
           $bundleDir = Get-ChildItem $extractRoot -Directory | Select-Object -First 1
+          if (-not (Test-Path (Join-Path $bundleDir.FullName "FireFlyCCW.exe"))) { throw "Native FireFlyCCW.exe launcher missing" }
           if (-not (Test-Path (Join-Path $bundleDir.FullName "app\bin\uv.exe"))) { throw "Bundled uv.exe missing" }
           if (-not (Test-Path (Join-Path $bundleDir.FullName "app\python\python.exe"))) { throw "Bundled python.exe missing" }
           if (-not (Test-Path (Join-Path $bundleDir.FullName "app\python\.fireflyccw-env-stamp"))) { throw "Preinstalled bundled Python env stamp missing" }
 
           # Verify the full portable package launches completely offline with minimal PATH
-          # and zero dependency downloads (no .venv creation required).
+          # and zero dependency downloads (no .venv creation required) via both FireFlyCCW.exe and start-fireflyccw.cmd.
           $savedPath = $env:PATH
           try {
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             $env:FIREFLY_NO_AUTO_INSTALL = "1"
             $env:FIREFLY_NO_PAUSE = "1"
             $env:FIREFLY_SETUP_ONLY = "1"
+            $env:FIREFLY_NO_UI = "1"
             $env:UV_OFFLINE = "1"
+            & (Join-Path $bundleDir.FullName "FireFlyCCW.exe") --setup-only --no-ui
+            if ($LASTEXITCODE -ne 0) { throw "Offline FireFlyCCW.exe failed with exit code $LASTEXITCODE" }
+            if (Test-Path (Join-Path $bundleDir.FullName ".venv")) { throw "Full portable package unexpectedly created .venv via FireFlyCCW.exe" }
             & (Join-Path $bundleDir.FullName "start-fireflyccw.cmd")
             if ($LASTEXITCODE -ne 0) { throw "Offline start-fireflyccw.cmd failed with exit code $LASTEXITCODE" }
             if (Test-Path (Join-Path $bundleDir.FullName ".venv")) { throw "Full portable package unexpectedly created .venv" }
@@ -134,6 +139,7 @@ jobs:
             Remove-Item Env:FIREFLY_NO_AUTO_INSTALL -ErrorAction SilentlyContinue
             Remove-Item Env:FIREFLY_NO_PAUSE -ErrorAction SilentlyContinue
             Remove-Item Env:FIREFLY_SETUP_ONLY -ErrorAction SilentlyContinue
+            Remove-Item Env:FIREFLY_NO_UI -ErrorAction SilentlyContinue
             Remove-Item Env:UV_OFFLINE -ErrorAction SilentlyContinue
           }
 
@@ -167,14 +173,14 @@ jobs:
           面向不熟悉源码/命令行、以及**国内无梯子网络环境**的 Windows 用户，提供**安装包**与**全量离线便携包**两种形式：
 
           - **全量便携包（免安装绿色版 · 解压即开）**：`FireFlyCCW-v__VERSION__-windows-portable.zip`
-            - 已**预装独立 Python 3.12 及全部运行依赖**（PySide6 / WebEngine / Deep Agents 等），完整解压到任意普通文件夹后，双击 `start-fireflyccw.cmd` **无需联网下载依赖即可直接秒开**。
+            - 已**预装独立 Python 3.12 及全部运行依赖**（PySide6 / WebEngine / Deep Agents 等），完整解压到任意普通文件夹后，直接双击 **`FireFlyCCW.exe`** 即可无黑框离线秒开。
             - 所有聊天数据与日志（`.fireflycw\`）全部保存在解压目录内，可直接拷贝带走，也支持应用内一键热更新。
           - **安装包（精简下载）**：`FireFlyCCW-v__VERSION__-windows-setup.exe`
-            - 体积小巧（约 38 MB），内置 `uv` 和独立 Python 3.12，首次启动自动按 **清华大学 → 阿里云 → 腾讯云 → PyPI 官方源** 顺序下载依赖。
+            - 体积小巧（约 40 MB），内置原生 **`FireFlyCCW.exe`** 启动器、`uv` 和独立 Python 3.12。首次启动会弹出**图形化依赖安装进度条**（不再出现黑框终端），自动按 **清华大学 → 阿里云 → 腾讯云 → PyPI 官方源** 顺序下载依赖，后续启动无黑框秒开。
             - 图形化安装向导，免管理员权限（默认装到 `%LOCALAPPDATA%\Programs\FireFlyCCW`），自动创建桌面与开始菜单快捷方式；数据保存在 `%APPDATA%\FireFlyCCW\.fireflycw\`，升级或卸载不丢失数据。
 
           ### 首次运行与排查说明
-          1. **全量便携包**解压后直接双击 `start-fireflyccw.cmd` 即可启动；**安装包**首次启动需要正常联网从国内镜像自动下载依赖（一般 15~60 秒，请勿关闭命令行窗口），完成后后续秒开。
+          1. **全量便携包**解压后直接双击 `FireFlyCCW.exe` 即可启动；**安装包**首次启动会显示可视化进度条自动从国内镜像下载依赖（一般 15~60 秒，可展开查看日志，完成后自动打开桌面端）。
           2. 打开界面无需先配 API Key；进入软件后可在左下角「设置」中配置 DeepSeek、通义千问、智谱 GLM、Kimi、硅基流动、本地 Ollama 或 OpenAI/Anthropic 兼容接口。
           3. 若环境损坏或移动便携目录后异常，可运行 `repair-env.cmd` 一键重建依赖环境（不删除用户数据）。
           4. 如遇启动失败，窗口会自动暂停并保存日志到 `launcher.log`（以及桌面异常栈 `desktop-error.log`），可运行 `open-logs.cmd` 打开日志目录并提交 Issue 反馈。
