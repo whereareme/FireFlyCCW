@@ -128,8 +128,8 @@ jobs:
             $env:FIREFLY_SETUP_ONLY = "1"
             $env:FIREFLY_NO_UI = "1"
             $env:UV_OFFLINE = "1"
-            & (Join-Path $bundleDir.FullName "FireFlyCCW.exe") --setup-only --no-ui
-            if ($LASTEXITCODE -ne 0) { throw "Offline FireFlyCCW.exe failed with exit code $LASTEXITCODE" }
+            $exeProc = Start-Process -FilePath (Join-Path $bundleDir.FullName "FireFlyCCW.exe") -ArgumentList "--setup-only", "--no-ui" -PassThru -Wait
+            if ($exeProc.ExitCode -ne 0) { throw "Offline FireFlyCCW.exe failed with exit code $($exeProc.ExitCode)" }
             if (Test-Path (Join-Path $bundleDir.FullName ".venv")) { throw "Full portable package unexpectedly created .venv via FireFlyCCW.exe" }
             & (Join-Path $bundleDir.FullName "start-fireflyccw.cmd")
             if ($LASTEXITCODE -ne 0) { throw "Offline start-fireflyccw.cmd failed with exit code $LASTEXITCODE" }
