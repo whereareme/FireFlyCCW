@@ -2,7 +2,7 @@
 ; Built via scripts/build_windows_release.py
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.3.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\staging\installer"
@@ -11,7 +11,7 @@
   #define OutputDir "..\..\dist\release"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "FireFlyCCW-v0.2.0-windows-setup"
+  #define OutputBaseFilename "FireFlyCCW-v0.3.0-windows-setup"
 #endif
 
 [Setup]
