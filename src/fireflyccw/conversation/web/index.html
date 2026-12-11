@@ -1326,10 +1326,42 @@
           <div class="size-control"><output id="avatar-size-value" for="avatar-size">430 px</output><input id="avatar-size" type="range" min="240" max="900" step="1" value="430"></div>
         </div>
         <div class="preference-row">
+          <div><label for="avatar-mouse-follow-range">鼠标跟随范围</label><p>默认仅在角色窗口内跟随鼠标；向右拖动可扩大周边感应距离，拉到最右为全屏跟随。</p></div>
+          <div class="size-control">
+            <div class="size-control-head">
+              <output id="avatar-mouse-follow-range-value" for="avatar-mouse-follow-range">仅角色内（默认）</output>
+            </div>
+            <input id="avatar-mouse-follow-range" type="range" min="0" max="1550" step="50" value="0">
+          </div>
+        </div>
+        <div class="preference-row">
           <div><span class="preference-label">角色位置</span><p>将角色移回主屏幕右下角。</p></div>
           <button type="button" id="reset-avatar" class="secondary-button">重置位置</button>
         </div>
       </fieldset>
+      <div class="settings-divider" aria-hidden="true"></div>
+      <h3 class="literature-heading">气泡与陪看浮条</h3>
+      <p class="panel-intro">控制桌面气泡对话框与实时陪看浮条的透明度和鼠标穿透，打游戏时不怕误触卡视角；桌宠本体仍可正常右键操作。</p>
+      <div class="preference-row">
+        <div><label for="avatar-overlay-click-through">锁定穿透（忽略鼠标）</label><p>开启后鼠标和点击会直接穿透气泡与陪看浮条，不会干扰游戏视角或操作。</p></div>
+        <input id="avatar-overlay-click-through" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
+        <div><label for="avatar-overlay-opacity">浮层透明度</label><p>独立调节气泡与陪看浮条的不透明度（25%–100%），可与锁定穿透自由组合。</p></div>
+        <div class="size-control">
+          <div class="size-control-head">
+            <output id="avatar-overlay-opacity-value" for="avatar-overlay-opacity">100%</output>
+          </div>
+          <input id="avatar-overlay-opacity" type="range" min="25" max="100" step="5" value="100">
+        </div>
+      </div>
+      <div class="preference-row overlay-hotkey-row">
+        <div><label for="avatar-overlay-hotkey">穿透切换快捷键</label><p>可选全局热键，在游戏中随时一键锁定或解锁穿透（留空则不注册，避免与游戏按键冲突）。</p></div>
+        <div class="overlay-hotkey-controls">
+          <input id="avatar-overlay-hotkey" type="text" readonly placeholder="点击后按下组合键（如 Ctrl+Shift+L）" aria-label="穿透切换快捷键">
+          <button type="button" id="avatar-overlay-hotkey-clear" class="text-button" hidden>清除</button>
+        </div>
+      </div>
       <div class="settings-divider" aria-hidden="true"></div>
       <h3 class="literature-heading">屏幕陪伴互动</h3>
       <p class="panel-intro">让桌面上的流萤感知当前屏幕内容，在合适时机浮出轻量气泡搭话并联动表情，点击气泡可无缝转入主窗口接着聊。</p>

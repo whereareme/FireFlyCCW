@@ -61,6 +61,125 @@ MAX_LIVE_WATCH_MAX_FRAMES = 6
 DEFAULT_LIVE_WATCH_BUFFER_SECONDS = 45
 MIN_LIVE_WATCH_BUFFER_SECONDS = 15
 MAX_LIVE_WATCH_BUFFER_SECONDS = 120
+DEFAULT_OVERLAY_CLICK_THROUGH = False
+DEFAULT_OVERLAY_OPACITY = 100
+MIN_OVERLAY_OPACITY = 25
+MAX_OVERLAY_OPACITY = 100
+DEFAULT_OVERLAY_TOGGLE_HOTKEY = ""
+DEFAULT_MOUSE_FOLLOW_RANGE = 0
+MIN_MOUSE_FOLLOW_RANGE = 0
+MAX_MOUSE_FOLLOW_RANGE = 1500
+MOUSE_FOLLOW_FULLSCREEN = -1
+
+
+def normalize_mouse_follow_range(value) -> int | None:
+    """Validate avatar mouse follow range: 0 = window only, 1..1500 = px margin, -1 = fullscreen."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if raw == "-1":
+            number = -1
+        elif raw.isdigit():
+            number = int(raw)
+        else:
+            return None
+    else:
+        return None
+    if number == MOUSE_FOLLOW_FULLSCREEN or MIN_MOUSE_FOLLOW_RANGE <= number <= MAX_MOUSE_FOLLOW_RANGE:
+        return number
+    return None
+
+_HOTKEY_MODIFIER_BITS = {
+    "ctrl": ("Ctrl", 0x0002),
+    "control": ("Ctrl", 0x0002),
+    "alt": ("Alt", 0x0001),
+    "shift": ("Shift", 0x0004),
+}
+_HOTKEY_MODIFIER_ORDER = ("Ctrl", "Alt", "Shift")
+_HOTKEY_SPECIAL_VK = {
+    **{f"f{n}": (f"F{n}", 0x6F + n) for n in range(1, 13)},
+    "insert": ("Insert", 0x2D),
+    "delete": ("Delete", 0x2E),
+    "home": ("Home", 0x24),
+    "end": ("End", 0x23),
+    "pageup": ("PageUp", 0x21),
+    "pagedown": ("PageDown", 0x22),
+    "pause": ("Pause", 0x13),
+    "scrolllock": ("ScrollLock", 0x91),
+    "`": ("`", 0xC0),
+    "backquote": ("`", 0xC0),
+    "-": ("-", 0xBD),
+    "minus": ("-", 0xBD),
+    "=": ("=", 0xBB),
+    "equal": ("=", 0xBB),
+    "[": ("[", 0xDB),
+    "bracketleft": ("[", 0xDB),
+    "]": ("]", 0xDD),
+    "bracketright": ("]", 0xDD),
+    ";": (";", 0xBA),
+    "semicolon": (";", 0xBA),
+    "'": ("'", 0xDE),
+    "quote": ("'", 0xDE),
+    ",": (",", 0xBC),
+    "comma": (",", 0xBC),
+    ".": (".", 0xBE),
+    "period": (".", 0xBE),
+    "/": ("/", 0xBF),
+    "slash": ("/", 0xBF),
+}
+_HOTKEY_SOLO_ALLOWED_KEYS = frozenset({*(f"F{n}" for n in range(1, 13)), "Pause", "ScrollLock"})
+_HOTKEY_RESERVED_COMBOS = frozenset({"Alt+F4", "Ctrl+Alt+Delete"})
+
+
+def parse_overlay_hotkey(value) -> tuple[str, int, int]:
+    """Validate and normalize a global hotkey spec into (canonical, win32_mods, win32_vk)."""
+    if value is None:
+        return ("", 0, 0)
+    if not isinstance(value, str):
+        raise ValueError("快捷键格式无效。")
+    raw = value.strip()
+    if not raw:
+        return ("", 0, 0)
+    parts = [part.strip() for part in raw.split("+")]
+    if any(not part for part in parts) or len(parts) > 4:
+        raise ValueError("快捷键格式无效，请使用如 Ctrl+Shift+L 或 F9。")
+    modifiers: set[str] = set()
+    mod_bits = 0
+    main_key = ""
+    main_vk = 0
+    for part in parts:
+        lower = part.lower()
+        if lower in _HOTKEY_MODIFIER_BITS:
+            label, bit = _HOTKEY_MODIFIER_BITS[lower]
+            modifiers.add(label)
+            mod_bits |= bit
+            continue
+        if main_key:
+            raise ValueError("快捷键只能包含一个主键。")
+        if len(part) == 1 and "a" <= lower <= "z":
+            main_key = lower.upper()
+            main_vk = ord(main_key)
+        elif len(part) == 1 and "0" <= part <= "9":
+            main_key = part
+            main_vk = ord(part)
+        elif lower in _HOTKEY_SPECIAL_VK:
+            main_key, main_vk = _HOTKEY_SPECIAL_VK[lower]
+        else:
+            raise ValueError(f"不支持的快捷键按键：{part}。")
+    if not main_key:
+        raise ValueError("快捷键缺少主键（例如 Ctrl+Shift+L）。")
+    if main_key not in _HOTKEY_SOLO_ALLOWED_KEYS and not (modifiers & {"Ctrl", "Alt"}):
+        raise ValueError("普通按键需配合 Ctrl 或 Alt 使用，或直接使用 F1–F12 功能键。")
+    ordered_mods = [name for name in _HOTKEY_MODIFIER_ORDER if name in modifiers]
+    canonical = "+".join((*ordered_mods, main_key))
+    if canonical in _HOTKEY_RESERVED_COMBOS:
+        raise ValueError(f"不能使用系统保留快捷键（{canonical}）。")
+    return (canonical, mod_bits, main_vk)
+
+
 CODE_DEFAULT_MODES = {"implement", "plan", "debug", "review"}
 CODE_SETTING_DEFAULTS = {
     "code_default_mode": "implement",
@@ -372,6 +491,23 @@ class PreferencesBridge(QObject):
         )
         if live_watch_buffer_seconds is None:
             live_watch_buffer_seconds = DEFAULT_LIVE_WATCH_BUFFER_SECONDS
+        overlay_click_through = _parse_bool(
+            self.settings.value("overlay_click_through", DEFAULT_OVERLAY_CLICK_THROUGH),
+            default=DEFAULT_OVERLAY_CLICK_THROUGH,
+        )
+        overlay_opacity = _parse_persisted_int(
+            self.settings.value("overlay_opacity", DEFAULT_OVERLAY_OPACITY),
+            MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY,
+        )
+        if overlay_opacity is None:
+            overlay_opacity = DEFAULT_OVERLAY_OPACITY
+        raw_overlay_hotkey = self.settings.value(
+            "overlay_toggle_hotkey", DEFAULT_OVERLAY_TOGGLE_HOTKEY,
+        )
+        try:
+            overlay_toggle_hotkey, _, _ = parse_overlay_hotkey(raw_overlay_hotkey)
+        except ValueError:
+            overlay_toggle_hotkey = DEFAULT_OVERLAY_TOGGLE_HOTKEY
         try:
             autostart_supported = is_autostart_supported()
             launch_at_startup = get_autostart_enabled()
@@ -401,6 +537,30 @@ class PreferencesBridge(QObject):
             "avatar_width": avatar_width,
             "avatar_on_top": getattr(self.desktop, "always_on_top", True) if self.desktop else True,
             "avatar_mirror_mode": getattr(self.desktop, "mirror_mode", "auto") if self.desktop else "auto",
+            "avatar_mouse_follow_range": (
+                normalize_mouse_follow_range(getattr(self.desktop, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
+                if self.desktop is not None and hasattr(self.desktop, "mouse_follow_range")
+                else DEFAULT_MOUSE_FOLLOW_RANGE
+            ) if (
+                self.desktop is not None
+                and hasattr(self.desktop, "mouse_follow_range")
+                and normalize_mouse_follow_range(getattr(self.desktop, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE)) is not None
+            ) else DEFAULT_MOUSE_FOLLOW_RANGE,
+            "overlay_click_through": (
+                bool(getattr(self.desktop, "overlay_click_through", overlay_click_through))
+                if self.desktop is not None and hasattr(self.desktop, "overlay_click_through")
+                else overlay_click_through
+            ),
+            "overlay_opacity": (
+                int(getattr(self.desktop, "overlay_opacity", overlay_opacity))
+                if self.desktop is not None and hasattr(self.desktop, "overlay_opacity")
+                else overlay_opacity
+            ),
+            "overlay_toggle_hotkey": (
+                str(getattr(self.desktop, "overlay_toggle_hotkey", overlay_toggle_hotkey))
+                if self.desktop is not None and hasattr(self.desktop, "overlay_toggle_hotkey")
+                else overlay_toggle_hotkey
+            ),
             "screen_companion_enabled": screen_enabled,
             "screen_companion_mode": screen_mode,
             "screen_companion_memory_mode": screen_memory_mode,
@@ -920,6 +1080,19 @@ class PreferencesBridge(QObject):
         self.desktop.set_mirror_mode(normalized)
         return self.desktop_result()
 
+    @Slot(int, result=str)
+    def setAvatarMouseFollowRange(self, value):
+        if self.desktop is None:
+            return self.result(False, "桌面角色尚未启动。")
+        normalized = normalize_mouse_follow_range(value)
+        if normalized is None:
+            return self.result(
+                False,
+                f"鼠标跟随范围应为 {MIN_MOUSE_FOLLOW_RANGE}–{MAX_MOUSE_FOLLOW_RANGE} 像素，或 -1（全屏跟随）。",
+            )
+        self.desktop.set_mouse_follow_range(normalized)
+        return self.desktop_result()
+
     @Slot(result=str)
     def resetAvatarPosition(self):
         if self.desktop is None:
@@ -1049,6 +1222,101 @@ class PreferencesBridge(QObject):
         payload = json.dumps(resolved_state, ensure_ascii=False)
         self.liveWatchChanged.emit(payload)
         self.changed.emit(self.snapshot())
+
+    @Slot(str, result=str)
+    def setOverlaySettings(self, payload_json: str):
+        try:
+            payload = json.loads(payload_json)
+        except (TypeError, ValueError):
+            return self.result(False, "浮层防误触设置无效。")
+        if not isinstance(payload, dict):
+            return self.result(False, "浮层防误触设置无效。")
+        current = self.current()
+        if "click_through" in payload:
+            click_through = _parse_code_bool(payload["click_through"])
+            if click_through is None:
+                return self.result(False, "穿透锁定开关无效。")
+        else:
+            click_through = bool(current["overlay_click_through"])
+        if "opacity" in payload:
+            opacity = _parse_strict_int(payload["opacity"], MIN_OVERLAY_OPACITY, MAX_OVERLAY_OPACITY)
+            if opacity is None:
+                return self.result(
+                    False,
+                    f"浮层透明度应为 {MIN_OVERLAY_OPACITY}–{MAX_OVERLAY_OPACITY}% 之间的整数。",
+                )
+        else:
+            opacity = int(current["overlay_opacity"])
+        hotkey_changed = "hotkey" in payload
+        if hotkey_changed:
+            try:
+                hotkey, _, _ = parse_overlay_hotkey(payload["hotkey"])
+            except ValueError as error:
+                return self.result(False, str(error))
+        else:
+            hotkey = str(current["overlay_toggle_hotkey"])
+
+        if hotkey_changed and self.desktop is not None:
+            setter = getattr(self.desktop, "set_overlay_hotkey", None)
+            if callable(setter):
+                ok, err = setter(hotkey, persist=False)
+                if not ok:
+                    return self.result(False, err or "全局快捷键注册失败，可能已被其他程序占用。")
+
+        updates = {
+            "overlay_click_through": click_through,
+            "overlay_opacity": opacity,
+            "overlay_toggle_hotkey": hotkey,
+        }
+        old = {key: self.settings.value(key) for key in updates}
+        for key, value in updates.items():
+            self.settings.setValue(key, value)
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            for key, value in old.items():
+                if value is None:
+                    self.settings.remove(key)
+                else:
+                    self.settings.setValue(key, value)
+            self.settings.sync()
+            if hotkey_changed and self.desktop is not None:
+                setter = getattr(self.desktop, "set_overlay_hotkey", None)
+                if callable(setter):
+                    setter(str(current["overlay_toggle_hotkey"]), persist=False)
+            return self.result(False, "设置未能保存，请检查本地目录是否可写。")
+
+        if self.desktop is not None:
+            set_ct = getattr(self.desktop, "set_overlay_click_through", None)
+            if callable(set_ct):
+                set_ct(click_through, persist=False)
+            set_op = getattr(self.desktop, "set_overlay_opacity", None)
+            if callable(set_op):
+                set_op(opacity, persist=False)
+
+        snap_dict = self.current()
+        snap = json.dumps(snap_dict, ensure_ascii=False)
+        self.changed.emit(snap)
+        if hotkey_changed:
+            msg = (
+                f"已保存，全局穿透快捷键：{hotkey}。"
+                if hotkey else "已清除全局穿透快捷键。"
+            )
+        else:
+            msg = "浮层设置已保存并生效。"
+        return self.result(True, msg, preferences=snap_dict)
+
+    def sync_overlay_from_desktop(self, *, click_through: bool | None = None, opacity: int | None = None):
+        changed = False
+        if click_through is not None:
+            self.settings.setValue("overlay_click_through", bool(click_through))
+            changed = True
+        if opacity is not None:
+            clamped = max(MIN_OVERLAY_OPACITY, min(MAX_OVERLAY_OPACITY, int(opacity)))
+            self.settings.setValue("overlay_opacity", clamped)
+            changed = True
+        if changed:
+            self.settings.sync()
+            self.changed.emit(self.snapshot())
 
     @Slot(str, result=str)
     def startLiveWatch(self, payload_json: str = "{}"):

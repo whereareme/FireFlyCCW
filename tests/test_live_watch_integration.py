@@ -217,11 +217,67 @@ class IntegrationTests(unittest.TestCase):
         fullscreen.start_live_watch(scope="screen", allow_fullscreen=False); fullscreen._on_live_sample_tick(); self.assertEqual(fullscreen._live_buffer.frame_count(), 0)
 
         silent = StubModel(reply='{"should_speak":false,"message":"","event_summary":"角色进入第二阶段"}')
-        c = ScreenCompanionController(model_factory=lambda: silent, foreground_provider=lambda: ForegroundInfo("Game", "game.exe"), screen_provider=lambda: SimpleNamespace(grabWindow=lambda _: SimpleNamespace(isNull=lambda: False, toImage=lambda: image)))
+        img_b = QImage(160, 90, QImage.Format.Format_RGB32); img_b.fill(QColor("green"))
+        seq_imgs = [image, img_b]
+        seq_idx = [0]
+        def _next_img(_wid):
+            chosen = seq_imgs[min(seq_idx[0], len(seq_imgs) - 1)]
+            seq_idx[0] += 1
+            return SimpleNamespace(isNull=lambda: False, toImage=lambda c=chosen: c)
+        c = ScreenCompanionController(model_factory=lambda: silent, foreground_provider=lambda: ForegroundInfo("Game", "game.exe"), screen_provider=lambda: SimpleNamespace(grabWindow=_next_img))
         emitted = []; c.interactionReady.connect(lambda *args: emitted.append(args)); c.start_live_watch(); c._on_live_sample_tick(); c._on_live_sample_tick();
-        for _ in range(20): self.app.processEvents(); time.sleep(.01)
+        for _ in range(30): self.app.processEvents(); time.sleep(.01)
         self.assertFalse(emitted); self.assertIn("角色进入第二阶段", c._storyline.format_timeline()); self.assertEqual(c.live_watch_state()["storyline_count"], 1)
+        # Silent check uses reduced backoff (less than full cooldown from now)
+        self.assertGreater(c._live_last_reaction_at, 0.0)
+        self.assertLess(c._live_last_reaction_at, time.monotonic() - 2.0)
         self.assertTrue(c.toggle_live_watch() is False)
+
+    def test_live_watch_gamepad_idle_override_and_black_frame_skip(self):
+        from fireflyccw.screen_companion import _build_companion_prompt
+
+        red = QImage(160, 90, QImage.Format.Format_RGB32); red.fill(QColor(35, 45, 70))
+        blue = QImage(160, 90, QImage.Format.Format_RGB32); blue.fill(QColor(220, 230, 130))
+        black = QImage(160, 90, QImage.Format.Format_RGB32); black.fill(QColor(0, 0, 0))
+        current_img = [red]
+        model = StubModel(reply='{"should_speak":true,"message":"这个 Boss 二阶段好快！","mood":"watch","topic":"打游戏","event_summary":"进入二阶段"}')
+        # Simulates gamepad / elevated game where GetLastInputInfo reports idle_seconds=600
+        fg = ForegroundInfo("Elden Ring", "eldenring.exe", is_fullscreen=True, idle_seconds=600.0)
+        c = ScreenCompanionController(
+            model_factory=lambda: model,
+            foreground_provider=lambda: fg,
+            screen_provider=lambda: SimpleNamespace(
+                grabWindow=lambda _w: SimpleNamespace(isNull=lambda: False, toImage=lambda: current_img[0])
+            ),
+        )
+        emitted = []
+        c.interactionReady.connect(lambda *args: emitted.append(args))
+        self.assertTrue(c.start_live_watch(scope="screen", allow_fullscreen=True))
+        # First baseline frame (red)
+        c._on_live_sample_tick()
+        self.assertEqual(c._live_buffer.frame_count(), 1)
+        self.assertEqual(len(model.calls), 0)  # Must not fire prematurely on 1 cold frame
+
+        # Black DX exclusive-fullscreen frame is ignored without corrupting state
+        current_img[0] = black
+        c._on_live_sample_tick()
+        self.assertEqual(c._live_buffer.frame_count(), 1)
+        self.assertEqual(len(model.calls), 0)
+
+        # Next real changing frame (blue) overrides idle_seconds=600 and triggers cleanly
+        current_img[0] = blue
+        c._on_live_sample_tick()
+        for _ in range(30):
+            self.app.processEvents()
+            time.sleep(0.01)
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(len(emitted), 1)
+        self.assertIn("Boss", emitted[0][0])
+
+        # Verify initial-watch prompt includes proactive greeting instruction
+        prompt = _build_companion_prompt(fg, manual=False, live_watch=True, trigger_reason="刚开启一起看")
+        self.assertIn("刚和用户一起开启", prompt)
+        c.stop()
 
     def test_screen_privacy_buffer_eviction(self):
         fg = [ForegroundInfo("Editor", "code.exe")]

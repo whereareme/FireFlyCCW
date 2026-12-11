@@ -127,6 +127,31 @@ class _BitmapInfo(ctypes.Structure):
     _fields_ = [("bmiHeader", _BitmapInfoHeader), ("bmiColors", ctypes.c_uint32 * 1)]
 
 
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _Rect),
+        ("rcWork", _Rect),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+def _monitor_rect_for_window(user32: object, hwnd: int) -> tuple[int, int, int, int] | None:
+    try:
+        monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        if not monitor:
+            return None
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            r = info.rcMonitor
+            if r.right > r.left and r.bottom > r.top:
+                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        return None
+    return None
+
+
 def _win32() -> tuple[object, object, object] | None:
     if sys.platform != "win32":
         return None
@@ -310,33 +335,56 @@ def list_watchable_windows(ignore_keywords: str = "") -> list[WindowCandidate]:
 
 
 def _image_is_black(image: QImage) -> bool:
-    if image.isNull():
+    if image.isNull() or image.width() <= 0 or image.height() <= 0:
         return True
-    for y in {0, max(0, image.height() // 2), max(0, image.height() - 1)}:
-        for x in {0, max(0, image.width() // 2), max(0, image.width() - 1)}:
+    w, h = image.width(), image.height()
+    xs = sorted({max(0, min(w - 1, int(w * frac))) for frac in (0.1, 0.3, 0.5, 0.7, 0.9)})
+    ys = sorted({max(0, min(h - 1, int(h * frac))) for frac in (0.1, 0.3, 0.5, 0.7, 0.9)})
+    for y in ys:
+        for x in xs:
             color = image.pixelColor(x, y)
-            if color.red() or color.green() or color.blue():
+            if max(color.red(), color.green(), color.blue()) > 3:
                 return False
     return True
 
 
-def _crop_screen_to_rect(screen: object, rect: tuple[int, int, int, int]) -> QImage:
+is_black_frame = _image_is_black
+
+
+def _crop_screen_to_rect(
+    screen: object,
+    rect: tuple[int, int, int, int],
+    *,
+    monitor_rect: tuple[int, int, int, int] | None = None,
+) -> QImage:
     try:
         pixmap = screen.grabWindow(0)
         image = pixmap.toImage()
         if image.isNull():
             return QImage()
-        geometry = screen.geometry()
-        scale_x = image.width() / max(1, geometry.width())
-        scale_y = image.height() / max(1, geometry.height())
-        left = round((rect[0] - geometry.x()) * scale_x)
-        top = round((rect[1] - geometry.y()) * scale_y)
-        right = round((rect[2] - geometry.x()) * scale_x)
-        bottom = round((rect[3] - geometry.y()) * scale_y)
+        if monitor_rect is not None and monitor_rect[2] > monitor_rect[0] and monitor_rect[3] > monitor_rect[1]:
+            mx = image.width() / max(1, monitor_rect[2] - monitor_rect[0])
+            my = image.height() / max(1, monitor_rect[3] - monitor_rect[1])
+            left = round((rect[0] - monitor_rect[0]) * mx)
+            top = round((rect[1] - monitor_rect[1]) * my)
+            right = round((rect[2] - monitor_rect[0]) * mx)
+            bottom = round((rect[3] - monitor_rect[1]) * my)
+        else:
+            geometry = screen.geometry()
+            scale_x = image.width() / max(1, geometry.width())
+            scale_y = image.height() / max(1, geometry.height())
+            origin_x = round(geometry.x() * scale_x)
+            origin_y = round(geometry.y() * scale_y)
+            left = round(rect[0] - origin_x)
+            top = round(rect[1] - origin_y)
+            right = round(rect[2] - origin_x)
+            bottom = round(rect[3] - origin_y)
         left = max(0, min(image.width(), left))
         top = max(0, min(image.height(), top))
         right = max(left, min(image.width(), right))
         bottom = max(top, min(image.height(), bottom))
+        if right <= left or bottom <= top:
+            return QImage()
         return image.copy(QRect(left, top, right - left, bottom - top))
     except Exception:
         return QImage()
@@ -405,7 +453,11 @@ def capture_window_image(hwnd: int, screen=None) -> QImage:
             return QImage()
     except Exception:
         return QImage()
-    return _crop_screen_to_rect(screen, info.rect)
+    monitor_rect = _monitor_rect_for_window(user32, hwnd)
+    cropped = _crop_screen_to_rect(screen, info.rect, monitor_rect=monitor_rect)
+    if _image_is_black(cropped):
+        return QImage()
+    return cropped
 
 
 def compute_grid_fingerprint(image: QImage) -> bytes:
@@ -605,7 +657,10 @@ class VisualRingBuffer:
             "frames_since": len(after),
             "peak_change": peak_change,
             "peak_tile_diff": peak_tile,
-            "recent_burst": len(recent) >= 2 or peak_change >= burst_threshold,
+            "recent_burst": (
+                sum(frame.change_score >= low_cutoff for frame in recent) >= 2
+                or peak_change >= burst_threshold
+            ),
             "settled": settled,
             "window_switches": sum(frame.window_switched for frame in after),
             "seconds_since_last_change": (
@@ -815,6 +870,9 @@ class LiveWatchTriggerPolicy:
         elapsed = now - last_reaction_at if last_reaction_at > 0 else float("inf")
         if last_reaction_at > 0 and elapsed < config.min_speak_cooldown:
             return TriggerDecision(False)
+        frames = buffer.frames()
+        if last_reaction_at <= 0 and len(frames) < 2:
+            return TriggerDecision(False)
         if window_switched:
             return TriggerDecision(True, "window_switch", "切换了窗口")
         if latest_diff.score >= config.scene_change_threshold or latest_diff.max_tile_diff >= config.tile_change_threshold:
@@ -827,14 +885,14 @@ class LiveWatchTriggerPolicy:
         )
         if motion["recent_burst"] and motion["settled"]:
             return TriggerDecision(True, "activity_settled", "刚才一段操作告一段落")
-        frames = buffer.frames()
         first_frame = frames[0] if frames else None
-        first_reaction = (
+        if (
             last_reaction_at <= 0
             and len(frames) >= 2
             and first_frame is not None
-            and now - first_frame.captured_at >= 4.0
-        )
-        if (elapsed >= config.heartbeat_seconds or first_reaction) and motion["frames_since"] >= 1 and motion["peak_change"] >= 0.03:
+            and now - first_frame.captured_at >= 3.0
+        ):
+            return TriggerDecision(True, "initial_watch", "刚开启一起看")
+        if elapsed >= config.heartbeat_seconds and motion["frames_since"] >= 1 and motion["peak_change"] >= 0.03:
             return TriggerDecision(True, "heartbeat", "持续陪看观察")
         return TriggerDecision(False)

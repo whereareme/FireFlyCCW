@@ -18,6 +18,129 @@ if sys.platform == "win32":
 else:
     ctypes = None
 
+COMPANION_VOICE_SYNC_TIMEOUT_MS = 3500
+
+_GWL_EXSTYLE = -20
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_LAYERED = 0x00080000
+_WS_EX_NOACTIVATE = 0x08000000
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_FRAMECHANGED = 0x0020
+_SWP_SHOWWINDOW = 0x0040
+_WM_HOTKEY = 0x0312
+_MOD_NOREPEAT = 0x4000
+_OVERLAY_HOTKEY_ID = 0x4646
+
+
+def _configure_win32_fn(fn, argtypes, restype) -> None:
+    if hasattr(fn, "argtypes"):
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except (TypeError, AttributeError):
+            pass
+
+
+def _clamp_overlay_opacity(value, default: int = 100) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_OVERLAY_OPACITY, min(MAX_OVERLAY_OPACITY, parsed))
+
+
+def _apply_click_through_win32(widget, enabled: bool) -> None:
+    """Toggle Win32 WS_EX_TRANSPARENT so mouse events pass through to games underneath."""
+    if sys.platform != "win32" or ctypes is None or widget is None:
+        return
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        get_long = user32.GetWindowLongW
+        set_long = user32.SetWindowLongW
+        set_pos = user32.SetWindowPos
+        wintypes = getattr(ctypes, "wintypes", None)
+        if wintypes is not None:
+            _configure_win32_fn(get_long, [wintypes.HWND, ctypes.c_int], ctypes.c_long)
+            _configure_win32_fn(set_long, [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long)
+            _configure_win32_fn(
+                set_pos,
+                [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT],
+                wintypes.BOOL,
+            )
+        style = int(get_long(hwnd, _GWL_EXSTYLE))
+        if enabled:
+            next_style = style | _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE
+        else:
+            next_style = style & ~_WS_EX_TRANSPARENT
+        if next_style != style:
+            set_long(hwnd, _GWL_EXSTYLE, next_style)
+            set_pos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
+    except Exception:
+        pass
+
+
+def _register_global_hotkey_win32(hwnd: int, hotkey_id: int, modifiers: int, vk: int) -> bool:
+    if sys.platform != "win32" or ctypes is None or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        register_fn = user32.RegisterHotKey
+        wintypes = getattr(ctypes, "wintypes", None)
+        if wintypes is not None:
+            _configure_win32_fn(
+                register_fn,
+                [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT],
+                wintypes.BOOL,
+            )
+        return bool(register_fn(hwnd, hotkey_id, modifiers | _MOD_NOREPEAT, vk))
+    except Exception:
+        return False
+
+
+def _unregister_global_hotkey_win32(hwnd: int, hotkey_id: int) -> bool:
+    if sys.platform != "win32" or ctypes is None or not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        unregister_fn = user32.UnregisterHotKey
+        wintypes = getattr(ctypes, "wintypes", None)
+        if wintypes is not None:
+            _configure_win32_fn(unregister_fn, [wintypes.HWND, ctypes.c_int], wintypes.BOOL)
+        return bool(unregister_fn(hwnd, hotkey_id))
+    except Exception:
+        return False
+
+
+def _raise_topmost_noactivate(widget) -> None:
+    """Re-assert Win32 HWND_TOPMOST without activating or stealing focus from games."""
+    if sys.platform != "win32" or ctypes is None or widget is None:
+        return
+    try:
+        if not widget.isVisible():
+            return
+        hwnd = int(widget.winId())
+        if hwnd:
+            # HWND_TOPMOST = -1; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+            ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+    except Exception:
+        pass
+
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
@@ -36,6 +159,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFontMetrics,
     QIcon,
     QLinearGradient,
@@ -63,7 +187,16 @@ from PySide6.QtWidgets import (
 )
 
 from fireflyccw.live2d.server import AssetServer
-from fireflyccw.preferences import COLOR_PRESETS
+from fireflyccw.preferences import (
+    COLOR_PRESETS,
+    DEFAULT_MOUSE_FOLLOW_RANGE,
+    DEFAULT_OVERLAY_OPACITY,
+    MAX_OVERLAY_OPACITY,
+    MIN_OVERLAY_OPACITY,
+    MOUSE_FOLLOW_FULLSCREEN,
+    normalize_mouse_follow_range,
+    parse_overlay_hotkey,
+)
 from fireflyccw.runtime import DATA_ROOT, PROJECT_ROOT, make_screen_companion_model
 from fireflyccw.screen_companion import ScreenCompanionController
 from fireflyccw.usage import TokenUsageStore
@@ -357,14 +490,12 @@ class FireflyLiveWatchBar(QWidget):
         self.accent = accent
         self._theme_source = None
         self._state = {}
+        self._click_through = bool(getattr(owner, "overlay_click_through", False))
+        self._opacity = _clamp_overlay_opacity(getattr(owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
         self.setObjectName("liveWatchBar")
-        self.setWindowFlags(
-            Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-            | (Qt.WindowType.WindowStaysOnTopHint if getattr(owner, "always_on_top", True) else Qt.WindowType.Widget)
-        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._apply_window_flags(bool(getattr(owner, "always_on_top", True)))
         outer = QHBoxLayout(self)
         outer.setContentsMargins(8, 5, 8, 5)
         outer.setSpacing(5)
@@ -386,6 +517,9 @@ class FireflyLiveWatchBar(QWidget):
         self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.buffer_label = QLabel(self.card)
         self.buffer_label.setObjectName("liveWatchBuffer")
+        self.lock_label = QLabel("穿透", self.card)
+        self.lock_label.setObjectName("liveWatchLockBadge")
+        self.lock_label.setVisible(self._click_through)
         self.pause_btn = self._button("", "暂停")
         self.pace_btn = self._button("", "正常")
         self.target_btn = self._button("", "全屏")
@@ -396,15 +530,16 @@ class FireflyLiveWatchBar(QWidget):
         self.target_btn.clicked.connect(self._show_target_menu)
         self.ask_btn.clicked.connect(self.ask_requested)
         self.stop_btn.clicked.connect(self.stop_requested)
-        for widget in (self.dot, self.status_label, self.buffer_label, self.pause_btn,
+        for widget in (self.dot, self.status_label, self.buffer_label, self.lock_label, self.pause_btn,
                        self.pace_btn, self.target_btn, self.ask_btn, self.stop_btn):
             layout.addWidget(widget)
         outer.addWidget(self.card)
         self.setMinimumHeight(34)
         self.setMaximumHeight(40)
         self.setMinimumWidth(250)
-        self.setMaximumWidth(340)
+        self.setMaximumWidth(360)
         self.setStyleSheet(self._stylesheet(t))
+        self.setWindowOpacity(self._opacity / 100.0)
         self._bind_theme_signals()
 
     def _button(self, text, tooltip):
@@ -429,6 +564,7 @@ class FireflyLiveWatchBar(QWidget):
             #liveWatchBar {{ font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
             #liveWatchStatus {{ color: {t["ink"]}; font-size: 11px; font-weight: 600; }}
             #liveWatchBuffer {{ color: {t["muted"]}; background: {t["active_bg"]}; border: 1px solid {t["divider"]}; border-radius: 7px; padding: 1px 4px; font-size: 9px; }}
+            #liveWatchLockBadge {{ color: {t["accent"]}; background: {t["active_bg"]}; border: 1px solid {t["active_border"]}; border-radius: 7px; padding: 1px 5px; font-size: 9px; font-weight: 600; }}
             #liveWatchButton {{ color: {t["ink_secondary"]}; background: {t["surface"]}; border: 1px solid transparent; border-radius: 7px; padding: 1px 5px; font-size: 10px; }}
             #liveWatchButton:hover {{ color: {t["ink"]}; background: {t["hover"]}; border-color: {t["active_border"]}; }}
         """
@@ -445,10 +581,42 @@ class FireflyLiveWatchBar(QWidget):
     def refresh_theme(self):
         self.apply_theme(self.owner.current_theme(), self.owner.current_accent())
 
-    def set_always_on_top(self, on_top: bool):
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, bool(on_top))
+    def _apply_window_flags(self, on_top: bool):
+        flags = (
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        if on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        if self._click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        was_visible = self.isVisible()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        if flags != self.windowFlags():
+            self.setWindowFlags(flags)
+            if was_visible:
+                self.show()
+        self.setWindowOpacity(self._opacity / 100.0)
         if self.isVisible():
-            self.show()
+            _apply_click_through_win32(self, self._click_through)
+            if on_top:
+                _raise_topmost_noactivate(self)
+
+    def set_always_on_top(self, on_top: bool):
+        self._apply_window_flags(bool(on_top))
+
+    def set_click_through(self, enabled: bool):
+        self._click_through = bool(enabled)
+        self.lock_label.setVisible(self._click_through)
+        self._apply_window_flags(bool(getattr(self.owner, "always_on_top", True)))
+        if self.isVisible():
+            self.adjustSize()
+            self.reposition()
+
+    def set_overlay_opacity(self, opacity: int):
+        self._opacity = _clamp_overlay_opacity(opacity)
+        self.setWindowOpacity(self._opacity / 100.0)
 
     def _cycle_pace(self):
         pace = self._state.get("pace", "normal")
@@ -516,12 +684,17 @@ class FireflyLiveWatchBar(QWidget):
         span = int(round(float(self._state.get("span_seconds", 0) or 0)))
         self.buffer_label.setText(f"{frames}帧·{span}s")
         self.buffer_label.setVisible(frames > 0)
+        self.lock_label.setVisible(self._click_through)
         self.pause_btn.setText("继续" if self._state.get("paused") else "暂停")
         self.pace_btn.setText({"quiet": "安静", "normal": "正常", "lively": "活泼"}.get(self._state.get("pace"), "正常"))
         self.target_btn.setText("全屏" if self._state.get("scope", "screen") == "screen" else "锁窗")
         self.adjustSize()
         self.reposition()
+        self.setWindowOpacity(self._opacity / 100.0)
         self.show()
+        _apply_click_through_win32(self, self._click_through)
+        if getattr(self.owner, "always_on_top", False):
+            _raise_topmost_noactivate(self)
 
     def reposition(self):
         screen = QApplication.screenAt(self.owner.frameGeometry().center()) or QApplication.primaryScreen()
@@ -693,6 +866,42 @@ class FireflyDesktopMenu(QWidget):
         scale_row.addWidget(stepper)
         layout.addLayout(scale_row)
 
+        opacity_row = QHBoxLayout()
+        opacity_row.setContentsMargins(0, 0, 0, 0)
+        opacity_row.setSpacing(6)
+        opacity_title = QLabel("气泡透明", card)
+        opacity_title.setObjectName("menuControlLabel")
+        opacity_row.addWidget(opacity_title)
+        opacity_row.addStretch(1)
+        opacity_stepper = QFrame(card)
+        opacity_stepper.setObjectName("menuStepper")
+        opacity_stepper.setFixedHeight(26)
+        opacity_stepper.setFixedWidth(116)
+        opacity_layout = QHBoxLayout(opacity_stepper)
+        opacity_layout.setContentsMargins(2, 2, 2, 2)
+        opacity_layout.setSpacing(0)
+        opacity_down_btn = QPushButton("−", opacity_stepper)
+        opacity_down_btn.setObjectName("menuStepperBtn")
+        opacity_down_btn.setFixedSize(28, 22)
+        opacity_down_btn.setToolTip("降低气泡与陪看浮条不透明度")
+        opacity_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        opacity_down_btn.clicked.connect(lambda: self._step_opacity(-10))
+        current_opacity = _clamp_overlay_opacity(getattr(self.owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
+        self.opacity_label = QLabel(f"{current_opacity}%", opacity_stepper)
+        self.opacity_label.setObjectName("menuSizeLabel")
+        self.opacity_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        opacity_up_btn = QPushButton("+", opacity_stepper)
+        opacity_up_btn.setObjectName("menuStepperBtn")
+        opacity_up_btn.setFixedSize(28, 22)
+        opacity_up_btn.setToolTip("提高气泡与陪看浮条不透明度")
+        opacity_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        opacity_up_btn.clicked.connect(lambda: self._step_opacity(10))
+        opacity_layout.addWidget(opacity_down_btn)
+        opacity_layout.addWidget(self.opacity_label, 1)
+        opacity_layout.addWidget(opacity_up_btn)
+        opacity_row.addWidget(opacity_stepper)
+        layout.addLayout(opacity_row)
+
         theme_row = QHBoxLayout()
         theme_row.setContentsMargins(0, 0, 0, 0)
         theme_row.setSpacing(6)
@@ -765,6 +974,14 @@ class FireflyDesktopMenu(QWidget):
         self.top_btn.setProperty("active", bool(self.owner.always_on_top))
         self.top_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.top_btn.clicked.connect(self._toggle_on_top)
+        click_through_on = bool(getattr(self.owner, "overlay_click_through", False))
+        self.click_through_btn = QPushButton("穿透", card)
+        self.click_through_btn.setObjectName("menuChip")
+        self.click_through_btn.setFixedHeight(26)
+        self.click_through_btn.setProperty("active", click_through_on)
+        self.click_through_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.click_through_btn.clicked.connect(self._toggle_click_through)
+        self._update_click_through_tooltip(getattr(self.owner, "overlay_toggle_hotkey", ""))
         voice_on = getattr(self.owner, "is_voice_enabled", lambda: False)()
         self.voice_btn = QPushButton("语音", card)
         self.voice_btn.setObjectName("menuChip")
@@ -779,6 +996,7 @@ class FireflyDesktopMenu(QWidget):
         reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_btn.clicked.connect(self._reset_position)
         quick_row.addWidget(self.top_btn, 1)
+        quick_row.addWidget(self.click_through_btn, 1)
         quick_row.addWidget(self.voice_btn, 1)
         quick_row.addWidget(reset_btn, 1)
         layout.addLayout(quick_row)
@@ -907,6 +1125,43 @@ class FireflyDesktopMenu(QWidget):
         self.owner.scale(factor)
         self.size_label.setText(f"{self.owner.width()}px")
 
+    def _update_click_through_tooltip(self, hotkey: str = ""):
+        suffix = f"（快捷键：{hotkey}）" if hotkey else ""
+        self.click_through_btn.setToolTip(
+            f"锁定气泡对话框与陪看浮条为鼠标穿透，游戏不挡视角{suffix}"
+        )
+
+    def _step_opacity(self, delta: int):
+        current = _clamp_overlay_opacity(getattr(self.owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
+        if delta > 0 and current == MIN_OVERLAY_OPACITY:
+            target = min(MAX_OVERLAY_OPACITY, 30)
+        else:
+            target = _clamp_overlay_opacity(current + delta)
+        setter = getattr(self.owner, "set_overlay_opacity", None)
+        applied = setter(target) if callable(setter) else target
+        self.opacity_label.setText(f"{_clamp_overlay_opacity(applied)}%")
+
+    def _toggle_click_through(self):
+        toggler = getattr(self.owner, "toggle_overlay_click_through", None)
+        if callable(toggler):
+            enabled = bool(toggler())
+        else:
+            enabled = not bool(getattr(self.owner, "overlay_click_through", False))
+            setter = getattr(self.owner, "set_overlay_click_through", None)
+            if callable(setter):
+                enabled = bool(setter(enabled))
+        self.sync_overlay_state(
+            enabled,
+            getattr(self.owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY),
+            getattr(self.owner, "overlay_toggle_hotkey", ""),
+        )
+
+    def sync_overlay_state(self, click_through: bool, opacity: int, hotkey: str = ""):
+        self.click_through_btn.setProperty("active", bool(click_through))
+        self._refresh_style(self.click_through_btn)
+        self.opacity_label.setText(f"{_clamp_overlay_opacity(opacity)}%")
+        self._update_click_through_tooltip(str(hotkey or ""))
+
     def apply_theme(self, theme: str, accent: str = ""):
         self.theme_name = "light" if theme == "light" else "dark"
         self.accent = accent
@@ -959,7 +1214,10 @@ class FireflyDesktopMenu(QWidget):
         self._refresh_style(self.companion_btn)
 
     def _toggle_live_watch(self):
-        self.sync_live_watch(self.owner.toggle_live_watch())
+        active = bool(self.owner.toggle_live_watch())
+        self.sync_live_watch(active)
+        if active:
+            self.close()
 
     def sync_live_watch(self, active: bool):
         self.live_watch_btn.setProperty("active", bool(active))
@@ -1187,15 +1445,17 @@ class FireflySpeechBubble(QWidget):
         self._engaged = False
         self._hovered = False
         self._voice_holding = False
+        self._click_through = bool(getattr(owner, "overlay_click_through", False))
+        self._opacity = _clamp_overlay_opacity(getattr(owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
         self._duration_ms = 10000
         self._theme_source = None
         self._fade_animation = None
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
         self._dismiss_timer.timeout.connect(self.hide)
-        self._apply_window_flags(owner.always_on_top)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._apply_window_flags(owner.always_on_top)
         self.setMouseTracking(True)
 
         outer = QVBoxLayout(self)
@@ -1228,6 +1488,9 @@ class FireflySpeechBubble(QWidget):
         self.topic_label = QLabel("", self.card)
         self.topic_label.setObjectName("bubbleTopic")
         self.topic_label.setVisible(False)
+        self.lock_badge = QLabel("穿透", self.card)
+        self.lock_badge.setObjectName("bubbleLockBadge")
+        self.lock_badge.setVisible(self._click_through)
         self.close_btn = QPushButton("×", self.card)
         self.close_btn.setObjectName("bubbleClose")
         self.close_btn.setFixedSize(22, 22)
@@ -1238,6 +1501,7 @@ class FireflySpeechBubble(QWidget):
         head.addWidget(self.title)
         head.addWidget(self.live_badge)
         head.addWidget(self.topic_label)
+        head.addWidget(self.lock_badge)
         head.addStretch(1)
         head.addWidget(self.close_btn)
         layout.addLayout(head)
@@ -1320,24 +1584,72 @@ class FireflySpeechBubble(QWidget):
         prefs.themeChanged.connect(lambda *_: self.refresh_theme())
         prefs.paletteChanged.connect(lambda *_: self.refresh_theme())
 
+    def _sync_interactive_controls(self):
+        show_controls = bool(self._interactive and not self._click_through)
+        self.lock_badge.setVisible(self._click_through)
+        self.close_btn.setVisible(not self._click_through)
+        self.footer.setVisible(show_controls)
+        self.footer_divider.setVisible(show_controls)
+        self.reply_row.setVisible(show_controls)
+        self.quick_replies.setVisible(bool(show_controls and self._quick_replies))
+
     def _apply_window_flags(self, on_top: bool, accepts_focus: bool = False):
+        effective_focus = bool(accepts_focus and not self._click_through)
         flags = (
             Qt.WindowType.Tool
             | Qt.WindowType.FramelessWindowHint
         )
-        if not accepts_focus:
+        if not effective_focus:
             flags |= Qt.WindowType.WindowDoesNotAcceptFocus
         if on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
-        if flags == self.windowFlags():
-            return
-        was_visible = self.isVisible()
-        self.setWindowFlags(flags)
-        if was_visible:
-            self.show()
+        if self._click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        if flags != self.windowFlags():
+            was_visible = self.isVisible()
+            self.setWindowFlags(flags)
+            if was_visible:
+                self.show()
+        if self.isVisible():
+            _apply_click_through_win32(self, self._click_through)
+            if on_top:
+                _raise_topmost_noactivate(self)
 
     def set_always_on_top(self, on_top: bool):
-        self._apply_window_flags(on_top)
+        self._apply_window_flags(on_top, accepts_focus=self._editing)
+
+    def set_click_through(self, enabled: bool):
+        next_state = bool(enabled)
+        self._click_through = next_state
+        if next_state:
+            self._hovered = False
+            if self._editing:
+                self._editing = False
+                self.clearFocus()
+            if (
+                self.isVisible()
+                and not self._waiting
+                and not self._voice_holding
+                and not self._dismiss_timer.isActive()
+            ):
+                self._dismiss_timer.start(self._duration_ms)
+        self._sync_interactive_controls()
+        self._apply_window_flags(
+            bool(getattr(self.owner, "always_on_top", True)),
+            accepts_focus=(self._editing and not self._click_through),
+        )
+        if self.isVisible():
+            self.setWindowOpacity(self._opacity / 100.0)
+            self._fit_height()
+            self.reposition()
+
+    def set_overlay_opacity(self, opacity: int):
+        self._opacity = _clamp_overlay_opacity(opacity)
+        target = self._opacity / 100.0
+        if self._fade_animation is not None:
+            self._fade_animation.stop()
+        self.setWindowOpacity(target)
 
     def apply_theme(self, theme: str, accent: str = ""):
         t = resolve_menu_theme(theme, accent=accent)
@@ -1350,6 +1662,7 @@ class FireflySpeechBubble(QWidget):
             #bubbleAvatar {{ background: transparent; }}
             #bubbleTitle {{ color: {t["ink"]}; font-size: 12.5px; font-weight: 600; }}
             #bubbleLiveBadge {{ color: {t["accent"]}; background: {_rgba(t["accent"], 0.10)}; border: 1px solid {_rgba(t["accent"], 0.25)}; border-radius: 7px; padding: 1px 5px; font-size: 9.5px; font-weight: 700; }}
+            #bubbleLockBadge {{ color: {t["accent"]}; background: {_rgba(t["accent"], 0.12)}; border: 1px solid {_rgba(t["accent"], 0.30)}; border-radius: 7px; padding: 1px 5px; font-size: 9.5px; font-weight: 600; }}
             #bubbleTopic {{ color: {t["ink_secondary"]}; background: {_rgba(t["accent"], 0.07 if theme != "light" else 0.06)}; border: 1px solid {_rgba(t["accent"], 0.20 if theme != "light" else 0.16)}; border-radius: 9px; padding: 2px 8px; font-size: 10.5px; }}
             #bubbleClose {{ color: {t["muted"]}; background: transparent; border: none; border-radius: 11px; font-size: 15px; padding: 0; }}
             #bubbleClose:hover {{ color: {t["ink"]}; background: {t["hover"]}; }}
@@ -1409,17 +1722,16 @@ class FireflySpeechBubble(QWidget):
         self.body.setText(echo + f'<div style="line-height: 138%;">{safe_message}</div>')
         width = self._message_width(message)
         self._set_topic(topic, width)
-        self.footer.setVisible(interactive)
-        self.footer_divider.setVisible(interactive)
-        self.reply_row.setVisible(interactive)
+        self._sync_interactive_controls()
         self.card.setMinimumWidth(width)
         self.card.setMaximumWidth(width)
         self.setFixedWidth(width + self._OUTER_MARGINS[0] + self._OUTER_MARGINS[2])
         self._render_quick_replies(width)
         self._fit_height()
         self.reposition()
+        target_opacity = self._opacity / 100.0
         if was_visible:
-            self.setWindowOpacity(1.0)
+            self.setWindowOpacity(target_opacity)
             self.show()
         else:
             self.setWindowOpacity(0.0)
@@ -1427,9 +1739,12 @@ class FireflySpeechBubble(QWidget):
             self._fade_animation = QPropertyAnimation(self, b"windowOpacity", self)
             self._fade_animation.setDuration(160)
             self._fade_animation.setStartValue(0.0)
-            self._fade_animation.setEndValue(1.0)
+            self._fade_animation.setEndValue(target_opacity)
             self._fade_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
             self._fade_animation.start()
+        _apply_click_through_win32(self, self._click_through)
+        if getattr(self.owner, "always_on_top", False):
+            _raise_topmost_noactivate(self)
         if self._voice_holding:
             self._dismiss_timer.stop()
         else:
@@ -1456,7 +1771,7 @@ class FireflySpeechBubble(QWidget):
             if widget:
                 widget.setParent(None)
                 widget.deleteLater()
-        self.quick_replies.setVisible(bool(self._interactive and self._quick_replies))
+        self.quick_replies.setVisible(bool(self._interactive and not self._click_through and self._quick_replies))
         target_width = card_width if card_width is not None else self.card.width()
         margins = self._card_layout.contentsMargins()
         horizontal_padding = max(32, margins.left() + margins.right() + 2)
@@ -1494,6 +1809,8 @@ class FireflySpeechBubble(QWidget):
                 self.quick_reply_layout.addWidget(button, row, column, 1, column_span)
 
     def _begin_editing(self, *, activate: bool = True):
+        if self._click_through:
+            return
         if not self._editing:
             self._editing = True
             self._apply_window_flags(self.owner.always_on_top, accepts_focus=True)
@@ -1784,7 +2101,9 @@ class Live2DWindow(QWidget):
 
     _WM_ENTERSIZEMOVE = 0x0231
     _WM_EXITSIZEMOVE = 0x0232
+    _OVERLAY_HOTKEY_ID = _OVERLAY_HOTKEY_ID
     _FOCUS_THROTTLE_MS = 33
+    _GLOBAL_FOCUS_POLL_MS = 50
     _DRAG_MOVE_COALESCE_MS = 8
     _BUBBLE_REPOSITION_MS = 16
     _SYSTEM_MOVE_GUARD_MS = 120
@@ -1812,6 +2131,12 @@ class Live2DWindow(QWidget):
         self._focus_timer.timeout.connect(self._flush_pending_focus)
         self._pending_focus: tuple[float, float] | None = None
         self._last_focus_at = 0.0
+        self._global_focus_timer = QTimer(self)
+        self._global_focus_timer.setInterval(self._GLOBAL_FOCUS_POLL_MS)
+        self._global_focus_timer.timeout.connect(self._poll_global_mouse_focus)
+        self._global_focus_active = False
+        self._last_polled_cursor_pos: QPoint | None = None
+        self._last_polled_window_geo: QRect | None = None
         self._drag_move_timer = QTimer(self)
         self._drag_move_timer.setSingleShot(True)
         self._drag_move_timer.setInterval(self._DRAG_MOVE_COALESCE_MS)
@@ -1842,6 +2167,11 @@ class Live2DWindow(QWidget):
         self.speech_bubble: FireflySpeechBubble | None = None
         self.live_watch_bar: FireflyLiveWatchBar | None = None
         self._notifying_live_watch = False
+        self._was_live_watch_active = False
+        self._bubble_present_seq = 0
+        self._voice_sync_timer: QTimer | None = None
+        self._reply_present_seq = 0
+        self._reply_voice_sync_timer: QTimer | None = None
         self.screen_companion: ScreenCompanionController | None = None
         self.companion_bubble_duration_ms = 11000
         self.restart_requested = False
@@ -1852,6 +2182,33 @@ class Live2DWindow(QWidget):
             saved_mirror_mode if saved_mirror_mode in {"auto", "normal", "mirrored"} else "auto"
         )
         self.mirrored = False
+        saved_follow_range = normalize_mouse_follow_range(
+            self.settings.value("mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE),
+        )
+        self.mouse_follow_range = DEFAULT_MOUSE_FOLLOW_RANGE if check else (
+            saved_follow_range if saved_follow_range is not None else DEFAULT_MOUSE_FOLLOW_RANGE
+        )
+        self.overlay_click_through = False
+        self.overlay_opacity = DEFAULT_OVERLAY_OPACITY
+        self.overlay_toggle_hotkey = ""
+        self._registered_hotkey_hwnd = 0
+        self._registered_hotkey_spec = ""
+        if not check:
+            prefs_ini = QSettings(str(data_root / "preferences.ini"), QSettings.Format.IniFormat)
+            raw_ct = prefs_ini.value("overlay_click_through", False)
+            if isinstance(raw_ct, bool):
+                self.overlay_click_through = raw_ct
+            elif isinstance(raw_ct, str):
+                self.overlay_click_through = raw_ct.strip().lower() == "true"
+            self.overlay_opacity = _clamp_overlay_opacity(
+                prefs_ini.value("overlay_opacity", DEFAULT_OVERLAY_OPACITY),
+            )
+            try:
+                self.overlay_toggle_hotkey, _, _ = parse_overlay_hotkey(
+                    prefs_ini.value("overlay_toggle_hotkey", ""),
+                )
+            except ValueError:
+                self.overlay_toggle_hotkey = ""
         self.setWindowTitle("FireFlyCCW · 流萤")
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self.always_on_top:
@@ -2096,6 +2453,9 @@ class Live2DWindow(QWidget):
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
+            sync_follow = getattr(self, "_sync_global_focus_timer", None)
+            if sync_follow is not None:
+                sync_follow()
             if pending:
                 self.set_mood(pending)
             print(f"Live2D ready: {self.state.get('modelName')}", flush=True)
@@ -2155,6 +2515,9 @@ class Live2DWindow(QWidget):
             except (TypeError, ValueError, OSError):
                 msg = None
             if msg is not None:
+                if msg.message == _WM_HOTKEY and int(msg.wParam) == self._OVERLAY_HOTKEY_ID:
+                    QTimer.singleShot(0, lambda: self.toggle_overlay_click_through(notify_toast=True))
+                    return True, 0
                 if msg.message == self._WM_ENTERSIZEMOVE:
                     self._system_move_active = True
                     self._clear_system_move_pending()
@@ -2163,6 +2526,14 @@ class Live2DWindow(QWidget):
                     self._system_move_active = False
                     self._end_drag_optimization()
         return super().nativeEvent(eventType, message)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "check", False) and getattr(self, "overlay_toggle_hotkey", ""):
+            self._sync_overlay_hotkey_registration()
+        sync_follow = getattr(self, "_sync_global_focus_timer", None)
+        if sync_follow is not None:
+            sync_follow()
 
     def _is_drag_in_progress(self) -> bool:
         return bool(
@@ -2201,6 +2572,85 @@ class Live2DWindow(QWidget):
             return
         self._last_focus_at = time.monotonic()
         self.command("focus", coords[0], coords[1])
+
+    def _cursor_global_pos(self) -> QPoint:
+        return QCursor.pos()
+
+    def _is_cursor_in_follow_range(self, global_pos: QPoint) -> bool:
+        follow_range = getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE)
+        if follow_range == MOUSE_FOLLOW_FULLSCREEN:
+            return True
+        geo = self.frameGeometry()
+        if follow_range <= 0:
+            return geo.contains(global_pos)
+        dx = max(geo.left() - global_pos.x(), 0, global_pos.x() - geo.right())
+        dy = max(geo.top() - global_pos.y(), 0, global_pos.y() - geo.bottom())
+        return (dx * dx + dy * dy) <= (follow_range * follow_range)
+
+    def _sync_global_focus_timer(self) -> None:
+        timer = getattr(self, "_global_focus_timer", None)
+        if timer is None:
+            return
+        should_run = (
+            not getattr(self, "check", False)
+            and getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE) != 0
+            and getattr(self, "ready", False)
+            and self.isVisible()
+        )
+        if should_run:
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+            self._last_polled_cursor_pos = None
+            self._last_polled_window_geo = None
+
+    def _poll_global_mouse_focus(self) -> None:
+        if (
+            getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE) == 0
+            or not getattr(self, "ready", False)
+            or not self.isVisible()
+            or self._is_drag_in_progress()
+        ):
+            return
+        pos = self._cursor_global_pos()
+        geo = self.frameGeometry()
+        if pos == getattr(self, "_last_polled_cursor_pos", None) and geo == getattr(self, "_last_polled_window_geo", None):
+            return
+        self._last_polled_cursor_pos = QPoint(pos)
+        self._last_polled_window_geo = QRect(geo)
+        if self._is_cursor_in_follow_range(pos):
+            local = self.mapFromGlobal(pos)
+            self._global_focus_active = True
+            self._schedule_focus(float(local.x()), float(local.y()))
+        elif getattr(self, "_global_focus_active", False):
+            self._global_focus_active = False
+            self._cancel_pending_focus()
+            self.command("resetFocus")
+
+    def set_mouse_follow_range(self, value: int) -> int:
+        normalized = normalize_mouse_follow_range(value)
+        if normalized is None:
+            normalized = DEFAULT_MOUSE_FOLLOW_RANGE
+        self.mouse_follow_range = normalized
+        self._last_polled_cursor_pos = None
+        self._last_polled_window_geo = None
+        self._sync_global_focus_timer()
+        if normalized == 0:
+            if (
+                getattr(self, "_global_focus_active", False)
+                and not self.frameGeometry().contains(self._cursor_global_pos())
+            ):
+                self._global_focus_active = False
+                self._cancel_pending_focus()
+                if getattr(self, "ready", False):
+                    self.command("resetFocus")
+        else:
+            self._poll_global_mouse_focus()
+        if not getattr(self, "check", False):
+            self.settings.setValue("mouse_follow_range", normalized)
+            self.settings.sync()
+        return normalized
 
     def _clear_system_move_pending(self):
         self._system_move_pending = False
@@ -2381,6 +2831,12 @@ class Live2DWindow(QWidget):
             if is_dragging is not None and is_dragging():
                 return
             schedule_focus = getattr(self, "_schedule_focus", None)
+            self._global_focus_active = True
+            if hasattr(event, "globalPosition"):
+                self._last_polled_cursor_pos = event.globalPosition().toPoint()
+                frame_geo = getattr(self, "frameGeometry", None)
+                if callable(frame_geo):
+                    self._last_polled_window_geo = frame_geo()
             if schedule_focus is not None:
                 schedule_focus(event.position().x(), event.position().y())
             else:
@@ -2414,12 +2870,26 @@ class Live2DWindow(QWidget):
             event.accept()
 
     def leaveEvent(self, event):
+        if getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE) != 0:
+            self._last_polled_cursor_pos = None
+            poll = getattr(self, "_poll_global_mouse_focus", None)
+            if poll is not None:
+                poll()
+            super().leaveEvent(event)
+            return
         self._cancel_pending_focus()
+        self._global_focus_active = False
         if not self._is_drag_in_progress():
             self.command("resetFocus")
         super().leaveEvent(event)
 
     def hideEvent(self, event):
+        timer = getattr(self, "_global_focus_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._global_focus_active = False
+        self._last_polled_cursor_pos = None
+        self._last_polled_window_geo = None
         self._system_move_active = False
         self._clear_drag_state()
         self._end_drag_optimization()
@@ -2494,15 +2964,158 @@ class Live2DWindow(QWidget):
     def set_always_on_top(self, enabled: bool):
         visible = self.isVisible()
         self.always_on_top = enabled
+        self._unregister_overlay_hotkey()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
         if visible:
             self.show()
+        if getattr(self, "overlay_toggle_hotkey", ""):
+            self._sync_overlay_hotkey_registration()
         if self.speech_bubble is not None:
             self.speech_bubble.set_always_on_top(enabled)
         if self.live_watch_bar is not None:
             self.live_watch_bar.set_always_on_top(enabled)
         self.settings.setValue("always_on_top", enabled)
         self.settings.sync()
+
+    def _persist_overlay_settings(self, *, click_through=None, opacity=None, hotkey=None):
+        if getattr(self, "check", False):
+            return
+        conv = getattr(self, "conversation_window", None)
+        prefs_bridge = getattr(conv, "preferences", None) if conv is not None else None
+        if prefs_bridge is not None and hasattr(prefs_bridge, "sync_overlay_from_desktop") and hotkey is None:
+            prefs_bridge.sync_overlay_from_desktop(click_through=click_through, opacity=opacity)
+            return
+        prefs = QSettings(str(self.data_root / "preferences.ini"), QSettings.Format.IniFormat)
+        if click_through is not None:
+            prefs.setValue("overlay_click_through", bool(click_through))
+        if opacity is not None:
+            prefs.setValue("overlay_opacity", _clamp_overlay_opacity(opacity))
+        if hotkey is not None:
+            prefs.setValue("overlay_toggle_hotkey", str(hotkey))
+        prefs.sync()
+
+    def _sync_overlay_menu(self):
+        menu = getattr(self, "desktop_menu", None)
+        if menu is not None and hasattr(menu, "sync_overlay_state"):
+            try:
+                menu.sync_overlay_state(
+                    bool(getattr(self, "overlay_click_through", False)),
+                    _clamp_overlay_opacity(getattr(self, "overlay_opacity", DEFAULT_OVERLAY_OPACITY)),
+                    str(getattr(self, "overlay_toggle_hotkey", "")),
+                )
+            except RuntimeError:
+                pass
+
+    def set_overlay_click_through(
+        self, enabled: bool, *, persist: bool = True, notify_toast: bool = False,
+    ) -> bool:
+        next_state = bool(enabled)
+        self.overlay_click_through = next_state
+        bubble = getattr(self, "speech_bubble", None)
+        if bubble is not None and hasattr(bubble, "set_click_through"):
+            bubble.set_click_through(next_state)
+        bar = getattr(self, "live_watch_bar", None)
+        if bar is not None and hasattr(bar, "set_click_through"):
+            bar.set_click_through(next_state)
+        self._sync_overlay_menu()
+        if persist:
+            self._persist_overlay_settings(click_through=next_state)
+        if notify_toast:
+            bubble_visible = bool(bubble is not None and bubble.isVisible())
+            if not bubble_visible:
+                toast = (
+                    "已锁定气泡穿透，打游戏不会挡住鼠标啦"
+                    if next_state else "已解除气泡穿透，现在可以正常点击气泡"
+                )
+                self.show_speech_bubble(
+                    toast,
+                    interactive=False,
+                    duration_ms=1800,
+                    speak=False,
+                    sync_with_voice=False,
+                )
+        return next_state
+
+    def toggle_overlay_click_through(self, *, notify_toast: bool = False) -> bool:
+        return self.set_overlay_click_through(
+            not bool(getattr(self, "overlay_click_through", False)),
+            persist=True,
+            notify_toast=notify_toast,
+        )
+
+    def set_overlay_opacity(self, opacity: int, *, persist: bool = True) -> int:
+        clamped = _clamp_overlay_opacity(opacity)
+        self.overlay_opacity = clamped
+        bubble = getattr(self, "speech_bubble", None)
+        if bubble is not None and hasattr(bubble, "set_overlay_opacity"):
+            bubble.set_overlay_opacity(clamped)
+        bar = getattr(self, "live_watch_bar", None)
+        if bar is not None and hasattr(bar, "set_overlay_opacity"):
+            bar.set_overlay_opacity(clamped)
+        self._sync_overlay_menu()
+        if persist:
+            self._persist_overlay_settings(opacity=clamped)
+        return clamped
+
+    def _unregister_overlay_hotkey(self) -> None:
+        hwnd = int(getattr(self, "_registered_hotkey_hwnd", 0) or 0)
+        if hwnd:
+            _unregister_global_hotkey_win32(hwnd, self._OVERLAY_HOTKEY_ID)
+        self._registered_hotkey_hwnd = 0
+        self._registered_hotkey_spec = ""
+
+    def _sync_overlay_hotkey_registration(self) -> tuple[bool, str]:
+        spec = str(getattr(self, "overlay_toggle_hotkey", "") or "")
+        if not spec:
+            self._unregister_overlay_hotkey()
+            return True, ""
+        try:
+            canonical, mod_bits, vk = parse_overlay_hotkey(spec)
+        except ValueError as error:
+            return False, str(error)
+        if sys.platform != "win32":
+            self._registered_hotkey_spec = canonical
+            return True, ""
+        hwnd = int(self.winId())
+        if not hwnd:
+            return False, "窗口尚未就绪，无法注册全局快捷键。"
+        if self._registered_hotkey_hwnd == hwnd and self._registered_hotkey_spec == canonical:
+            return True, ""
+        old_hwnd = int(getattr(self, "_registered_hotkey_hwnd", 0) or 0)
+        old_spec = str(getattr(self, "_registered_hotkey_spec", "") or "")
+        if old_hwnd:
+            _unregister_global_hotkey_win32(old_hwnd, self._OVERLAY_HOTKEY_ID)
+            self._registered_hotkey_hwnd = 0
+            self._registered_hotkey_spec = ""
+        if _register_global_hotkey_win32(hwnd, self._OVERLAY_HOTKEY_ID, mod_bits, vk):
+            self._registered_hotkey_hwnd = hwnd
+            self._registered_hotkey_spec = canonical
+            return True, ""
+        if old_spec:
+            try:
+                prev_canonical, prev_mods, prev_vk = parse_overlay_hotkey(old_spec)
+                if _register_global_hotkey_win32(hwnd, self._OVERLAY_HOTKEY_ID, prev_mods, prev_vk):
+                    self._registered_hotkey_hwnd = hwnd
+                    self._registered_hotkey_spec = prev_canonical
+            except ValueError:
+                pass
+        return False, f"全局快捷键 {canonical} 注册失败，可能已被其他程序占用，请更换组合键。"
+
+    def set_overlay_hotkey(self, spec: str, *, persist: bool = True) -> tuple[bool, str]:
+        try:
+            canonical, _, _ = parse_overlay_hotkey(spec)
+        except ValueError as error:
+            return False, str(error)
+        previous = str(getattr(self, "overlay_toggle_hotkey", "") or "")
+        self.overlay_toggle_hotkey = canonical
+        ok, err = self._sync_overlay_hotkey_registration()
+        if not ok:
+            self.overlay_toggle_hotkey = previous
+            return False, err
+        self._sync_overlay_menu()
+        if persist:
+            self._persist_overlay_settings(hotkey=canonical)
+        return True, ""
 
     def _companion_screen(self):
         return QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
@@ -2565,6 +3178,12 @@ class Live2DWindow(QWidget):
         except (TypeError, ValueError):
             bubble_duration = 11
         self.companion_bubble_duration_ms = max(4000, min(60000, bubble_duration * 1000))
+        if "overlay_click_through" in prefs and hasattr(self, "set_overlay_click_through"):
+            self.set_overlay_click_through(bool(prefs.get("overlay_click_through", False)), persist=False)
+        if "overlay_opacity" in prefs and hasattr(self, "set_overlay_opacity"):
+            self.set_overlay_opacity(prefs.get("overlay_opacity", DEFAULT_OVERLAY_OPACITY), persist=False)
+        if "overlay_toggle_hotkey" in prefs and hasattr(self, "set_overlay_hotkey"):
+            self.set_overlay_hotkey(str(prefs.get("overlay_toggle_hotkey", "") or ""), persist=False)
         if self.screen_companion is None:
             return
         config = dict(
@@ -2643,7 +3262,10 @@ class Live2DWindow(QWidget):
 
     def _on_live_watch_state_changed(self, state: dict):
         state = state if isinstance(state, dict) else {}
-        if state.get("active"):
+        is_active = bool(state.get("active"))
+        was_active = bool(getattr(self, "_was_live_watch_active", False))
+        self._was_live_watch_active = is_active
+        if is_active:
             if self.live_watch_bar is None:
                 self.live_watch_bar = FireflyLiveWatchBar(self, self.current_theme(), self.current_accent())
                 self.live_watch_bar.pause_toggled.connect(self.set_live_watch_paused)
@@ -2654,7 +3276,22 @@ class Live2DWindow(QWidget):
         elif self.live_watch_bar is not None:
             self.live_watch_bar.update_state(state)
         if self.desktop_menu is not None:
-            self.desktop_menu.sync_live_watch(bool(state.get("active")))
+            self.desktop_menu.sync_live_watch(is_active)
+        if is_active and not was_active:
+            if state.get("scope") == "window":
+                label = str(state.get("locked_title") or state.get("locked_process") or "目标窗口").strip()[:20]
+                toast = f"已锁定「{label}」，我们一起看吧～"
+            else:
+                toast = "一起看已开启，切回游戏或画面我就会实时陪你～"
+            self.show_speech_bubble(
+                toast,
+                mood="watch",
+                interactive=False,
+                duration_ms=2600,
+                live_watch=True,
+                speak=False,
+                sync_with_voice=False,
+            )
         if self.conversation_window is not None and not self._notifying_live_watch:
             prefs = getattr(self.conversation_window, "preferences", None)
             notify = getattr(prefs, "notify_live_watch_changed", None)
@@ -2721,6 +3358,15 @@ class Live2DWindow(QWidget):
                            quick_replies: list[str] | None = None, user_echo: str = "",
                            live_watch: bool | None = None, speak: bool = True,
                            sync_with_voice: bool = True, voice_source_id: str = "companion"):
+        seq = getattr(self, "_bubble_present_seq", 0) + 1
+        self._bubble_present_seq = seq
+        prev_timer = getattr(self, "_voice_sync_timer", None)
+        if prev_timer is not None:
+            prev_timer.stop()
+            prev_timer.deleteLater()
+            self._voice_sync_timer = None
+        presented = False
+
         def _present():
             if mood and self.ready:
                 self.set_mood(mood)
@@ -2735,13 +3381,26 @@ class Live2DWindow(QWidget):
                 quick_replies=quick_replies, user_echo=user_echo, live_watch=show_live,
             )
 
-        if (
-            speak
-            and sync_with_voice
-            and self._speak_companion(message, mood=mood, source_id=voice_source_id, on_ready=_present)
-        ):
-            return
-        _present()
+        def _present_once():
+            nonlocal presented
+            if presented or seq != getattr(self, "_bubble_present_seq", 0):
+                return
+            presented = True
+            timer = getattr(self, "_voice_sync_timer", None)
+            if timer is not None:
+                timer.stop()
+            _present()
+
+        if speak and sync_with_voice:
+            if self._speak_companion(message, mood=mood, source_id=voice_source_id, on_ready=_present_once):
+                if not presented and seq == getattr(self, "_bubble_present_seq", 0):
+                    timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(_present_once)
+                    self._voice_sync_timer = timer
+                    timer.start(max(50, int(COMPANION_VOICE_SYNC_TIMEOUT_MS)))
+                return
+        _present_once()
         if speak and not sync_with_voice:
             self._speak_companion(message, mood=mood, source_id=voice_source_id)
 
@@ -2774,8 +3433,23 @@ class Live2DWindow(QWidget):
             mood = str(result.get("mood") or "")
             quick_replies = result.get("quick_replies") or []
             user_echo = result.get("user_echo", "")
+            seq = getattr(self, "_reply_present_seq", 0) + 1
+            self._reply_present_seq = seq
+            prev_timer = getattr(self, "_reply_voice_sync_timer", None)
+            if prev_timer is not None:
+                prev_timer.stop()
+                prev_timer.deleteLater()
+                self._reply_voice_sync_timer = None
+            applied = False
 
             def _apply_reply():
+                nonlocal applied
+                if applied or seq != getattr(self, "_reply_present_seq", 0):
+                    return
+                applied = True
+                timer = getattr(self, "_reply_voice_sync_timer", None)
+                if timer is not None:
+                    timer.stop()
                 if self.speech_bubble is not None and self.speech_bubble.isVisible():
                     self.speech_bubble.update_reply(
                         msg, mood=mood,
@@ -2783,8 +3457,15 @@ class Live2DWindow(QWidget):
                         user_echo=user_echo,
                     )
 
-            if not self._speak_companion(msg, mood=mood, on_ready=_apply_reply):
-                _apply_reply()
+            if self._speak_companion(msg, mood=mood, on_ready=_apply_reply):
+                if not applied and seq == getattr(self, "_reply_present_seq", 0):
+                    timer = QTimer(self)
+                    timer.setSingleShot(True)
+                    timer.timeout.connect(_apply_reply)
+                    self._reply_voice_sync_timer = timer
+                    timer.start(max(50, int(COMPANION_VOICE_SYNC_TIMEOUT_MS)))
+                return
+            _apply_reply()
 
     def _send_bubble_reply(self, text: str):
         if self.is_live_watch_active() and self.ask_live_watch_recent(text):
@@ -2939,6 +3620,11 @@ class Live2DWindow(QWidget):
         self.desktop_menu = menu
         menu.sync_live_watch(self.is_live_watch_active())
         menu.sync_voice(self.is_voice_enabled())
+        menu.sync_overlay_state(
+            bool(getattr(self, "overlay_click_through", False)),
+            _clamp_overlay_opacity(getattr(self, "overlay_opacity", DEFAULT_OVERLAY_OPACITY)),
+            str(getattr(self, "overlay_toggle_hotkey", "")),
+        )
         menu.popup_at(position)
         self.request_mood_sync()
 
@@ -2973,6 +3659,7 @@ class Live2DWindow(QWidget):
             event.ignore()
             return
         if not self.check:
+            self._unregister_overlay_hotkey()
             if self.screen_companion is not None:
                 self.screen_companion.stop()
             if self.speech_bubble is not None:
@@ -2988,9 +3675,12 @@ class Live2DWindow(QWidget):
             self._end_drag_optimization()
             self._bubble_reposition_timer.stop()
             self._position_save_timer.stop()
+            if getattr(self, "_global_focus_timer", None) is not None:
+                self._global_focus_timer.stop()
             self._persist_position()
             self.settings.setValue("width", self.width())
             self.settings.setValue("mirror_mode", self.mirror_mode)
+            self.settings.setValue("mouse_follow_range", getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
             self.settings.sync()
         QApplication.instance().quit()
         event.accept()
@@ -3120,6 +3810,8 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
                 window.deadline.stop()
                 window.tap_timer.stop()
                 window._focus_timer.stop()
+                if getattr(window, "_global_focus_timer", None) is not None:
+                    window._global_focus_timer.stop()
                 window._drag_move_timer.stop()
                 window._bubble_reposition_timer.stop()
                 window._system_move_guard_timer.stop()

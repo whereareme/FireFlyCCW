@@ -1012,6 +1012,39 @@ class ScreenCompanionUnitTests(unittest.TestCase):
         self.assertTrue(ctrl.is_snoozed())
         ctrl.stop()
 
+    def test_controller_visual_motion_overrides_idle_for_gamepad_and_games(self):
+        screen_color = [QColor(30, 50, 80)]
+        fg = ForegroundInfo(title="Elden Ring", process_name="eldenring.exe", is_fullscreen=True, idle_seconds=450.0)
+        model = _StubVisionModel('{"should_speak": true, "message": "这把打得很稳呀。", "mood": "smile", "topic": "打游戏"}')
+        events = []
+
+        ctrl = ScreenCompanionController(
+            screen_provider=lambda: _FakeScreen(screen_color[0], (640, 360)),
+            model_factory=lambda: model,
+            foreground_provider=lambda: fg,
+        )
+        ctrl.interactionReady.connect(lambda m, mood, t: events.append((m, mood, t)))
+        ctrl.configure(enabled=True, mode="interval", interval_seconds=60, skip_fullscreen=False)
+
+        # Cold start with idle_seconds=450 seeds baseline and waits for motion confirmation
+        self.assertFalse(ctrl._run_check(manual=False))
+        # Static screen while still idle -> remains skipped (true AFK protection)
+        self.assertFalse(ctrl._run_check(manual=False))
+        self.assertEqual(len(model.calls), 0)
+
+        # Solid-black capture frame is skipped cleanly in auto mode
+        screen_color[0] = QColor(0, 0, 0)
+        self.assertFalse(ctrl._run_check(manual=False))
+
+        # Screen visually changes (playing game with gamepad / elevated game / cutscene) -> triggers!
+        screen_color[0] = QColor(180, 90, 50)
+        self.assertTrue(ctrl._run_check(manual=False))
+        ctrl._worker.wait(5000)
+        self.app.processEvents()
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(len(events), 1)
+        ctrl.stop()
+
     def test_speech_bubble_non_activating_and_signals(self):
         class _DummyOwner(QApplication):
             pass

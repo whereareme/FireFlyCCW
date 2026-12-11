@@ -1874,6 +1874,16 @@ function applyPreferences(raw) {
   if ($("pref-code-discover-skills")) $("pref-code-discover-skills").checked = preferencesState.code_discover_workspace_skills !== false;
   $("avatar-size").value = preferencesState.avatar_width;
   $("avatar-size-value").textContent = `${preferencesState.avatar_width} px`;
+  if ($("avatar-mouse-follow-range")) {
+    const rawRange = Number(preferencesState.avatar_mouse_follow_range);
+    const followRange = rawRange === -1
+      ? -1
+      : (Number.isFinite(rawRange) ? Math.max(0, Math.min(1500, Math.round(rawRange))) : 0);
+    $("avatar-mouse-follow-range").value = String(followRange === -1 ? 1550 : followRange);
+    if ($("avatar-mouse-follow-range-value")) {
+      $("avatar-mouse-follow-range-value").textContent = formatAvatarFollowRange(followRange);
+    }
+  }
   $("avatar-on-top").checked = preferencesState.avatar_on_top;
   if ($("avatar-mirror-mode")) {
     $("avatar-mirror-mode").value = ["auto", "normal", "mirrored"].includes(preferencesState.avatar_mirror_mode)
@@ -1881,6 +1891,21 @@ function applyPreferences(raw) {
   }
   $("avatar-controls").disabled = !preferencesState.desktop_available;
   $("avatar-unavailable").hidden = preferencesState.desktop_available;
+  if ($("avatar-overlay-click-through")) {
+    $("avatar-overlay-click-through").checked = Boolean(preferencesState.overlay_click_through);
+  }
+  if ($("avatar-overlay-opacity")) {
+    const opacity = Math.max(25, Math.min(100, Number(preferencesState.overlay_opacity) || 100));
+    $("avatar-overlay-opacity").value = String(opacity);
+    if ($("avatar-overlay-opacity-value")) $("avatar-overlay-opacity-value").textContent = `${opacity}%`;
+  }
+  if ($("avatar-overlay-hotkey")) {
+    const hotkey = String(preferencesState.overlay_toggle_hotkey || "");
+    if (document.activeElement !== $("avatar-overlay-hotkey")) {
+      $("avatar-overlay-hotkey").value = hotkey;
+    }
+    if ($("avatar-overlay-hotkey-clear")) $("avatar-overlay-hotkey-clear").hidden = !hotkey;
+  }
   if ($("avatar-screen-enabled")) {
     $("avatar-screen-enabled").checked = Boolean(preferencesState.screen_companion_enabled);
     $("avatar-screen-mode").value = preferencesState.screen_companion_mode || "smart";
@@ -2608,7 +2633,124 @@ $("avatar-on-top").onchange = () => preferencesBridge.setAvatarOnTop($("avatar-o
 if ($("avatar-mirror-mode")) $("avatar-mirror-mode").onchange = () => preferencesBridge.setAvatarMirrorMode($("avatar-mirror-mode").value, preferenceResult);
 $("avatar-size").oninput = () => { $("avatar-size-value").textContent = `${$("avatar-size").value} px`; };
 $("avatar-size").onchange = () => preferencesBridge.resizeAvatar(Number($("avatar-size").value), preferenceResult);
+function formatAvatarFollowRange(range) {
+  if (range === -1) return "全屏跟随";
+  if (!range || range <= 0) return "仅角色内（默认）";
+  return `周围 +${range} px`;
+}
+function avatarFollowRangeFromSlider(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num >= 1550 ? -1 : Math.min(1500, Math.round(num));
+}
+if ($("avatar-mouse-follow-range")) {
+  $("avatar-mouse-follow-range").oninput = () => {
+    const range = avatarFollowRangeFromSlider($("avatar-mouse-follow-range").value);
+    if ($("avatar-mouse-follow-range-value")) {
+      $("avatar-mouse-follow-range-value").textContent = formatAvatarFollowRange(range);
+    }
+  };
+  $("avatar-mouse-follow-range").onchange = () => {
+    const range = avatarFollowRangeFromSlider($("avatar-mouse-follow-range").value);
+    preferencesBridge?.setAvatarMouseFollowRange?.(range, preferenceResult);
+  };
+}
 $("reset-avatar").onclick = () => preferencesBridge.resetAvatarPosition(preferenceResult);
+const OVERLAY_HOTKEY_CODE_MAP = {
+  Insert: "Insert", Delete: "Delete", Home: "Home", End: "End",
+  PageUp: "PageUp", PageDown: "PageDown", Pause: "Pause", ScrollLock: "ScrollLock",
+  Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]",
+  Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
+};
+const OVERLAY_HOTKEY_SOLO_KEYS = new Set([
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Pause", "ScrollLock",
+]);
+function overlayHotkeyFromEvent(event) {
+  const code = String(event.code || "");
+  let mainKey = "";
+  if (/^Key[A-Z]$/.test(code)) mainKey = code.slice(3);
+  else if (/^Digit[0-9]$/.test(code)) mainKey = code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(code)) mainKey = code;
+  else if (OVERLAY_HOTKEY_CODE_MAP[code]) mainKey = OVERLAY_HOTKEY_CODE_MAP[code];
+  else return {error: "不支持该按键，请使用字母、数字、符号或 F1–F12。"};
+  const mods = [];
+  if (event.ctrlKey) mods.push("Ctrl");
+  if (event.altKey) mods.push("Alt");
+  if (event.shiftKey) mods.push("Shift");
+  if (!OVERLAY_HOTKEY_SOLO_KEYS.has(mainKey) && !event.ctrlKey && !event.altKey) {
+    return {error: "普通按键需配合 Ctrl 或 Alt 使用，或直接使用 F1–F12 功能键。"};
+  }
+  const spec = [...mods, mainKey].join("+");
+  if (spec === "Alt+F4" || spec === "Ctrl+Alt+Delete") {
+    return {error: `不能使用系统保留快捷键（${spec}）。`};
+  }
+  return {spec};
+}
+if ($("avatar-overlay-click-through")) {
+  $("avatar-overlay-click-through").onchange = () => {
+    preferencesBridge?.setOverlaySettings?.(JSON.stringify({
+      click_through: $("avatar-overlay-click-through").checked,
+    }), preferenceResult);
+  };
+}
+if ($("avatar-overlay-opacity")) {
+  $("avatar-overlay-opacity").oninput = () => {
+    if ($("avatar-overlay-opacity-value")) {
+      $("avatar-overlay-opacity-value").textContent = `${$("avatar-overlay-opacity").value}%`;
+    }
+  };
+  $("avatar-overlay-opacity").onchange = () => {
+    preferencesBridge?.setOverlaySettings?.(JSON.stringify({
+      opacity: Number($("avatar-overlay-opacity").value),
+    }), preferenceResult);
+  };
+}
+if ($("avatar-overlay-hotkey")) {
+  const hotkeyInput = $("avatar-overlay-hotkey");
+  const defaultPlaceholder = hotkeyInput.placeholder;
+  hotkeyInput.onfocus = () => {
+    hotkeyInput.classList.add("is-recording");
+    hotkeyInput.value = "";
+    hotkeyInput.placeholder = "请按下组合键（Esc 取消，Backspace 清除）";
+  };
+  hotkeyInput.onblur = () => {
+    hotkeyInput.classList.remove("is-recording");
+    hotkeyInput.placeholder = defaultPlaceholder;
+    hotkeyInput.value = String(preferencesState.overlay_toggle_hotkey || "");
+  };
+  hotkeyInput.onkeydown = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (["Control", "Shift", "Alt", "Meta"].includes(event.key)) return;
+    if (event.key === "Escape" && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      hotkeyInput.blur();
+      return;
+    }
+    if ((event.key === "Backspace" || event.key === "Delete") && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      preferencesBridge?.setOverlaySettings?.(JSON.stringify({hotkey: ""}), raw => {
+        preferenceResult(raw);
+        hotkeyInput.blur();
+      });
+      return;
+    }
+    const parsed = overlayHotkeyFromEvent(event);
+    if (parsed.error) {
+      settingsStatus(parsed.error, "error");
+      avatarSettingsStatus(parsed.error, "error");
+      return;
+    }
+    preferencesBridge?.setOverlaySettings?.(JSON.stringify({hotkey: parsed.spec}), raw => {
+      preferenceResult(raw);
+      const result = parseBridgePayload(raw, {ok: false});
+      if (result.ok) hotkeyInput.blur();
+    });
+  };
+}
+if ($("avatar-overlay-hotkey-clear")) {
+  $("avatar-overlay-hotkey-clear").onclick = () => {
+    preferencesBridge?.setOverlaySettings?.(JSON.stringify({hotkey: ""}), preferenceResult);
+  };
+}
 function saveScreenCompanion() {
   if (!preferencesBridge?.setScreenCompanion || !$("avatar-screen-enabled")) return;
   updateRandomIntervalControls("", {commit: true});

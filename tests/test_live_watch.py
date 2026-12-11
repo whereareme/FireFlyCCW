@@ -255,6 +255,73 @@ class LiveWatchTests(unittest.TestCase):
         self.assertFalse(result.isNull())
         self.assertEqual(calls, [2])
 
+    def test_crop_screen_to_rect_high_dpi_no_double_scaling(self):
+        # 150% DPI display: logical geometry 1920x1080, physical grab 2880x1620.
+        img = QImage(2880, 1620, QImage.Format.Format_RGB32)
+        img.fill(QColor(20, 30, 40))
+        for y in range(200, 1000):
+            for x in range(1000, 2200):
+                img.setPixelColor(x, y, QColor(200, 50, 80))
+
+        class _FakeGeo:
+            def x(self): return 0
+            def y(self): return 0
+            def width(self): return 1920
+            def height(self): return 1080
+
+        fake_screen = SimpleNamespace(
+            geometry=lambda: _FakeGeo(),
+            grabWindow=lambda _wid: SimpleNamespace(toImage=lambda: img),
+        )
+        # Win32 physical window rect inside the 2880x1620 physical screen
+        cropped = lw._crop_screen_to_rect(fake_screen, (1000, 200, 2200, 1000))
+        self.assertEqual((cropped.width(), cropped.height()), (1200, 800))
+        self.assertEqual(cropped.pixelColor(600, 400), QColor(200, 50, 80))
+
+        # Multi-monitor physical rect mapped via monitor_rect
+        cropped_mon = lw._crop_screen_to_rect(
+            fake_screen, (2920, 200, 4120, 1000), monitor_rect=(1920, 0, 4800, 1620)
+        )
+        self.assertEqual((cropped_mon.width(), cropped_mon.height()), (1200, 800))
+        self.assertEqual(cropped_mon.pixelColor(600, 400), QColor(200, 50, 80))
+
+    def test_is_black_frame_handles_dark_games_and_corner_overlay(self):
+        solid_black = QImage(160, 90, QImage.Format.Format_RGB32)
+        solid_black.fill(QColor(0, 0, 0))
+        self.assertTrue(lw.is_black_frame(solid_black))
+
+        # Single corner pixel (e.g. tiny FPS counter) on otherwise solid-black capture still counts as black
+        solid_black.setPixelColor(0, 0, QColor(255, 255, 255))
+        self.assertTrue(lw.is_black_frame(solid_black))
+
+        # Genuine dark game scene (e.g., Elden Ring / Hollow Knight night) is NOT black
+        dark_game = QImage(160, 90, QImage.Format.Format_RGB32)
+        dark_game.fill(QColor(18, 20, 28))
+        self.assertFalse(lw.is_black_frame(dark_game))
+
+    def test_trigger_initial_watch_waits_for_second_frame_then_triggers(self):
+        policy = lw.LiveWatchTriggerPolicy()
+        buf = lw.VisualRingBuffer(window_seconds=60)
+        buf.push(frame(10.0, change=0.0), min_diff=0.0)
+        # First cold frame alone should NOT prematurely trigger scene_cut
+        first_only = policy.evaluate(
+            pace="normal", now=10.0, last_reaction_at=0.0, buffer=buf,
+            latest_diff=lw.FrameDiff(1.0, 1.0, 16, 1.0),
+            window_switched=False, user_idle_seconds=0.0,
+        )
+        self.assertFalse(first_only.should_trigger)
+
+        # Second frame after >= 3s triggers initial_watch even with small visual change
+        buf.push(frame(13.5, change=0.005), min_diff=0.0)
+        initial = policy.evaluate(
+            pace="normal", now=13.5, last_reaction_at=0.0, buffer=buf,
+            latest_diff=lw.FrameDiff(0.005, 0.01, 0, 0.005),
+            window_switched=False, user_idle_seconds=0.0,
+        )
+        self.assertTrue(initial.should_trigger)
+        self.assertEqual(initial.reason, "initial_watch")
+        self.assertEqual(initial.reason_label, "刚开启一起看")
+
 
 if __name__ == "__main__":
     unittest.main()

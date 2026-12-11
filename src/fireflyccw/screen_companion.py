@@ -29,8 +29,8 @@ from fireflyccw.character.firefly.voice_core import build_companion_persona_core
 from fireflyccw.live_watch import (
     LIVE_WATCH_SCOPES, get_pace_config, compute_grid_fingerprint, diff_fingerprints,
     format_relative_label, compose_storyboard_jpeg, capture_window_image, get_window_info,
-    list_watchable_windows,
-    BufferedFrame, VisualRingBuffer, StorylineTracker, LiveWatchTriggerPolicy,
+    list_watchable_windows, is_black_frame,
+    FrameDiff, BufferedFrame, VisualRingBuffer, StorylineTracker, LiveWatchTriggerPolicy,
     DEFAULT_LIVE_WATCH_PACE, DEFAULT_LIVE_WATCH_SCOPE, DEFAULT_LIVE_WATCH_MAX_FRAMES,
     DEFAULT_LIVE_WATCH_BUFFER_SECONDS, LIVE_WATCH_FRAME_WIDTH, LIVE_WATCH_FRAME_QUALITY,
 )
@@ -860,6 +860,10 @@ def _build_companion_prompt(
     )
     if manual:
         lines.append("本次是用户主动点你「看看我在干嘛」，请务必回应（should_speak 设为 true，除非画面涉及敏感隐私）。")
+    elif live_watch and trigger_reason == "刚开启一起看":
+        lines.append(
+            "你刚和用户一起开启「实时陪看」，请自然地对当前画面说一句简短回应（should_speak 设为 true，除非画面完全空白或涉及敏感隐私），让用户知道你已经跟上画面了。"
+        )
     if recent_remarks and not recent_turns:
         lines.append("最近已经说过的几句（避免重复）：" + " / ".join(recent_remarks[-4:]))
     recent = list(recent_turns or [])
@@ -1639,6 +1643,7 @@ class ScreenCompanionController(QObject):
         self._snooze_until: float = 0.0
         self._last_interaction_at: float = 0.0
         self._active_since: float = time.monotonic()
+        self._last_visual_activity_at: float = 0.0
         self._last_rest_reminder: float = time.monotonic()
         self._last_window_sig: str = ""
         self._last_fingerprint: bytes = b""
@@ -1756,6 +1761,7 @@ class ScreenCompanionController(QObject):
         self._live_sample_timer.stop()
         self._live_buffer.clear()
         self.live_watch_active = False
+        self._last_visual_activity_at = 0.0
         self._memory_stop.set()
         try:
             while True:
@@ -1857,6 +1863,12 @@ class ScreenCompanionController(QObject):
             finally:
                 self._memory_queue.task_done()
 
+    def _effective_idle_seconds(self, fg: ForegroundInfo, now: float) -> float:
+        idle = max(0.0, float(fg.idle_seconds))
+        if self._last_visual_activity_at > 0.0:
+            return min(idle, max(0.0, now - self._last_visual_activity_at))
+        return idle
+
     def _poll_activity(self):
         if not self.is_snoozed():
             self._record_activity(self.foreground_provider())
@@ -1864,7 +1876,7 @@ class ScreenCompanionController(QObject):
     def _record_activity(self, fg: ForegroundInfo, now: float | None = None):
         now = time.monotonic() if now is None else now
         if (is_sensitive_window(fg.title, fg.process_name, self.ignore_keywords)
-                or fg.idle_seconds >= AWAY_IDLE_SECONDS or fg.is_self
+                or self._effective_idle_seconds(fg, now) >= AWAY_IDLE_SECONDS or fg.is_self
                 or not (fg.title or fg.process_name)):
             if self.activity_history and self._activity_current:
                 self.activity_history[-1]["duration"] = now - self.activity_history[-1]["started_at"]
@@ -1977,6 +1989,7 @@ class ScreenCompanionController(QObject):
             self._snooze_until = 0.0
         self.live_watch_active = True
         self.live_watch_paused = False
+        self._last_visual_activity_at = time.monotonic()
         self._timer.stop()
         self._sync_live_timer()
         self._emit_live_state()
@@ -2154,9 +2167,11 @@ class ScreenCompanionController(QObject):
                     self._live_privacy_paused = True
                     self._emit_live_state()
                 return
-            if fg.idle_seconds >= AWAY_IDLE_SECONDS or fg.is_self:
+            if fg.is_self:
+                logger.debug("Live watch skipped: foreground is self")
                 return
             if fg.is_fullscreen and not self.live_watch_allow_fullscreen:
+                logger.debug("Live watch skipped: fullscreen disabled (%s)", fg.process_name)
                 return
             image = _capture_screen_image(screen)
 
@@ -2167,16 +2182,24 @@ class ScreenCompanionController(QObject):
         if self._live_window_missing:
             self._live_window_missing = False
             state_changed = True
-        if image.isNull():
+        if image.isNull() or is_black_frame(image):
+            logger.debug("Live watch skipped: null or black frame (%s)", fg.process_name)
             if state_changed:
                 self._emit_live_state()
             return
 
         pace_cfg = get_pace_config(self.live_watch_pace)
         fp = compute_grid_fingerprint(image)
-        diff = diff_fingerprints(self._live_last_fp, fp, tile_threshold=pace_cfg.tile_change_threshold)
         sig = f"{fg.process_name}|{fg.title}"
-        window_switched = bool(self._live_last_window_sig and sig != self._live_last_window_sig)
+        if not self._live_last_fp:
+            diff = FrameDiff(0.0, 0.0, 0, 0.0)
+            window_switched = False
+            self._last_visual_activity_at = now
+        else:
+            diff = diff_fingerprints(self._live_last_fp, fp, tile_threshold=pace_cfg.tile_change_threshold)
+            window_switched = bool(self._live_last_window_sig and sig != self._live_last_window_sig)
+            if window_switched or diff.score >= 0.015 or diff.max_tile_diff >= 0.08:
+                self._last_visual_activity_at = now
         latest = self._live_buffer.latest()
         if latest is None or window_switched or diff.score >= 0.02 or (now - latest.captured_at) >= 8.0:
             jpeg, _ = _encode_screen_snapshot(image, max_width=LIVE_WATCH_FRAME_WIDTH, quality=LIVE_WATCH_FRAME_QUALITY)
@@ -2203,7 +2226,12 @@ class ScreenCompanionController(QObject):
         if state_changed:
             self._emit_live_state()
         if self._worker is not None or self.bubble_engaged or self._voice_busy:
+            logger.debug(
+                "Live watch reaction deferred (worker=%s, bubble=%s, voice=%s)",
+                self._worker is not None, self.bubble_engaged, self._voice_busy,
+            )
             return
+        effective_idle = self._effective_idle_seconds(fg, now)
         decision = self._trigger_policy.evaluate(
             pace=self.live_watch_pace,
             now=now,
@@ -2211,7 +2239,7 @@ class ScreenCompanionController(QObject):
             buffer=self._live_buffer,
             latest_diff=diff,
             window_switched=window_switched,
-            user_idle_seconds=fg.idle_seconds,
+            user_idle_seconds=effective_idle,
             away_idle_seconds=AWAY_IDLE_SECONDS,
         )
         if decision.should_trigger:
@@ -2414,16 +2442,48 @@ class ScreenCompanionController(QObject):
         self._record_activity(fg, now)
 
         if not manual:
-            if fg.idle_seconds >= AWAY_IDLE_SECONDS:
-                self._active_since = now
-                return False
             if self.skip_fullscreen and fg.is_fullscreen:
+                logger.debug("Screen companion skipped: fullscreen (%s)", fg.process_name)
                 return False
             if fg.is_self:
+                logger.debug("Screen companion skipped: foreground is self")
                 return False
         if is_sensitive_window(fg.title, fg.process_name, self.ignore_keywords):
             if manual:
                 self.notice.emit("当前窗口包含隐私内容，流萤已自动回避查看。")
+            return False
+
+        screen = self.screen_provider() if self.screen_provider else None
+        self_overlay = None if locked_mode else _describe_self_overlay(self.parent(), screen)
+        capture_started = time.perf_counter()
+        image = (self._window_capture_provider(self.live_watch_locked_hwnd, screen)
+                 if locked_mode
+                 else _capture_screen_image(screen))
+        capture_ms = (time.perf_counter() - capture_started) * 1000
+        if image.isNull():
+            if manual:
+                self.notice.emit("暂时无法获取当前屏幕画面。")
+            return False
+        if not manual and is_black_frame(image):
+            logger.debug("Screen companion skipped: black frame (%s)", fg.process_name)
+            return False
+
+        window_sig = f"{fg.process_name}|{fg.title}"
+        fp = compute_image_fingerprint(image)
+        if self._last_fingerprint and (
+            window_sig != self._last_window_sig
+            or visual_change_ratio(self._last_fingerprint, fp) >= 0.015
+        ):
+            self._last_visual_activity_at = now
+        if not manual and self._effective_idle_seconds(fg, now) >= AWAY_IDLE_SECONDS:
+            if not self._last_fingerprint:
+                self._last_fingerprint = fp
+                self._last_window_sig = window_sig
+            self._active_since = now
+            logger.debug(
+                "Screen companion skipped: idle %.1fs with static screen (%s)",
+                fg.idle_seconds, fg.process_name,
+            )
             return False
 
         # Local zero-token rest reminder in smart mode after 45 min of continuous activity.
@@ -2446,19 +2506,6 @@ class ScreenCompanionController(QObject):
             self.interactionReady.emit(msg, "smile", "连续工作休息提醒")
             return True
 
-        screen = self.screen_provider() if self.screen_provider else None
-        self_overlay = None if locked_mode else _describe_self_overlay(self.parent(), screen)
-        capture_started = time.perf_counter()
-        image = (self._window_capture_provider(self.live_watch_locked_hwnd, screen)
-                 if locked_mode
-                 else _capture_screen_image(screen))
-        capture_ms = (time.perf_counter() - capture_started) * 1000
-        if image.isNull():
-            if manual:
-                self.notice.emit("暂时无法获取当前屏幕画面。")
-            return False
-
-        window_sig = f"{fg.process_name}|{fg.title}"
         if self.model_factory is None:
             if manual:
                 self.notice.emit("尚未配置可用聊天模型，请先在「设置 → 模型服务」中配置。")
@@ -2551,14 +2598,21 @@ class ScreenCompanionController(QObject):
                     "memory_mode": self.memory_mode,
                 },
             ))
+        spoke = bool(result.get("should_speak") and result.get("message"))
         if self.live_watch_active or result.get("event_summary"):
             summary = result.get("event_summary") or result.get("observation") or ""
             if summary:
-                self._storyline.append(event_summary=summary, topic=result.get("topic") or "", window_title=fg.title, process_name=fg.process_name, spoke=bool(result.get("should_speak")))
+                self._storyline.append(event_summary=summary, topic=result.get("topic") or "", window_title=fg.title, process_name=fg.process_name, spoke=spoke)
             if self.live_watch_active:
-                self._live_last_reaction_at = time.monotonic()
+                now_ts = time.monotonic()
+                if spoke:
+                    self._live_last_reaction_at = now_ts
+                else:
+                    pace_cfg = get_pace_config(self.live_watch_pace)
+                    self._live_last_reaction_at = max(1e-3, now_ts - pace_cfg.min_speak_cooldown * 0.5)
+                    logger.debug("Live watch silent check (%s); reduced cooldown backoff", fg.process_name)
                 self._emit_live_state()
-        if not result.get("should_speak") or not result.get("message"):
+        if not spoke:
             if manual:
                 self.notice.emit("这次没有适合展开的画面细节，你也可以直接找我聊聊。")
             return
