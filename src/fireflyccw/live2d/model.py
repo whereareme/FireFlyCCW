@@ -32,6 +32,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         (
             "点燃星海", "燃尽", "星海", "全力以赴", "绝不放弃", "迎战",
             "萨姆", "失熵", "并肩作战", "决战", "燃起来", "冲锋", "🔥", "[[sticker:ignite]]",
+            "[[sticker:sam_ignite]]", "[[sticker:sam_ready]]", "[[sticker:jk_cheer]]",
         ),
         re.compile(r"\b(?:ignite|all out|never give up)\b"),
     ),
@@ -45,6 +46,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         (
             "墨镜", "墨镜戴上", "戴墨镜", "帅呆", "酷毙", "低调耍帅",
             "耍帅", "好酷", "太酷", "真酷", "帅气", "装酷", "拉风", "😎", "[[sticker:sunglasses]]",
+            "[[sticker:sam_thumbsup]]", "[[sticker:sam_salute]]",
         ),
         re.compile(r"\b(?:sunglasses|shades|badass|so cool|super cool)\b"),
     ),
@@ -88,7 +90,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "疲惫", "熬夜", "崩溃", "报错", "卡住了", "卡壳", "头疼", "头痛", "加班", "赶工",
             "焦头烂额", "糟了", "糟糕", "完蛋", "救命", "出错", "出问题", "异常", "死循环",
             "翻车", "社死", "失误", "搞砸", "忘了", "忘带", "忘掉", "健忘", "差点忘", "给忘", "忘记了",
-            "忙不过来", "撑不住", "😅", "🫠", "(>_<)", "(°ー°〃)", "[[sticker:sweat]]",
+            "忙不过来", "撑不住", "😅", "🫠", "(>_<)", "(°ー°〃)", "[[sticker:sweat]]", "[[sticker:sam_overheat]]",
         ),
         re.compile(
             r"\b(?:bug|bugs|error|errors|exception|traceback|crash|crashed|stuck|"
@@ -117,7 +119,9 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         (
             "可爱", "火萤", "喜欢你", "乖", "贴贴", "摸摸头",
             "橡木蛋糕卷", "蛋糕卷", "甜点", "撒娇", "抱抱", "亲亲", "好甜", "心动",
-            "好萌", "太萌", "萌萌", "卖萌", "比心", "夸夸", "🥰", "🍰", "💕", "🫶", "(*/ω＼*)", "(｡◕‿◕｡)", "[[sticker:cake]]", "[[sticker:love]]", "[[sticker:shy]]",
+            "好萌", "太萌", "萌萌", "卖萌", "比心", "夸夸", "🥰", "🍰", "💕", "🫶", "(*/ω＼*)", "(｡◕‿◕｡)",
+            "[[sticker:cake]]", "[[sticker:love]]", "[[sticker:shy]]",
+            "[[sticker:jk_letter]]", "[[sticker:jk_wink]]", "[[sticker:jk_shy]]", "[[sticker:jk_boba]]", "[[sticker:sam_cake]]",
         ),
         re.compile(r"\b(?:cute|adorable|sweetie|cuddle|hug|love you|headpat)\b"),
     ),
@@ -127,7 +131,8 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "开心", "高兴", "太好了", "太棒了", "庆祝", "成功", "搞定", "哈哈", "嘻嘻", "嘿嘿",
             "恭喜", "厉害", "好耶", "万岁", "真棒", "干得漂亮", "真漂亮", "完美", "顺利",
             "赢了", "通关", "惊喜", "激动", "兴奋", "愉快", "快乐", "好棒", "超棒",
-            "太赞", "完成了", "解决了", "修好了", "😄", "😆", "🥳", "🎉", "🙌", "ヽ(✿ﾟ▽ﾟ)ノ", "ヾ(≧▽≦*)o", "[[sticker:happy]]",
+            "太赞", "完成了", "解决了", "修好了", "😄", "😆", "🥳", "🎉", "🙌", "ヽ(✿ﾟ▽ﾟ)ノ", "ヾ(≧▽≦*)o",
+            "[[sticker:happy]]", "[[sticker:jk_sakura]]",
         ),
         re.compile(
             r"\b(?:happy|yay|awesome|congrats|congratulations|celebrate|success|"
@@ -142,6 +147,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "假设", "推测", "猜测", "估算", "权衡", "拆解", "梳理", "检查一下", "看一下",
             "查一下", "可能原因", "一方面", "另一方面", "步骤", "结论", "建议先", "为什么",
             "奇怪", "疑惑", "纳闷", "🤔", "[[sticker:thinking]]", "[[sticker:notebook]]",
+            "[[sticker:jk_study]]", "[[sticker:sam_question]]",
         ),
         re.compile(
             r"\b(?:think|thinking|analyze|analysis|investigate|debug|reason|reasoning|"
@@ -157,6 +163,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "谢谢", "感谢", "不客气", "别担心", "没事", "没关系", "休息", "喝口水",
             "保重", "照顾好自己", "祝你", "欢迎", "随时", "陪着你", "不用谢", "安啦",
             "挺好的", "不错", "😊", "🙂", "😌", "✨", "(´▽｀)", "[[sticker:tea]]", "[[sticker:wave]]", "[[sticker:sleepy]]",
+            "[[sticker:jk_bye]]", "[[sticker:sam_protect]]",
         ),
         re.compile(
             r"\b(?:good morning|good night|good afternoon|good evening|welcome|"

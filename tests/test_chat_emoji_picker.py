@@ -14,7 +14,7 @@ from fireflyccw.live2d.model import infer_chat_mood
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_ROOT = REPO_ROOT / "src" / "fireflyccw" / "conversation" / "web"
-STICKER_IDS = (
+REGULAR_STICKER_IDS = (
     "happy",
     "cake",
     "cat",
@@ -32,6 +32,27 @@ STICKER_IDS = (
     "notebook",
     "wave",
 )
+JK_STICKER_IDS = (
+    "jk_letter",
+    "jk_sakura",
+    "jk_wink",
+    "jk_study",
+    "jk_boba",
+    "jk_shy",
+    "jk_cheer",
+    "jk_bye",
+)
+SAM_STICKER_IDS = (
+    "sam_ignite",
+    "sam_thumbsup",
+    "sam_ready",
+    "sam_protect",
+    "sam_question",
+    "sam_cake",
+    "sam_overheat",
+    "sam_salute",
+)
+STICKER_IDS = REGULAR_STICKER_IDS + JK_STICKER_IDS + SAM_STICKER_IDS
 
 
 def test_emoji_picker_assets_stickers_and_security_contract():
@@ -103,6 +124,20 @@ def test_live2d_infer_chat_mood_recognizes_chat_emojis_kaomoji_and_stickers():
     assert infer_chat_mood("[[sticker:cake]]", "") == "cute"
     assert infer_chat_mood("[[sticker:love]]", "") == "cute"
     assert infer_chat_mood("[[sticker:thinking]]", "") == "thinking"
+    assert infer_chat_mood("[[sticker:jk_letter]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:jk_sakura]]", "") == "happy"
+    assert infer_chat_mood("[[sticker:jk_wink]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:jk_study]]", "") == "thinking"
+    assert infer_chat_mood("[[sticker:jk_boba]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:jk_shy]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:jk_cheer]]", "") == "ignite"
+    assert infer_chat_mood("[[sticker:jk_bye]]", "") == "smile"
+    assert infer_chat_mood("[[sticker:sam_ignite]]", "") == "ignite"
+    assert infer_chat_mood("[[sticker:sam_thumbsup]]", "") == "sunglasses"
+    assert infer_chat_mood("[[sticker:sam_question]]", "") == "thinking"
+    assert infer_chat_mood("[[sticker:sam_cake]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:sam_overheat]]", "") == "sweat"
+    assert infer_chat_mood("[[sticker:sam_protect]]", "") == "smile"
 
 
 def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: Path):
@@ -140,10 +175,17 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       const input = document.getElementById('input');
       const wrap = document.getElementById('emoji-picker-wrap');
 
-      // Open picker: defaults to 流萤贴图 tab when recent is empty
+      // Open picker: defaults to 流萤常服 tab when recent is empty
       trigger.click();
       const openedAfterClick = !popover.hidden;
       const stickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
+
+      // Switch to 春日手信 (JK) and 萨姆机甲 (SAM) tabs
+      document.querySelector('#emoji-tabs [data-emoji-tab="stickers_jk"]')?.click();
+      const jkStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
+      document.querySelector('#emoji-tabs [data-emoji-tab="stickers_sam"]')?.click();
+      const samStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
+      document.querySelector('#emoji-tabs [data-emoji-tab="stickers"]')?.click();
 
       // Shift-click a sticker inserts token into input
       const cakeSticker = document.querySelector('#emoji-grid .emoji-item[data-sticker-id="cake"]');
@@ -154,21 +196,29 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       }
       const valueAfterStickerInsert = input.value;
 
-      // Search finds emoji + sticker
+      // Search finds emoji + stickers across all outfits
       search.value = '蛋糕';
       search.dispatchEvent(new Event('input', {bubbles: true}));
       const searchStickerFound = Boolean(document.querySelector('#emoji-grid .emoji-item[data-sticker-id="cake"]'));
+      const searchSamCakeFound = Boolean(document.querySelector('#emoji-grid .emoji-item[data-sticker-id="sam_cake"]'));
       const searchEmojiFound = Array.from(document.querySelectorAll('#emoji-grid .emoji-item')).some(el => el.textContent === '🍰');
 
-      // Test message sticker rendering (sticker-only, mixed text+sticker, and unknown ID safety)
+      search.value = '春日手信';
+      search.dispatchEvent(new Event('input', {bubbles: true}));
+      const searchJkFound = Boolean(document.querySelector('#emoji-grid .emoji-item[data-sticker-id="jk_letter"]'));
+
+      // Test message sticker rendering (sticker-only, mixed text+sticker, JK/SAM forms, and unknown ID safety)
       const host1 = document.createElement('div');
       const r1 = window.FireflyStickers.renderContent(host1, '[[sticker:ignite]]', {isAssistant: false});
       const host2 = document.createElement('div');
       const r2 = window.FireflyStickers.renderContent(host2, '辛苦啦 [[sticker:tea]]', {isAssistant: true});
       const host3 = document.createElement('div');
       const r3 = window.FireflyStickers.renderContent(host3, '[[sticker:../evil]]', {isAssistant: true});
+      const host4 = document.createElement('div');
+      const r4 = window.FireflyStickers.renderContent(host4, '[[sticker:jk_letter]] [[sticker:sam_ignite]]', {isAssistant: true});
 
       const previewText = window.FireflyStickers.formatPreview('[[sticker:cake]] 好吃');
+      const previewJkSam = window.FireflyStickers.formatPreview('[[sticker:jk_letter]] [[sticker:sam_cake]]');
 
       // Mode switching hides picker in code mode and restores in chat mode
       window.FireflyEmojiPicker.instance.setMode('code');
@@ -179,8 +229,13 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       return JSON.stringify({
         openedAfterClick,
         stickerCount,
+        jkStickerCount,
+        samStickerCount,
+        totalStickers: window.FireflyStickers.list.length,
         valueAfterStickerInsert,
         searchStickerFound,
+        searchSamCakeFound,
+        searchJkFound,
         searchEmojiFound,
         r1StickerOnly: r1.stickerOnly,
         r1ImgSrc: host1.querySelector('.chat-sticker-img')?.getAttribute('src') || '',
@@ -189,7 +244,10 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
         r2ImgCount: host2.querySelectorAll('.chat-sticker-img').length,
         r3HasSticker: r3.hasSticker,
         r3ImgCount: host3.querySelectorAll('.chat-sticker-img').length,
+        r4ImgCount: host4.querySelectorAll('.chat-sticker-img').length,
+        r4Srcs: Array.from(host4.querySelectorAll('.chat-sticker-img')).map(el => el.getAttribute('src')),
         previewText,
+        previewJkSam,
         hiddenInCode,
         visibleInChat,
       });
@@ -204,8 +262,13 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     data = json.loads(result_box["value"])
     assert data["openedAfterClick"] is True
     assert data["stickerCount"] == 16
+    assert data["jkStickerCount"] == 8
+    assert data["samStickerCount"] == 8
+    assert data["totalStickers"] == 32
     assert data["valueAfterStickerInsert"] == "一起吃 [[sticker:cake]]"
     assert data["searchStickerFound"] is True
+    assert data["searchSamCakeFound"] is True
+    assert data["searchJkFound"] is True
     assert data["searchEmojiFound"] is True
     assert data["r1StickerOnly"] is True
     assert data["r1ImgSrc"] == "assets/stickers/firefly_ignite.png"
@@ -214,7 +277,13 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     assert data["r2ImgCount"] == 1
     assert data["r3HasSticker"] is False
     assert data["r3ImgCount"] == 0
+    assert data["r4ImgCount"] == 2
+    assert data["r4Srcs"] == [
+        "assets/stickers/firefly_jk_letter.png",
+        "assets/stickers/firefly_sam_ignite.png",
+    ]
     assert data["previewText"] == "[流萤 · 吃蛋糕卷] 好吃"
+    assert data["previewJkSam"] == "[流萤(春日手信) · 春日手信] [萨姆 · 机甲捧蛋糕]"
     assert data["hiddenInCode"] is True
     assert data["visibleInChat"] is True
 

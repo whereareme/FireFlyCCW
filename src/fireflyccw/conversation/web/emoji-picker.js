@@ -102,19 +102,146 @@
     },
   ];
 
-  const STICKER_BY_ID = new Map(FIREFLY_STICKERS.map(sticker => [sticker.id, sticker]));
-  const STICKER_ITEMS = FIREFLY_STICKERS.map(sticker => ({
-    text: `[[sticker:${sticker.id}]]`,
-    name: sticker.name,
-    label: sticker.label,
-    stickerId: sticker.id,
-    src: sticker.src,
-    sticker: true,
-  }));
+  const FIREFLY_JK_STICKERS = [
+    {
+      id: "jk_letter",
+      label: "春日手信",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 制服 情书 信封 樱花 手信 jk letter sakura",
+      src: "assets/stickers/firefly_jk_letter.png",
+    },
+    {
+      id: "jk_sakura",
+      label: "赏樱微笑",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 樱花 微笑 花瓣 春天 温柔 jk sakura smile",
+      src: "assets/stickers/firefly_jk_sakura.png",
+    },
+    {
+      id: "jk_wink",
+      label: "俏皮眨眼",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 眨眼 俏皮 可爱 耶 jk wink cute",
+      src: "assets/stickers/firefly_jk_wink.png",
+    },
+    {
+      id: "jk_study",
+      label: "认真听课",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 学习 听课 笔记 看书 校园 认真 jk study book",
+      src: "assets/stickers/firefly_jk_study.png",
+    },
+    {
+      id: "jk_boba",
+      label: "喝奶茶",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 奶茶 喝奶茶 甜品 开心 校园 jk boba milktea",
+      src: "assets/stickers/firefly_jk_boba.png",
+    },
+    {
+      id: "jk_shy",
+      label: "校园害羞",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 害羞 脸红 对手指 不好意思 jk shy blush",
+      src: "assets/stickers/firefly_jk_shy.png",
+    },
+    {
+      id: "jk_cheer",
+      label: "放学加油",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 加油 冲呀 欢呼 开心 放学 jk cheer fight",
+      src: "assets/stickers/firefly_jk_cheer.png",
+    },
+    {
+      id: "jk_bye",
+      label: "放学拜拜",
+      group: "春日手信",
+      name: "流萤 春日手信 JK 放学 拜拜 再见 挥手 书包 jk bye wave",
+      src: "assets/stickers/firefly_jk_bye.png",
+    },
+  ];
+
+  const FIREFLY_SAM_STICKERS = [
+    {
+      id: "sam_ignite",
+      label: "点燃星海",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 点燃星海 燃起来 火焰 决战 战斗 sam mecha ignite fire",
+      src: "assets/stickers/firefly_sam_ignite.png",
+    },
+    {
+      id: "sam_thumbsup",
+      label: "任务完成",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 点赞 很棒 任务完成 帅 酷 sam mecha thumbsup cool ok",
+      src: "assets/stickers/firefly_sam_thumbsup.png",
+    },
+    {
+      id: "sam_ready",
+      label: "进入战斗",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 战斗 准备 就绪 出击 武装 sam mecha ready battle",
+      src: "assets/stickers/firefly_sam_ready.png",
+    },
+    {
+      id: "sam_protect",
+      label: "保护你",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 保护 护盾 守护 放心 交给我 sam mecha protect shield",
+      src: "assets/stickers/firefly_sam_protect.png",
+    },
+    {
+      id: "sam_question",
+      label: "待机疑惑",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 疑惑 问号 歪头 思考 待机 sam mecha question think",
+      src: "assets/stickers/firefly_sam_question.png",
+    },
+    {
+      id: "sam_cake",
+      label: "机甲捧蛋糕",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 蛋糕 橡木蛋糕卷 甜点 反差萌 可爱 sam mecha cake cute",
+      src: "assets/stickers/firefly_sam_cake.png",
+    },
+    {
+      id: "sam_overheat",
+      label: "过热冒烟",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 过热 冒烟 脸红 慌张 擦汗 害羞 sam mecha overheat steam shy",
+      src: "assets/stickers/firefly_sam_overheat.png",
+    },
+    {
+      id: "sam_salute",
+      label: "铁骑敬礼",
+      group: "萨姆",
+      name: "萨姆 机甲 流萤 敬礼 格拉默铁骑 收到 明白 致敬 sam mecha salute",
+      src: "assets/stickers/firefly_sam_salute.png",
+    },
+  ];
+
+  const ALL_STICKERS = [...FIREFLY_STICKERS, ...FIREFLY_JK_STICKERS, ...FIREFLY_SAM_STICKERS];
+  const STICKER_BY_ID = new Map(ALL_STICKERS.map(sticker => [sticker.id, sticker]));
+  function toStickerItems(list) {
+    return list.map(sticker => ({
+      text: `[[sticker:${sticker.id}]]`,
+      name: sticker.name,
+      label: sticker.label,
+      group: sticker.group || "",
+      stickerId: sticker.id,
+      src: sticker.src,
+      sticker: true,
+    }));
+  }
+  const STICKER_ITEMS = toStickerItems(FIREFLY_STICKERS);
+  const JK_STICKER_ITEMS = toStickerItems(FIREFLY_JK_STICKERS);
+  const SAM_STICKER_ITEMS = toStickerItems(FIREFLY_SAM_STICKERS);
 
   const CATEGORIES = [
     { id: "recent", label: "最近", layout: "emoji", items: [] },
-    { id: "stickers", label: "流萤贴图", layout: "sticker", items: STICKER_ITEMS },
+    { id: "stickers", label: "流萤常服", layout: "sticker", items: STICKER_ITEMS },
+    { id: "stickers_jk", label: "春日手信", layout: "sticker", items: JK_STICKER_ITEMS },
+    { id: "stickers_sam", label: "萨姆机甲", layout: "sticker", items: SAM_STICKER_ITEMS },
     {
       id: "frequent",
       label: "常用",
@@ -315,10 +442,16 @@
     return { segments, hasSticker, stickerOnly: hasSticker && !hasText };
   }
 
+  function stickerPrefix(sticker) {
+    if (sticker?.group === "萨姆") return "萨姆";
+    if (sticker?.group === "春日手信") return "流萤(春日手信)";
+    return "流萤";
+  }
+
   function formatStickerPreview(text) {
     return String(text || "").replace(STICKER_TOKEN_RE, (full, id) => {
       const sticker = STICKER_BY_ID.get(id);
-      return sticker ? `[流萤 · ${sticker.label}]` : full;
+      return sticker ? `[${stickerPrefix(sticker)} · ${sticker.label}]` : full;
     });
   }
 
@@ -368,8 +501,8 @@
         const img = document.createElement("img");
         img.className = "chat-sticker-img";
         img.src = seg.sticker.src;
-        img.alt = `流萤贴图：${seg.sticker.label}`;
-        img.title = `流萤 · ${seg.sticker.label}`;
+        img.alt = `${stickerPrefix(seg.sticker)}贴图：${seg.sticker.label}`;
+        img.title = `${stickerPrefix(seg.sticker)} · ${seg.sticker.label}`;
         img.draggable = false;
         figure.append(img);
         stickerRow.append(figure);
@@ -454,7 +587,7 @@
     }
 
     function labelFor(item) {
-      if (item.sticker) return `流萤 · ${item.label}`;
+      if (item.sticker) return `${stickerPrefix(item)} · ${item.label}`;
       const chinese = (item.name || "").split(/\s+/).filter(token => !/^[a-z0-9_-]+$/i.test(token));
       return chinese.length ? chinese.slice(0, 2).join(" · ") : item.text;
     }
@@ -655,7 +788,7 @@
   }
 
   window.FireflyStickers = {
-    list: FIREFLY_STICKERS,
+    list: ALL_STICKERS,
     get: id => STICKER_BY_ID.get(id) || null,
     parse: parseMessageSegments,
     renderContent: renderMessageContent,
