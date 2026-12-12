@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
-from fireflyccw.voice.launcher import inspect_gptsovits_dir
+from fireflyccw.voice.local import inspect_bundle, inspect_model
 from fireflyccw.voice.player import VoiceController, infer_voice_mood
+from fireflyccw.voice.settings import compatible_pack, local_provider, selected_model
 
 
 class VoiceBridge(QObject):
@@ -17,6 +20,7 @@ class VoiceBridge(QObject):
     playbackChanged = Signal(str)
     engineStatusChanged = Signal(str)
     testCompleted = Signal(str)
+    previewProgress = Signal(str)
     weightsCompleted = Signal(str)
     voiceUploadCompleted = Signal(str)
 
@@ -38,12 +42,22 @@ class VoiceBridge(QObject):
         self.controller.stateChanged.connect(self.playbackChanged)
         self.controller.engineStatusChanged.connect(self.engineStatusChanged)
         self.controller.testCompleted.connect(self.testCompleted)
+        self.controller.previewProgress.connect(self.previewProgress)
         self.controller.weightsCompleted.connect(self.weightsCompleted)
         self.controller.voiceUploadCompleted.connect(self.voiceUploadCompleted)
 
     @Slot(result=str)
     def snapshot(self) -> str:
         return json.dumps(self.controller.snapshot(), ensure_ascii=False)
+
+    @Slot(str, result=bool)
+    def openVoicePortal(self, page: str) -> bool:
+        url = {
+            "sf": "https://cloud.siliconflow.cn/account/ak",
+            "fish": "https://fish.audio/app/api-keys",
+            "voices": "https://fish.audio/app/my-voices/",
+        }.get(page)
+        return bool(url and QDesktopServices.openUrl(QUrl(url)))
 
     @Slot(str, result=str)
     def save(self, raw_payload: str) -> str:
@@ -60,8 +74,10 @@ class VoiceBridge(QObject):
     def importVoicePack(self) -> str:
         if self.folder_picker is None:
             return json.dumps({"ok": False, "error": "当前环境不支持选择文件夹。"}, ensure_ascii=False)
-        start_dir = str(self.controller.settings.data.get("gptsovits", {}).get("pack_dir") or "")
-        picked = self.folder_picker("选择流萤语音包文件夹（含 voice-pack.json）", start_dir) or ""
+        config = self.controller.settings.effective_config()
+        voice = config.get("active_voice", config["gptsovits"])
+        start_dir = str(Path(voice["pack_dir"]).parent) if voice.get("pack_dir") else ""
+        picked = self.folder_picker("选择语音包目录", start_dir) or ""
         if not picked:
             return json.dumps({"ok": False, "cancelled": True}, ensure_ascii=False)
         try:
@@ -72,34 +88,90 @@ class VoiceBridge(QObject):
         except Exception as exc:
             return json.dumps({"ok": False, "error": f"导入语音包失败：{exc}"}, ensure_ascii=False)
 
-    @Slot(str, result=str)
-    def pickGptsovitsDir(self, current_path: str) -> str:
-        if self.folder_picker is None:
-            return json.dumps({"ok": False, "error": "当前环境不支持选择文件夹。"}, ensure_ascii=False)
-        start_dir = current_path.strip() if isinstance(current_path, str) else ""
-        picked = self.folder_picker("选择 GPT-SoVITS 整合包根目录", start_dir) or ""
-        if not picked:
-            return json.dumps({"ok": False, "cancelled": True}, ensure_ascii=False)
-        info = inspect_gptsovits_dir(picked)
-        if not info["valid"]:
-            return json.dumps({"ok": False, "info": info, "error": info["error"]}, ensure_ascii=False)
+    @Slot(str, bool, bool, result=str)
+    def importLocalModel(self, source: str, custom: bool, external_python: bool) -> str:
+        data = self.controller.settings.data
+        start = self.controller.settings.path.parent / "voice-models"
+        current = selected_model(data)
+        if current:
+            start = Path(current.get("root") or current["path"]).parent
+        if not start.is_dir():
+            start = Path.home()
+        cancelled = json.dumps({"cancelled": True})
         try:
-            was_empty = not bool(self.controller.settings.data.get("gptsovits", {}).get("gptsovits_dir"))
-            gs_update: dict[str, object] = {"gptsovits_dir": info["root"]}
-            if was_empty:
-                gs_update["auto_start_server"] = True
-            snap = self.controller.save_settings({"gptsovits": gs_update})
-            gpu_hint = "（已检测到 NVIDIA 显卡）" if info["has_cuda"] else "（未检测到 NVIDIA 显卡，将使用 CPU 模式）"
-            return json.dumps(
-                {
-                    "ok": True,
-                    "info": info,
-                    "settings": snap,
-                    "message": f"已识别 GPT-SoVITS 目录{gpu_hint}。",
-                },
-                ensure_ascii=False,
-            )
-        except ValueError as exc:
+            if source == "folder" and self.folder_picker:
+                picked = self.folder_picker("选择本地模型整合包目录", str(start))
+            elif source == "file" and self.file_picker:
+                filters = "所有模型文件 (*)" if custom else "ONNX 语音模型 (*.onnx)"
+                picked = self.file_picker("选择本地语音模型文件", str(start), filters)
+            else:
+                raise ValueError("当前环境不支持此选择器。")
+            if not picked:
+                return cancelled
+            adapter = python = ""
+            if custom:
+                if not self.file_picker:
+                    raise ValueError("当前环境不支持选择加载脚本。")
+                root = Path(picked) if source == "folder" else Path(picked).parent
+                adapter = self.file_picker("选择要运行的模型加载脚本", str(root), "Python 脚本 (*.py)")
+                if not adapter:
+                    return cancelled
+                if external_python:
+                    python = self.file_picker("选择模型环境中的 Python 解释器", str(root), "Python (python.exe python python3)")
+                    if not python:
+                        return cancelled
+            if source == "folder" and not custom:
+                model = inspect_bundle(picked)
+            else:
+                model = inspect_model(picked, adapter=adapter, python=python)
+            models = data["local_models"].copy()
+            key = next((k for k, item in models.items() if all(
+                item.get(field, "") == model.get(field, "") for field in ("path", "kind", "adapter", "python")
+            )), None)
+            if key is None:
+                key = uuid4().hex
+                model.setdefault("engine", model["kind"])
+                model.setdefault("use_reference", model["kind"] in ("zipvoice", "gptsovits"))
+                previous_pack = current.get("pack_id")
+                if previous_pack and compatible_pack(model, data["voice_packs"][previous_pack]):
+                    model["pack_id"] = previous_pack
+                models[key] = model
+            payload = {"provider": local_provider(model), "local_models": models, "local_model_id": key}
+            if model["kind"] == "gptsovits" and not data["gptsovits"]["gptsovits_dir"]:
+                payload["gptsovits"] = {"auto_start_server": True}
+            snap = self.controller.save_settings(payload, allow_registry=True)
+            return json.dumps({"ok": True, "settings": snap}, ensure_ascii=False)
+        except (ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def removeLocalModel(self, key: str) -> str:
+        data = self.controller.settings.data
+        models = data["local_models"].copy()
+        if not models.pop(key, None):
+            return json.dumps({"ok": False, "error": "该模型已移除。"})
+        current = data["local_model_id"]
+        try:
+            snap = self.controller.save_settings({
+                "local_models": models,
+                "provider": "local_model",
+                "local_model_id": next(iter(models), "") if current == key else current,
+            }, allow_registry=True)
+            return json.dumps({"ok": True, "settings": snap}, ensure_ascii=False)
+        except (ValueError, OSError) as exc:
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def removeVoicePack(self, key: str) -> str:
+        data = self.controller.settings.data
+        packs = data["voice_packs"].copy()
+        if not packs.pop(key, None):
+            return json.dumps({"ok": False, "error": "该语音包已移除。"})
+        models = {k: dict(v, pack_id="") if v["pack_id"] == key else v for k, v in data["local_models"].items()}
+        try:
+            snap = self.controller.save_settings({"voice_packs": packs, "local_models": models}, allow_registry=True)
+            return json.dumps({"ok": True, "settings": snap}, ensure_ascii=False)
+        except (ValueError, OSError) as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     @Slot(str, result=str)
@@ -192,8 +264,10 @@ class VoiceBridge(QObject):
             audio_path = str(payload.get("audio_path") or "")
             prompt_text = str(payload.get("prompt_text") or "")
             custom_name = str(payload.get("custom_name") or "firefly_voice")
+            if overrides:
+                self.controller.save_settings(overrides)
             result = self.controller.upload_siliconflow_voice_async(
-                overrides,
+                None,
                 audio_path=audio_path,
                 prompt_text=prompt_text,
                 custom_name=custom_name,

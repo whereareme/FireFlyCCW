@@ -1,0 +1,114 @@
+.ce-buffer {
+  position: relative;
+  isolation: isolate;
+}
+
+.ce-buffer #editor-lines { flex: none; }
+
+/* Keep identical glyph metrics, tab stops and padding on the two mirrors. */
+.editor-buffer.ce-buffer #editor-text,
+.ce-overlay pre {
+  margin: 0;
+  border: 0;
+  padding: 12px 10px;
+  font: 13px/21px Consolas, "Cascadia Mono", monospace;
+  font-variant-ligatures: none;
+  font-kerning: none;
+  tab-size: 4;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+  text-align: left;
+}
+
+.ce-buffer #editor-text {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  caret-color: var(--ink);
+  transition: none;
+}
+
+.ce-overlay {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  contain: strict;
+}
+
+.ce-overlay pre {
+  position: absolute;
+  top: 0;
+  left: 0;
+  color: var(--ink);
+}
+
+/* review.css supplies theme colors. Bold or italic changes caret alignment. */
+.ce-overlay .syntax-keyword { font-weight: inherit; }
+.ce-overlay .syntax-comment { font-style: normal; }
+.ce-overlay .ce-marker { color: transparent; }
+.ce-marker span { background: var(--gold-ring); }
+
+.ce-colored #editor-text { color: transparent; }
+.ce-colored #editor-text::selection {
+  color: transparent;
+  background: var(--accent-ring);
+}
+
+@media (forced-colors: active) {
+  .ce-overlay { display: none; }
+  .ce-colored #editor-text { color: CanvasText; }
+  .ce-colored #editor-text::selection { color: HighlightText; background: Highlight; }
+}
+
+#editor-mode-tools .ce-tools {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 4px;
+  color: var(--ink-secondary);
+  font-size: var(--xs);
+  white-space: nowrap;
+}
+
+.ce-tools button,
+.ce-tools input {
+  height: 26px;
+  border-radius: 5px;
+  padding: 0 6px;
+}
+
+.ce-tools button:hover {
+  background: var(--surface-hover);
+  color: var(--accent);
+}
+
+.ce-tools .ce-unit {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ce-tools input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.ce-tools input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.ce-result {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}

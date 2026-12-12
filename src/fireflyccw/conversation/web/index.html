@@ -9,11 +9,16 @@
   <link rel="stylesheet" href="ui-widgets.css">
   <link rel="stylesheet" href="review.css">
   <link rel="stylesheet" href="memory.css">
+  <link rel="stylesheet" href="memory-book.css">
   <link rel="stylesheet" href="reading.css">
   <link rel="stylesheet" href="novel.css">
   <link rel="stylesheet" href="code.css">
+  <link rel="stylesheet" href="project-editor.css">
+  <link rel="stylesheet" href="editor-code.css">
+  <link rel="stylesheet" href="editor-writing.css">
   <link rel="stylesheet" href="emoji-picker.css">
   <link rel="stylesheet" href="voice.css">
+  <link rel="stylesheet" href="avatar-settings.css">
   <script defer src="qrc:///qtwebchannel/qwebchannel.js"></script>
   <script defer src="ui-controls.js"></script>
   <script defer src="model-picker.js"></script>
@@ -21,6 +26,10 @@
   <script defer src="markdown.js"></script>
   <script defer src="code.js"></script>
   <script defer src="review.js"></script>
+  <script defer src="editor-code.js"></script>
+  <script defer src="editor-writing.js"></script>
+  <script defer src="editor-compare.js"></script>
+  <script defer src="project-editor.js"></script>
   <script defer src="workspace.js"></script>
   <script defer src="ambient-effects.js"></script>
   <script defer src="avatar-particles.js"></script>
@@ -31,6 +40,7 @@
   <script defer src="turn-nav.js"></script>
   <script defer src="emoji-picker.js"></script>
   <script defer src="voice.js"></script>
+  <script defer src="avatar-settings.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body data-app-mode="chat">
@@ -252,6 +262,10 @@
           <p id="subtitle">从一个念头开始，流萤在这里。</p>
           <div id="welcome-atmosphere" class="welcome-atmosphere">「会找到的，属于我的梦…」</div>
           <div class="welcome-writing-actions">
+            <button id="welcome-project-files" type="button" class="welcome-folder-pill" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M4 12h16M4 19h16"/></svg>
+              <span>浏览文件</span>
+            </button>
             <button id="welcome-new-folder" type="button" class="welcome-folder-pill">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 10v6M9 13h6"/></svg>
               <span>新建项目</span>
@@ -266,6 +280,7 @@
         <section id="background-run-banner" class="background-run-banner" role="status" aria-live="polite" hidden></section>
         <div class="composer-area">
           <div id="notice" role="status"></div>
+          <div id="chat-queued-pill" class="chat-queued-pill" role="status" hidden></div>
           <form id="composer">
             <div id="drop-hint" class="drop-hint" hidden>松开鼠标以上传文件</div>
             <div id="attachments" class="attachments" aria-label="当前会话附件"></div>
@@ -492,7 +507,7 @@
            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
            <span id="explorer-toggle-label">文件</span>
          </button>
-        <button id="code-terminal-toggle" type="button" title="打开终端日志" aria-label="打开终端日志" aria-expanded="false" hidden>
+        <button id="code-terminal-toggle" type="button" title="打开项目终端" aria-label="打开项目终端" aria-expanded="false" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 7 5 5-5 5M13 17h6"/></svg>
           <span>终端</span>
           <span id="code-terminal-badge" hidden aria-live="polite"></span>
@@ -548,12 +563,12 @@
           </form>
         </details>
       </aside>
-      <aside id="code-terminal-panel" class="code-terminal-panel" hidden aria-label="终端执行日志">
+      <aside id="code-terminal-panel" class="code-terminal-panel" hidden aria-label="项目终端">
         <header class="code-terminal-header">
-          <div><h2>终端日志</h2><p>本会话的命令执行记录</p></div>
+          <div><h2>项目终端</h2><p>本会话的命令执行记录</p></div>
           <div class="code-terminal-actions">
-            <button id="code-terminal-clear" type="button" class="text-button">清空</button>
-            <button id="code-terminal-close" type="button" class="explorer-icon-btn" title="关闭终端日志" aria-label="关闭终端日志">
+            <button id="code-terminal-clear" type="button" class="text-button" title="清空本会话日志和命令历史">清空</button>
+            <button id="code-terminal-close" type="button" class="explorer-icon-btn" title="关闭项目终端" aria-label="关闭项目终端">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M7 17 17 7"/></svg>
             </button>
           </div>
@@ -561,6 +576,30 @@
         <div id="code-terminal-list" class="code-terminal-list" aria-live="polite"></div>
       </aside>
        <aside id="workspace-explorer" class="workspace-explorer" hidden aria-label="写作项目文件树">
+        <nav id="editor-tabs" hidden aria-label="已打开的文件"></nav>
+        <section id="project-editor" hidden aria-label="编辑项目文件">
+          <header class="editor-bar">
+            <button type="button" id="editor-back" title="返回文件列表，保留打开的标签">文件列表</button>
+            <button type="button" id="editor-expand" aria-pressed="false" title="展开编辑区（Esc 还原）">展开</button>
+            <button type="button" id="editor-reload" title="从磁盘重新载入文件">重载</button>
+            <button type="button" id="editor-compare" title="对照草稿、磁盘文件和保存前的历史版本">对照</button>
+            <button type="button" id="editor-save" title="保存到项目文件（Ctrl+S）" disabled>保存</button>
+          </header>
+          <div id="editor-path" dir="auto"></div>
+          <div id="editor-mode-tools"></div>
+          <div id="editor-panes">
+            <div class="editor-buffer">
+              <pre id="editor-lines" aria-hidden="true"></pre>
+              <textarea id="editor-text" aria-label="项目文件内容" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+            </div>
+          </div>
+          <p id="editor-status" role="status"></p>
+          <div class="editor-bar editor-actions">
+            <span id="editor-position"></span>
+            <button id="editor-quote" type="button">引用文件</button>
+            <button id="editor-assist" type="button" disabled>润色选段</button>
+          </div>
+        </section>
         <header class="explorer-header">
           <div class="explorer-heading">
             <h2 id="explorer-title">项目文件</h2>
@@ -1060,33 +1099,64 @@
         </select>
       </div>
       <div class="chat-memory-toolbar">
-        <div><h3>记忆神经网络库</h3><p class="panel-intro">查看、整理和手动治理聊天模式的长期记忆。</p></div>
-        <div id="chat-memory-stats" class="chat-memory-stats"></div>
+        <h3>聊天记忆</h3>
+        <label class="memory-switch"><input id="chat-memory-auto" type="checkbox" role="switch" aria-describedby="chat-memory-auto-hint" disabled>自动记忆</label>
+        <p id="chat-memory-auto-hint">正在读取记忆设置…</p>
       </div>
+      <nav class="book-nav" aria-label="聊天记忆视图">
+        <button type="button" data-chat-view="book" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21"/></svg>记忆簿</button>
+        <button type="button" data-chat-view="timeline" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>时间线</button>
+        <button type="button" data-chat-view="graph" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="M10 8l-4 7M14 8l4 7M8 18h8"/></svg>关联图</button>
+        <button type="button" data-chat-view="review" id="chat-memory-review" aria-pressed="false" hidden>待确认</button>
+        <button type="button" data-chat-view="trash" id="chat-memory-trash" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7"/></svg>回收站</button>
+      </nav>
       <div class="chat-memory-controls">
         <div class="chat-memory-control-row chat-memory-recall-row">
-          <input id="chat-memory-query" type="search" placeholder="搜索或试测激活…" aria-label="搜索或试测激活">
-          <button id="chat-memory-recall" type="button" class="primary-button">试测激活</button>
+          <input id="chat-memory-query" type="search" placeholder="搜索记忆、来源或日期" aria-label="搜索记忆、来源或日期">
+          <button id="chat-memory-recall" type="button" class="primary-button" hidden>试测激活</button>
           <select id="chat-memory-type" aria-label="记忆类别"><option value="">全部类别</option><option value="core_profile">核心画像</option><option value="relationship">互动约定</option><option value="entity">实体</option><option value="event">经历</option><option value="commitment">待办</option><option value="state">短期状态</option></select>
+          <label class="memory-switch" id="chat-memory-dormant-filter"><input id="chat-memory-dormant" type="checkbox">显示休眠</label>
         </div>
-        <div class="chat-memory-control-row chat-memory-governance-row">
-          <div class="chat-memory-view-controls">
-            <label class="memory-switch"><input id="chat-memory-dormant" type="checkbox">显示休眠</label>
-            <label class="memory-switch"><input id="chat-memory-paths" type="checkbox" checked>激活通路</label>
-          </div>
+        <div id="chat-memory-graph-tools" class="chat-memory-control-row chat-memory-governance-row" hidden>
+          <label class="memory-switch"><input id="chat-memory-paths" type="checkbox" checked>激活通路</label>
           <div class="chat-memory-action-group">
-            <button id="chat-memory-new-node" type="button" class="secondary-button">新建节点</button>
-            <button id="chat-memory-new-edge" type="button" class="secondary-button">新建连线</button>
-            <button id="chat-memory-backfill" type="button" class="secondary-button">从历史提炼</button>
-            <button id="chat-memory-decay" type="button" class="secondary-button">整理衰减</button>
+            <button id="chat-memory-full" type="button" class="secondary-button">查看全图</button>
             <button id="chat-memory-reset" type="button" class="secondary-button">重置视角</button>
             <button id="chat-memory-zoom" type="button" class="secondary-button">放大查看</button>
           </div>
         </div>
       </div>
       <p id="chat-memory-status" class="memory-feedback" role="status" aria-live="polite"></p>
-      <div class="chat-memory-layout">
-        <div class="chat-memory-canvas-column">
+      <form id="chat-memory-node-form" class="memory-inline-form" hidden>
+        <input name="id" type="hidden">
+        <select aria-label="记忆类别" name="node_type"><option value="core_profile">核心画像</option><option value="relationship">互动约定</option><option value="entity">实体</option><option value="event">经历</option><option value="commitment">待办</option><option value="state">短期状态</option></select>
+        <input name="label" placeholder="记忆标题" aria-label="记忆标题" maxlength="120" required>
+        <label><input name="pinned" type="checkbox">置顶</label>
+        <textarea name="summary" rows="2" maxlength="2000" aria-label="记忆内容" placeholder="写下想记住的内容"></textarea>
+        <details>
+          <summary>别名、事实键与强度</summary>
+          <div class="book-fields">
+            <input name="aliases" aria-label="别名" placeholder="别名，逗号分隔">
+            <input name="fact_key" aria-label="事实键" placeholder="事实键（可选）" maxlength="200" title="同一事实的不同版本共用一个键">
+            <label>强度<input name="strength" type="number" min="0.1" max="1" step="any" value="0.5"></label>
+          </div>
+        </details>
+        <button type="submit" class="primary-button">保存记忆</button>
+        <button id="chat-memory-node-cancel" type="button" class="secondary-button">取消</button>
+      </form>
+      <form id="chat-memory-edge-form" class="memory-inline-form" hidden><select name="source_id" required></select><select name="target_id" required></select><input name="relation" placeholder="关系" required><label>权重<input name="weight" type="number" min="0.1" max="1" step="0.05" value="0.6"></label><button type="submit" class="primary-button">保存连线</button><button id="chat-memory-edge-cancel" type="button" class="secondary-button">取消</button></form>
+      <div id="chat-memory-layout" class="chat-memory-layout" data-view="book">
+        <div id="chat-memory-book" class="book-column">
+          <button id="chat-memory-pending" type="button" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h17l-4-4M21 16H4l4 4"/></svg>
+            <b id="chat-memory-pending-count"></b><span id="chat-memory-pending-label"></span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+          </button>
+          <div class="book-heading"><span id="chat-memory-list-title">最近更新</span><span id="chat-memory-count" aria-live="polite"></span></div>
+          <div id="chat-memory-list"></div>
+        </div>
+        <div id="chat-memory-canvas-column" class="chat-memory-canvas-column" hidden>
+          <div id="chat-memory-stats" class="chat-memory-stats"></div>
           <div class="chat-memory-canvas-wrap">
             <canvas id="chat-memory-canvas" aria-label="聊天记忆神经网络"></canvas>
             <button id="chat-memory-expand" type="button" class="chat-memory-expand" aria-label="放大画布" title="全屏放大画布" aria-pressed="false">
@@ -1100,25 +1170,45 @@
               <button id="chat-memory-zoom-in" type="button" aria-label="放大">+</button>
               <button id="chat-memory-fit" type="button">适应画布</button>
             </div>
-            <div id="chat-memory-empty" class="memory-empty" hidden>聊天中会自动沉淀记忆，也可以点击“新建节点”手动录入。</div>
+            <div id="chat-memory-empty" class="memory-empty" hidden>当前没有可展示的节点。可调整筛选条件或新建节点。</div>
           </div>
           <div id="chat-memory-legend" class="chat-memory-legend"></div>
         </div>
-        <aside id="chat-memory-inspector" class="chat-memory-inspector" aria-label="记忆节点检视器">
-          <div id="chat-memory-inspector-empty" class="memory-empty">点击画布中的节点查看详情。</div>
+        <aside id="chat-memory-inspector" class="chat-memory-inspector" aria-label="记忆节点检视器" hidden>
+          <div id="chat-memory-inspector-empty" class="memory-empty">选择一条记忆查看详情。</div>
           <div id="chat-memory-inspector-content" hidden>
+            <button id="chat-memory-back" type="button" class="text-button" aria-label="关闭详情，返回列表" title="返回列表"><span>返回列表</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18L18 6"/></svg></button>
             <div class="inspector-heading"><h3 id="chat-memory-node-label"></h3><span id="chat-memory-node-status" class="memory-status"></span></div>
+            <div id="chat-memory-meta"></div>
+            <div id="chat-memory-validity" class="book-validity"></div>
             <p id="chat-memory-node-summary"></p>
-            <div class="memory-progress-row"><span>强度</span><progress id="chat-memory-strength" max="1"></progress></div>
-            <div class="memory-progress-row"><span>激活度</span><progress id="chat-memory-activation" max="1"></progress></div>
-            <div class="inspector-actions"><button id="chat-memory-edit" type="button" class="secondary-button">编辑</button><button id="chat-memory-pin" type="button" class="secondary-button"></button><button id="chat-memory-wake" type="button" class="secondary-button">唤醒</button><button id="chat-memory-delete" type="button" class="danger-button">删除</button></div>
-            <div class="memory-subheading">关联突触</div><div id="chat-memory-edges"></div>
-            <div class="memory-subheading">原始对话出处</div><div id="chat-memory-sources"></div>
+            <div id="chat-memory-comparison" hidden></div>
+            <div class="inspector-actions">
+              <button id="chat-memory-reject" type="button" class="secondary-button">拒绝</button>
+              <button id="chat-memory-accept" type="button" class="primary-button">确认记忆</button>
+              <button id="chat-memory-restore" type="button" class="primary-button">恢复记忆</button>
+              <button id="chat-memory-related" type="button" class="secondary-button">查看关联图</button>
+              <button id="chat-memory-edit" type="button" class="secondary-button">编辑</button>
+              <button id="chat-memory-pin" type="button" class="secondary-button"></button>
+              <button id="chat-memory-wake" type="button" class="secondary-button">唤醒</button>
+              <button id="chat-memory-delete" type="button" class="danger-button">删除</button>
+            </div>
+            <div id="chat-memory-provenance"><div class="memory-subheading">记忆来源</div><div id="chat-memory-sources"></div></div>
+            <div id="chat-memory-history"></div>
+            <div id="chat-memory-connections">
+              <div class="memory-subheading">直接关联</div><div id="chat-memory-edges"></div>
+              <div class="memory-progress-row"><span>强度</span><progress id="chat-memory-strength" max="1"></progress></div>
+              <div class="memory-progress-row"><span>激活度</span><progress id="chat-memory-activation" max="1"></progress></div>
+            </div>
           </div>
         </aside>
       </div>
-      <form id="chat-memory-node-form" class="memory-inline-form" hidden><input name="id" type="hidden"><select name="node_type"><option value="core_profile">核心画像</option><option value="relationship">互动约定</option><option value="entity">实体</option><option value="event">经历</option><option value="commitment">待办</option><option value="state">短期状态</option></select><input name="label" placeholder="标签" required><input name="summary" placeholder="摘要"><input name="aliases" placeholder="别名，逗号分隔"><label>强度<input name="strength" type="number" min="0.1" max="1" step="0.05" value="0.5"></label><label><input name="pinned" type="checkbox">置顶</label><button type="submit" class="primary-button">保存节点</button><button id="chat-memory-node-cancel" type="button" class="secondary-button">取消</button></form>
-      <form id="chat-memory-edge-form" class="memory-inline-form" hidden><select name="source_id" required></select><select name="target_id" required></select><input name="relation" placeholder="关系" required><label>权重<input name="weight" type="number" min="0.1" max="1" step="0.05" value="0.6"></label><button type="submit" class="primary-button">保存连线</button><button id="chat-memory-edge-cancel" type="button" class="secondary-button">取消</button></form>
+      <div class="chat-memory-action-group book-actions">
+        <button id="chat-memory-new-node" type="button" class="secondary-button">添加记忆</button>
+        <button id="chat-memory-new-edge" type="button" class="secondary-button">添加关联</button>
+        <button id="chat-memory-backfill" type="button" class="secondary-button">从历史提炼</button>
+        <button id="chat-memory-decay" type="button" class="secondary-button" title="按时间降低记忆强度，弱记忆将进入休眠">整理记忆</button>
+      </div>
       <details id="chat-archived-drawer" class="provider-drawer archived-drawer">
         <summary class="provider-drawer-summary">
           <div class="field-heading"><h3>已归档的聊天会话</h3><span id="chat-archived-count" class="provider-tag">0</span></div>
@@ -1306,205 +1396,170 @@
       </details>
     </section>
     <section id="avatar-settings" class="settings-panel" hidden>
-      <p class="panel-intro">调整桌面上流萤的显示方式。</p>
-      <p id="avatar-unavailable" class="field-help" hidden>桌面角色尚未启动，启动桌面应用后可调整。</p>
-      <fieldset id="avatar-controls">
-        <div class="preference-row">
-          <div><label for="avatar-on-top">始终置顶</label><p>让角色显示在其他窗口上方。</p></div>
-          <input id="avatar-on-top" type="checkbox" role="switch">
-        </div>
-        <div class="preference-row">
-          <div><label for="avatar-mirror-mode">角色朝向</label><p>默认按屏幕左右区域自动镜像，也可手动固定朝向。</p></div>
-          <select id="avatar-mirror-mode">
-            <option value="auto">自动镜像（按屏幕区域）</option>
-            <option value="normal">默认朝向（不镜像）</option>
-            <option value="mirrored">手动镜像（始终翻转）</option>
-          </select>
-        </div>
-        <div class="preference-row">
-          <div><label for="avatar-size">角色大小</label><p>也可以在角色上滚动鼠标滚轮。</p></div>
-          <div class="size-control"><output id="avatar-size-value" for="avatar-size">430 px</output><input id="avatar-size" type="range" min="240" max="900" step="1" value="430"></div>
-        </div>
-        <div class="preference-row">
-          <div><label for="avatar-mouse-follow-range">鼠标跟随范围</label><p>默认仅在角色窗口内跟随鼠标；向右拖动可扩大周边感应距离，拉到最右为全屏跟随。</p></div>
-          <div class="size-control">
-            <div class="size-control-head">
-              <output id="avatar-mouse-follow-range-value" for="avatar-mouse-follow-range">仅角色内（默认）</output>
-            </div>
-            <input id="avatar-mouse-follow-range" type="range" min="0" max="1550" step="50" value="0">
+      <p id="avatar-unavailable" class="field-help avatar-unavailable-banner" hidden>桌面角色尚未启动，启动桌面应用后可调整。</p>
+      <div class="avatar-subtabs" role="tablist" aria-label="桌面角色设置分类">
+        <button type="button" id="avatar-tab-display" class="avatar-subtab" role="tab" data-avatar-tab="display" aria-selected="true" aria-controls="avatar-pane-display" tabindex="0">
+          <span class="avatar-subtab-head"><span class="avatar-subtab-dot" id="avatar-subtab-dot-display" aria-hidden="true"></span><strong>角色外观</strong></span>
+          <span class="avatar-subtab-meta" id="avatar-subtab-meta-display">置顶 · 朝向 · 大小</span>
+        </button>
+        <button type="button" id="avatar-tab-overlay" class="avatar-subtab" role="tab" data-avatar-tab="overlay" aria-selected="false" aria-controls="avatar-pane-overlay" tabindex="-1">
+          <span class="avatar-subtab-head"><span class="avatar-subtab-dot" id="avatar-subtab-dot-overlay" aria-hidden="true"></span><strong>气泡与浮层</strong></span>
+          <span class="avatar-subtab-meta" id="avatar-subtab-meta-overlay">透明度 100%</span>
+        </button>
+        <button type="button" id="avatar-tab-companion" class="avatar-subtab" role="tab" data-avatar-tab="companion" aria-selected="false" aria-controls="avatar-pane-companion" tabindex="-1">
+          <span class="avatar-subtab-head"><span class="avatar-subtab-dot" id="avatar-subtab-dot-companion" aria-hidden="true"></span><strong>屏幕陪伴</strong></span>
+          <span class="avatar-subtab-meta" id="avatar-subtab-meta-companion">未开启</span>
+        </button>
+        <button type="button" id="avatar-tab-live-watch" class="avatar-subtab" role="tab" data-avatar-tab="live-watch" aria-selected="false" aria-controls="avatar-pane-live-watch" tabindex="-1">
+          <span class="avatar-subtab-head"><span class="avatar-subtab-dot" id="avatar-subtab-dot-live-watch" aria-hidden="true"></span><strong>实时陪看</strong></span>
+          <span class="avatar-subtab-meta" id="avatar-subtab-meta-live-watch">未开启</span>
+        </button>
+      </div>
+
+      <section id="avatar-pane-display" class="avatar-tab-pane" role="tabpanel" data-avatar-pane="display" aria-labelledby="avatar-tab-display">
+        <p class="avatar-pane-intro">调整桌面上流萤的置顶、朝向、尺寸与鼠标跟随范围。</p>
+        <fieldset id="avatar-controls" class="avatar-group-card">
+          <div class="preference-row">
+            <div><label for="avatar-on-top">始终置顶</label><p>让角色显示在其他窗口上方。</p></div>
+            <input id="avatar-on-top" type="checkbox" role="switch">
           </div>
-        </div>
-        <div class="preference-row">
-          <div><span class="preference-label">角色位置</span><p>将角色移回主屏幕右下角。</p></div>
-          <button type="button" id="reset-avatar" class="secondary-button">重置位置</button>
-        </div>
-      </fieldset>
-      <div class="settings-divider" aria-hidden="true"></div>
-      <h3 class="literature-heading">气泡与陪看浮条</h3>
-      <p class="panel-intro">控制桌面气泡对话框与实时陪看浮条的透明度和鼠标穿透，打游戏时不怕误触卡视角；桌宠本体仍可正常右键操作。</p>
-      <div class="preference-row">
-        <div><label for="avatar-overlay-click-through">锁定穿透（忽略鼠标）</label><p>开启后鼠标和点击会直接穿透气泡与陪看浮条，不会干扰游戏视角或操作。</p></div>
-        <input id="avatar-overlay-click-through" type="checkbox" role="switch">
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-overlay-opacity">浮层透明度</label><p>独立调节气泡与陪看浮条的不透明度（25%–100%），可与锁定穿透自由组合。</p></div>
-        <div class="size-control">
-          <div class="size-control-head">
-            <output id="avatar-overlay-opacity-value" for="avatar-overlay-opacity">100%</output>
-          </div>
-          <input id="avatar-overlay-opacity" type="range" min="25" max="100" step="5" value="100">
-        </div>
-      </div>
-      <div class="preference-row overlay-hotkey-row">
-        <div><label for="avatar-overlay-hotkey">穿透切换快捷键</label><p>可选全局热键，在游戏中随时一键锁定或解锁穿透（留空则不注册，避免与游戏按键冲突）。</p></div>
-        <div class="overlay-hotkey-controls">
-          <input id="avatar-overlay-hotkey" type="text" readonly placeholder="点击后按下组合键（如 Ctrl+Shift+L）" aria-label="穿透切换快捷键">
-          <button type="button" id="avatar-overlay-hotkey-clear" class="text-button" hidden>清除</button>
-        </div>
-      </div>
-      <div class="settings-divider" aria-hidden="true"></div>
-      <h3 class="literature-heading">屏幕陪伴互动</h3>
-      <p class="panel-intro">让桌面上的流萤感知当前屏幕内容，在合适时机浮出轻量气泡搭话并联动表情，点击气泡可无缝转入主窗口接着聊。</p>
-      <div class="preference-row">
-        <div><label for="avatar-screen-enabled">启用自动屏幕陪伴</label><p>默认关闭；开启后将自动避开全屏、挂机与常见密码/支付窗口。</p></div>
-        <input id="avatar-screen-enabled" type="checkbox" role="switch">
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-screen-mode">触发方式</label><p>智能陪伴只在窗口或画面明显变化时开口，大幅节省 Token。</p></div>
-        <select id="avatar-screen-mode">
-          <option value="smart">智能陪伴（推荐）</option>
-          <option value="interval">定时巡屏</option>
-          <option value="manual">仅手动触发（右键看屏）</option>
-        </select>
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-screen-style">回复风格</label><p>选择桌面气泡的说话质感，切换后立即生效。</p></div>
-        <select id="avatar-screen-style">
-          <option value="canon">原著流萤（默认）</option>
-          <option value="lively">日常轻吐槽</option>
-          <option value="quiet">安静克制</option>
-          <option value="warm">细致陪伴</option>
-        </select>
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-screen-bubble-duration">气泡停留时间</label><p>桌面互动气泡默认显示多久，鼠标移开或续聊恢复后也会沿用。</p></div>
-        <div class="size-control">
-          <div class="size-control-head">
-            <output id="avatar-screen-bubble-duration-value" for="avatar-screen-bubble-duration">11 秒</output>
-          </div>
-          <input id="avatar-screen-bubble-duration" type="range" min="4" max="60" step="1" value="11">
-        </div>
-      </div>
-      <div class="preference-row avatar-model-row">
-        <div><span class="preference-label">互动模型</span><p id="avatar-screen-model-label">跟随对话模型（未配置对话模型）</p></div>
-        <div class="avatar-model-actions">
-          <button type="button" id="avatar-screen-model-pick" class="secondary-button">选择模型</button>
-          <button type="button" id="avatar-screen-model-follow" class="text-button" hidden>跟随对话模型</button>
-        </div>
-      </div>
-      <div id="avatar-screen-fixed-interval-row" class="preference-row">
-        <div><label for="avatar-screen-interval">互动间隔</label><p>定时模式的巡屏周期，或智能模式下的最小冷却时间（20–1800 秒）。</p></div>
-        <div class="size-control">
-          <div class="size-control-head">
-            <output id="avatar-screen-interval-value" for="avatar-screen-interval">90 秒</output>
-          </div>
-          <input id="avatar-screen-interval" type="range" min="20" max="1800" step="10" value="90">
-        </div>
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-screen-random-interval">随机互动间隔</label><p>每次互动后重新抽取等待时间，减少固定节奏感。</p></div>
-        <input id="avatar-screen-random-interval" type="checkbox" role="switch">
-      </div>
-      <div id="avatar-screen-random-range" class="avatar-random-range" hidden>
-        <div class="random-range-control">
-          <label for="avatar-screen-interval-min">最短间隔</label>
-          <div><input id="avatar-screen-interval-min" type="number" min="20" max="1800" step="1" value="120"><span>秒</span></div>
-        </div>
-        <div class="random-range-control">
-          <label for="avatar-screen-interval-max">最长间隔</label>
-          <div><input id="avatar-screen-interval-max" type="number" min="20" max="1800" step="1" value="600"><span>秒</span></div>
-        </div>
-        <p id="avatar-screen-random-preview" class="field-help">每次在 120–600 秒（约 2–10 分钟）之间随机触发</p>
-      </div>
-      <div class="preference-row">
-        <div><label for="avatar-screen-skip-fullscreen">全屏免打扰</label><p>检测到全屏游戏、视频或演示时自动静默，不弹出气泡。</p></div>
-        <input id="avatar-screen-skip-fullscreen" type="checkbox" role="switch" checked>
-      </div>
-      <div class="preference-row screen-ignore-row">
-        <div><label for="avatar-screen-ignore">隐私屏蔽关键词</label><p>窗口标题或应用名命中关键词时自动跳过（逗号分隔，已内置密码/支付/无痕词表）。</p></div>
-        <input id="avatar-screen-ignore" type="text" maxlength="500" placeholder="例如：微信, 账单, 机密">
-      </div>
-      <div class="preference-row">
-        <div>
-          <label for="avatar-screen-memory-mode">桌面互动写入记忆</label>
-          <p>将桌面气泡回复与高频非敏感习惯沉淀到聊天记忆图谱；自动屏蔽通讯、文档、支付、密码、终端与隐私关键词。</p>
-        </div>
-        <select id="avatar-screen-memory-mode">
-          <option value="replies_and_habits">气泡回复 + 长期习惯聚合（推荐）</option>
-          <option value="replies_only">仅记气泡主动回复</option>
-          <option value="off">关闭（不写入记忆）</option>
-        </select>
-      </div>
-      <div class="preference-row">
-        <div><span class="preference-label">立即互动一次</span><p>也可以随时右键桌面上的流萤，点击「看看屏幕」。</p></div>
-        <button type="button" id="avatar-screen-now" class="secondary-button">看看我在干嘛</button>
-      </div>
-      <div class="settings-divider" aria-hidden="true"></div>
-      <section class="live-watch-section" aria-labelledby="avatar-live-watch-heading">
-        <div class="live-watch-section-title">
-          <div>
-            <h3 id="avatar-live-watch-heading">一起看（实时陪看）</h3>
-            <p>陪你一起看视频、番剧、直播、游戏或浏览网页；可读取现有长期记忆自然接梗，但本模式下产生的对话与画面绝不写入长期记忆。</p>
-          </div>
-        </div>
-        <article id="avatar-live-watch-card" class="live-watch-status-card" aria-live="polite">
-          <div class="live-watch-status">
-            <span id="avatar-live-watch-dot" class="live-watch-dot" aria-hidden="true"></span>
-            <span id="avatar-live-watch-status">未开启</span>
-          </div>
-          <div class="live-watch-status-actions">
-            <button type="button" id="avatar-live-watch-toggle" class="primary-button">开启实时陪看</button>
-            <button type="button" id="avatar-live-watch-pause" class="secondary-button" hidden>暂停</button>
-          </div>
-        </article>
-        <div class="preference-row live-watch-target-row">
-          <div>
-            <label for="avatar-live-watch-target">陪看目标（全屏 / 锁定单窗口）</label>
-            <p>可锁定游戏、视频或 IDE 窗口；锁定后切去聊天或密码软件不会打断陪看，也自动隔离隐私。</p>
-          </div>
-          <div class="live-watch-target-controls">
-            <select id="avatar-live-watch-target">
-              <option value="screen">整个屏幕（自动跟随当前窗口）</option>
+          <div class="preference-row">
+            <div><label for="avatar-mirror-mode">角色朝向</label><p>默认按屏幕左右区域自动镜像，也可手动固定朝向。</p></div>
+            <select id="avatar-mirror-mode">
+              <option value="auto">自动镜像（按屏幕区域）</option>
+              <option value="normal">默认朝向（不镜像）</option>
+              <option value="mirrored">手动镜像（始终翻转）</option>
             </select>
-            <button type="button" id="avatar-live-watch-refresh-windows" class="secondary-button">刷新窗口</button>
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-size">角色大小</label><p>也可以在角色上滚动鼠标滚轮。</p></div>
+            <div class="size-control"><output id="avatar-size-value" for="avatar-size">430 px</output><input id="avatar-size" type="range" min="240" max="900" step="1" value="430"></div>
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-mouse-follow-range">鼠标跟随范围</label><p>默认仅在角色窗口内跟随鼠标；向右拖动可扩大周边感应距离，拉到最右为全屏跟随。</p></div>
+            <div class="size-control">
+              <div class="size-control-head"><output id="avatar-mouse-follow-range-value" for="avatar-mouse-follow-range">仅角色内（默认）</output></div>
+              <input id="avatar-mouse-follow-range" type="range" min="0" max="1550" step="50" value="0">
+            </div>
+          </div>
+          <div class="preference-row">
+            <div><span class="preference-label">角色位置</span><p>将角色移回主屏幕右下角。</p></div>
+            <button type="button" id="reset-avatar" class="secondary-button">重置位置</button>
+          </div>
+        </fieldset>
+      </section>
+
+      <section id="avatar-pane-overlay" class="avatar-tab-pane" role="tabpanel" data-avatar-pane="overlay" aria-labelledby="avatar-tab-overlay" hidden>
+        <p class="avatar-pane-intro">控制桌面气泡与实时陪看浮条的鼠标穿透与透明度，打游戏时不怕误触卡视角；桌宠本体仍可正常右键操作。</p>
+        <div class="avatar-group-card">
+          <div class="preference-row">
+            <div><label for="avatar-overlay-click-through">锁定穿透（忽略鼠标）</label><p>开启后鼠标和点击会直接穿透气泡与陪看浮条，不会干扰游戏视角或操作。</p></div>
+            <input id="avatar-overlay-click-through" type="checkbox" role="switch">
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-overlay-opacity">浮层透明度</label><p>独立调节气泡与陪看浮条的不透明度（25%–100%），可与锁定穿透自由组合。</p></div>
+            <div class="size-control">
+              <div class="size-control-head"><output id="avatar-overlay-opacity-value" for="avatar-overlay-opacity">100%</output></div>
+              <input id="avatar-overlay-opacity" type="range" min="25" max="100" step="5" value="100">
+            </div>
+          </div>
+          <div class="preference-row overlay-hotkey-row">
+            <div><label for="avatar-overlay-hotkey">穿透切换快捷键</label><p>可选全局热键，在游戏中随时一键锁定或解锁穿透（留空则不注册，避免与游戏按键冲突）。</p></div>
+            <div class="overlay-hotkey-controls">
+              <input id="avatar-overlay-hotkey" type="text" readonly placeholder="点击后按下组合键（如 Ctrl+Shift+L）" aria-label="穿透切换快捷键">
+              <button type="button" id="avatar-overlay-hotkey-clear" class="text-button" hidden>清除</button>
+            </div>
           </div>
         </div>
-        <div class="preference-row">
-          <div><label for="avatar-live-watch-pace">陪看节奏</label></div>
-          <select id="avatar-live-watch-pace">
-            <option value="quiet">安静（变化大时轻声陪一句，最省 Token）</option>
-            <option value="normal">正常（推荐，兼顾剧情连贯与节奏）</option>
-            <option value="lively">活泼（高频捕捉精彩瞬间与吐槽）</option>
-          </select>
+      </section>
+
+      <section id="avatar-pane-companion" class="avatar-tab-pane" role="tabpanel" data-avatar-pane="companion" aria-labelledby="avatar-tab-companion" hidden>
+        <div class="avatar-hero-row">
+          <div class="avatar-hero-left">
+            <input id="avatar-screen-enabled" type="checkbox" role="switch">
+            <div class="avatar-hero-copy">
+              <div class="avatar-hero-title"><label for="avatar-screen-enabled">启用自动屏幕陪伴</label><span id="avatar-screen-status-pill" class="avatar-pill" data-state="off">未开启</span></div>
+              <p class="avatar-hero-sub">让流萤感知屏幕并在合适时机浮出轻量气泡搭话；默认自动避开全屏、挂机与密码/支付窗口。</p>
+            </div>
+          </div>
+          <div class="avatar-hero-actions"><button type="button" id="avatar-screen-now" class="secondary-button">看看我在干嘛</button></div>
         </div>
-        <div class="preference-row">
-          <div><label for="avatar-live-watch-fullscreen">允许全屏陪看</label><p>开启实时陪看时允许观看全屏游戏与全屏视频（普通自动巡屏仍受上方全屏免打扰控制）。</p></div>
-          <input id="avatar-live-watch-fullscreen" type="checkbox" role="switch" checked>
-        </div>
-        <div class="preference-row">
-          <div><label for="avatar-live-watch-max-frames">每次发送关键帧数</label><p>触发互动时按时间顺序发送多张关键帧，让流萤看懂前因后果；不支持多图的模型将自动拼为时间轴故事板。</p></div>
-          <div class="size-control">
-            <div class="size-control-head"><output id="avatar-live-watch-max-frames-value" for="avatar-live-watch-max-frames">4 帧</output></div>
-            <input id="avatar-live-watch-max-frames" type="range" min="2" max="6" step="1" value="4">
+        <div class="avatar-group-card">
+          <div class="preference-row">
+            <div><label for="avatar-screen-mode">触发方式</label><p>智能陪伴只在窗口或画面明显变化时开口，大幅节省 Token。</p></div>
+            <select id="avatar-screen-mode">
+              <option value="smart">智能陪伴（推荐）</option>
+              <option value="interval">定时巡屏</option>
+              <option value="manual">仅手动触发（右键看屏）</option>
+            </select>
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-screen-style">回复风格</label><p>选择桌面气泡的说话质感，切换后立即生效。</p></div>
+            <select id="avatar-screen-style">
+              <option value="canon">原著流萤（默认）</option>
+              <option value="lively">日常轻吐槽</option>
+              <option value="quiet">安静克制</option>
+              <option value="warm">细致陪伴</option>
+            </select>
+          </div>
+          <div class="preference-row avatar-model-row">
+            <div><span class="preference-label">互动模型</span><p id="avatar-screen-model-label">跟随对话模型（未配置对话模型）</p></div>
+            <div class="avatar-model-actions"><button type="button" id="avatar-screen-model-pick" class="secondary-button">选择模型</button><button type="button" id="avatar-screen-model-follow" class="text-button" hidden>跟随对话模型</button></div>
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-screen-bubble-duration">气泡停留时间</label><p>桌面互动气泡默认显示多久，鼠标移开或续聊恢复后也会沿用。</p></div>
+            <div class="size-control"><div class="size-control-head"><output id="avatar-screen-bubble-duration-value" for="avatar-screen-bubble-duration">11 秒</output></div><input id="avatar-screen-bubble-duration" type="range" min="4" max="60" step="1" value="11"></div>
           </div>
         </div>
-        <div class="preference-row">
-          <div><label for="avatar-live-watch-buffer-seconds">本地画面回溯时长</label><p>仅在本地内存保存近期画面轨迹（采样不消耗 Token），隐私窗口出现时立即自动清空。</p></div>
-          <div class="size-control">
-            <div class="size-control-head"><output id="avatar-live-watch-buffer-seconds-value" for="avatar-live-watch-buffer-seconds">45 秒</output></div>
-            <input id="avatar-live-watch-buffer-seconds" type="range" min="15" max="120" step="5" value="45">
+        <details id="avatar-companion-timing-drawer" class="provider-drawer avatar-drawer">
+          <summary class="provider-drawer-summary"><div class="field-heading"><h3>互动节奏与间隔</h3><span id="avatar-companion-timing-summary" class="provider-tag avatar-drawer-meta">90 秒</span></div><svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <div class="provider-drawer-body">
+            <div id="avatar-screen-fixed-interval-row" class="preference-row">
+              <div><label for="avatar-screen-interval">互动间隔</label><p>定时模式的巡屏周期，或智能模式下的最小冷却时间（20–1800 秒）。</p></div>
+              <div class="size-control"><div class="size-control-head"><output id="avatar-screen-interval-value" for="avatar-screen-interval">90 秒</output></div><input id="avatar-screen-interval" type="range" min="20" max="1800" step="10" value="90"></div>
+            </div>
+            <div class="preference-row"><div><label for="avatar-screen-random-interval">随机互动间隔</label><p>每次互动后重新抽取等待时间，减少固定节奏感。</p></div><input id="avatar-screen-random-interval" type="checkbox" role="switch"></div>
+            <div id="avatar-screen-random-range" class="avatar-random-range" hidden>
+              <div class="random-range-control"><label for="avatar-screen-interval-min">最短间隔</label><div><input id="avatar-screen-interval-min" type="number" min="20" max="1800" step="1" value="120"><span>秒</span></div></div>
+              <div class="random-range-control"><label for="avatar-screen-interval-max">最长间隔</label><div><input id="avatar-screen-interval-max" type="number" min="20" max="1800" step="1" value="600"><span>秒</span></div></div>
+              <p id="avatar-screen-random-preview" class="field-help">每次在 120–600 秒（约 2–10 分钟）之间随机触发</p>
+            </div>
           </div>
-        </div>
+        </details>
+        <details id="avatar-companion-privacy-drawer" class="provider-drawer avatar-drawer">
+          <summary class="provider-drawer-summary"><div class="field-heading"><h3>隐私保护与记忆</h3><span id="avatar-companion-privacy-summary" class="provider-tag avatar-drawer-meta">全屏免打扰 · 记习惯</span></div><svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <div class="provider-drawer-body">
+            <div class="preference-row"><div><label for="avatar-screen-skip-fullscreen">全屏免打扰</label><p>检测到全屏游戏、视频或演示时自动静默，不弹出气泡。</p></div><input id="avatar-screen-skip-fullscreen" type="checkbox" role="switch" checked></div>
+            <div class="preference-row screen-ignore-row"><div><label for="avatar-screen-ignore">隐私屏蔽关键词</label><p>窗口标题或应用名命中关键词时自动跳过（逗号分隔，已内置密码/支付/无痕词表）。</p></div><input id="avatar-screen-ignore" type="text" maxlength="500" placeholder="例如：微信, 账单, 机密"></div>
+            <div class="preference-row"><div><label for="avatar-screen-memory-mode">桌面互动写入记忆</label><p>将桌面气泡回复与高频非敏感习惯沉淀到聊天记忆图谱；自动屏蔽通讯、文档、支付、密码、终端与隐私关键词。</p></div><select id="avatar-screen-memory-mode"><option value="replies_and_habits">气泡回复 + 长期习惯聚合（推荐）</option><option value="replies_only">仅记气泡主动回复</option><option value="off">关闭（不写入记忆）</option></select></div>
+          </div>
+        </details>
+      </section>
+
+      <section id="avatar-pane-live-watch" class="avatar-tab-pane" role="tabpanel" data-avatar-pane="live-watch" aria-labelledby="avatar-tab-live-watch" hidden>
+        <section class="live-watch-section" aria-labelledby="avatar-live-watch-heading">
+          <h3 id="avatar-live-watch-heading" class="sr-only">一起看（实时陪看）</h3>
+          <p class="avatar-pane-intro">陪你一起看视频、番剧、直播、游戏或浏览网页；可读取现有长期记忆自然接梗，但本模式下产生的对话与画面绝不写入长期记忆。</p>
+          <article id="avatar-live-watch-card" class="live-watch-status-card" aria-live="polite">
+            <div class="live-watch-status"><span id="avatar-live-watch-dot" class="live-watch-dot" aria-hidden="true"></span><span id="avatar-live-watch-status">未开启</span></div>
+            <div class="live-watch-status-actions"><button type="button" id="avatar-live-watch-toggle" class="primary-button">开启实时陪看</button><button type="button" id="avatar-live-watch-pause" class="secondary-button" hidden>暂停</button></div>
+          </article>
+          <div class="avatar-group-card">
+            <div class="preference-row live-watch-target-row">
+              <div><label for="avatar-live-watch-target">陪看目标（全屏 / 锁定单窗口）</label><p>可锁定游戏、视频或 IDE 窗口；锁定后切去聊天或密码软件不会打断陪看，也自动隔离隐私。</p></div>
+              <div class="live-watch-target-controls"><select id="avatar-live-watch-target"><option value="screen">整个屏幕（自动跟随当前窗口）</option></select><button type="button" id="avatar-live-watch-refresh-windows" class="secondary-button">刷新窗口</button></div>
+            </div>
+            <div class="preference-row"><div><label for="avatar-live-watch-pace">陪看节奏</label></div><select id="avatar-live-watch-pace"><option value="quiet">安静（变化大时轻声陪一句，最省 Token）</option><option value="normal">正常（推荐，兼顾剧情连贯与节奏）</option><option value="lively">活泼（高频捕捉精彩瞬间与吐槽）</option></select></div>
+            <div class="preference-row"><div><label for="avatar-live-watch-fullscreen">允许全屏陪看</label><p>开启实时陪看时允许观看全屏游戏与全屏视频（普通自动巡屏仍受上方全屏免打扰控制）。</p></div><input id="avatar-live-watch-fullscreen" type="checkbox" role="switch" checked></div>
+          </div>
+          <details id="avatar-live-watch-advanced-drawer" class="provider-drawer avatar-drawer">
+            <summary class="provider-drawer-summary"><div class="field-heading"><h3>画面缓冲与关键帧</h3><span id="avatar-live-watch-advanced-summary" class="provider-tag avatar-drawer-meta">4 帧 · 45 秒</span></div><svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+            <div class="provider-drawer-body">
+              <div class="preference-row"><div><label for="avatar-live-watch-max-frames">每次发送关键帧数</label><p>触发互动时按时间顺序发送多张关键帧，让流萤看懂前因后果；不支持多图的模型将自动拼为时间轴故事板。</p></div><div class="size-control"><div class="size-control-head"><output id="avatar-live-watch-max-frames-value" for="avatar-live-watch-max-frames">4 帧</output></div><input id="avatar-live-watch-max-frames" type="range" min="2" max="6" step="1" value="4"></div></div>
+              <div class="preference-row"><div><label for="avatar-live-watch-buffer-seconds">本地画面回溯时长</label><p>仅在本地内存保存近期画面轨迹（采样不消耗 Token），隐私窗口出现时立即自动清空。</p></div><div class="size-control"><div class="size-control-head"><output id="avatar-live-watch-buffer-seconds-value" for="avatar-live-watch-buffer-seconds">45 秒</output></div><input id="avatar-live-watch-buffer-seconds" type="range" min="15" max="120" step="5" value="45"></div></div>
+            </div>
+          </details>
+        </section>
       </section>
     </section>
     <section id="voice-settings" class="settings-panel" hidden>
@@ -1516,7 +1571,7 @@
               <label for="voice-enabled">流萤语音播报</label>
               <span id="voice-hero-pill" class="voice-pill">未启用</span>
             </div>
-            <p class="voice-hero-sub">仅在聊天模式和桌面陪伴生效，写作与编程模式自动保持静音。</p>
+            <p class="voice-hero-sub">试听不会打开播报。开启后仅在聊天和桌面陪伴中朗读。</p>
           </div>
         </div>
         <div class="voice-hero-actions">
@@ -1525,58 +1580,81 @@
         </div>
       </div>
 
+      <p id="voice-status" class="settings-status" role="status" aria-live="polite"></p>
       <div class="voice-segmented" role="group" aria-label="语音引擎选择">
-        <button type="button" class="voice-provider-tab" data-voice-provider="local_gptsovits" aria-pressed="true">
-          <strong>本地 GPT-SoVITS</strong>
-          <span>离线免费 · 高还原</span>
+        <button type="button" class="voice-provider-tab" data-voice-group="local" aria-pressed="true">
+          <strong>本地模型</strong>
+          <span>模型整合包与语音包</span>
         </button>
-        <button type="button" class="voice-provider-tab" data-voice-provider="cloud_fish" aria-pressed="false">
-          <strong>Fish Audio</strong>
-          <span>云端 · 填音色 ID</span>
-        </button>
-        <button type="button" class="voice-provider-tab" data-voice-provider="cloud_siliconflow" aria-pressed="false">
-          <strong>硅基流动</strong>
-          <span>国内直连 · 可上传克隆</span>
+        <button type="button" class="voice-provider-tab" data-voice-group="cloud" aria-pressed="false">
+          <strong>云端语音</strong>
+          <span>免下载 · 需要密钥</span>
         </button>
       </div>
 
-      <div id="voice-pane-local">
-        <div class="voice-group-card">
-          <div id="voice-step-pack" class="voice-group-row" data-done="false">
-            <div class="voice-group-main">
-              <span class="voice-step-badge">1</span>
-              <div class="voice-group-copy">
-                <div class="voice-group-heading">
-                  <h3>流萤语音包</h3>
-                  <span id="voice-pack-pill" class="voice-pill">未导入</span>
-                </div>
-                <p id="voice-pack-summary" class="voice-group-desc">选择含 voice-pack.json 的语音包文件夹，一键导入模型权重与情绪参考音。</p>
+      <div id="voice-local-library" class="voice-group-card">
+        <div class="voice-cloud-body">
+          <div class="voice-field">
+            <div class="voice-key-head">
+              <label for="voice-model-select">模型整合包</label>
+              <span id="voice-gpu-pill" class="voice-pill" hidden></span>
+            </div>
+            <div class="voice-path-row">
+              <select id="voice-model-select" aria-label="模型整合包"></select>
+              <button type="button" class="secondary-button" data-add-model="folder">添加整合包…</button>
+            </div>
+            <span class="voice-meta-path" id="voice-model-path"></span>
+          </div>
+          <div class="voice-field voice-pack-picker">
+            <label for="voice-pack-select">语音包</label>
+            <div class="voice-path-row">
+              <select id="voice-pack-select" aria-label="语音包"></select>
+              <button type="button" id="voice-import-pack" class="secondary-button">添加语音包…</button>
+            </div>
+            <p id="voice-pack-summary" class="voice-group-desc"></p>
+          </div>
+          <details class="voice-more" id="voice-pack-manage">
+            <summary>管理整合包与语音包</summary>
+            <div class="voice-field-grid">
+              <div class="voice-field">
+                <label for="voice-model-name">整合包显示名称</label>
+                <input id="voice-model-name" type="text" maxlength="256">
+              </div>
+              <div class="voice-field" id="voice-model-speed-field">
+                <label for="voice-model-speed">语速：<output id="voice-model-speed-value" for="voice-model-speed">1.00x</output></label>
+                <input id="voice-model-speed" class="voice-range-row" type="range" min="0.5" max="2" step="0.05" value="1">
+              </div>
+              <div class="voice-field" id="voice-model-speaker">
+                <label for="voice-model-sid">内置音色编号（从 0 开始）</label>
+                <input id="voice-model-sid" type="number" min="0" max="999999" step="1" value="0">
               </div>
             </div>
-            <div class="voice-group-action">
-              <button type="button" id="voice-import-pack" class="secondary-button">导入语音包…</button>
+            <div class="preference-row" id="voice-adapter-ref-row" hidden>
+              <label for="voice-adapter-ref">使用参考音与台词</label>
+              <input type="checkbox" role="switch" id="voice-adapter-ref">
             </div>
-          </div>
-
-          <div id="voice-step-engine" class="voice-group-row" data-done="false">
-            <div class="voice-group-main">
-              <span class="voice-step-badge">2</span>
-              <div class="voice-group-copy">
-                <div class="voice-group-heading">
-                  <h3>GPT-SoVITS 整合包</h3>
-                  <span id="voice-gpu-pill" class="voice-pill" hidden></span>
-                </div>
-                <div id="voice-dir-meta" class="voice-meta-line" hidden>
-                  <span id="voice-dir-summary" class="voice-meta-path"></span>
-                </div>
-                <p id="voice-dir-hint" class="voice-group-desc">选择解压后的 GPT-SoVITS 根目录，由应用后台静默启停。</p>
-              </div>
+            <p id="voice-model-hint" class="field-help"></p>
+            <p class="field-help">移除只会清除列表记录，不会删除磁盘文件。移除语音包会解除它与各整合包的绑定。</p>
+            <div class="voice-cloud-actions">
+              <button type="button" class="secondary-button" id="voice-model-remove">移除整合包</button>
+              <button type="button" class="secondary-button" id="voice-pack-remove">移除语音包</button>
             </div>
-            <div class="voice-group-action">
-              <button type="button" id="voice-pick-gptsovits-dir" class="secondary-button">选择目录…</button>
+          </details>
+          <details class="voice-more" id="voice-model-custom">
+            <summary>高级导入 · 单个模型文件或自定义加载脚本</summary>
+            <p class="field-help">完整整合包直接用上方入口添加。散装模型可手动指定 ONNX 文件，或搭配自定义 Python 脚本。</p>
+            <div class="preference-row">
+              <label for="voice-model-python">为自定义脚本选择独立 Python 环境</label>
+              <input id="voice-model-python" type="checkbox" role="switch">
             </div>
-          </div>
-
+            <div class="voice-cloud-actions">
+              <button type="button" class="secondary-button" data-add-model="file">ONNX 文件…</button>
+              <button type="button" class="secondary-button" data-add-model="file" data-custom>模型文件和脚本…</button>
+              <button type="button" class="secondary-button" data-add-model="folder" data-custom>模型目录和脚本…</button>
+            </div>
+          </details>
+        </div>
+        <div id="voice-gpt-runtime" hidden>
           <div class="voice-group-row">
             <div class="voice-group-main">
               <div class="voice-group-copy">
@@ -1603,6 +1681,10 @@
         </div>
       </div>
 
+      <div id="voice-cloud-options" class="voice-preset-chips voice-subtabs" role="group" aria-label="云端服务商" hidden>
+        <button type="button" class="voice-preset-chip" data-voice-provider="cloud_siliconflow">硅基流动</button>
+        <button type="button" class="voice-preset-chip" data-voice-provider="cloud_fish">Fish Audio</button>
+      </div>
       <div id="voice-pane-fish" hidden>
         <div class="voice-group-card">
           <div class="voice-cloud-body">
@@ -1613,37 +1695,47 @@
                 <button type="button" id="voice-fish-key-clear" class="text-button" hidden>清除</button>
               </div>
             </div>
-            <p class="field-help">打开 fish.audio 声音页，复制网址末尾的 32 位模型 ID 填入即可。</p>
+            <p class="field-help">登录后创建并复制 API Key，粘贴到下方即可试听默认声音。</p>
             <div class="voice-field-grid single">
               <div class="voice-field">
-                <label for="voice-fish-key">API Key</label>
+                <div class="voice-key-head"><label for="voice-fish-key">API Key</label><button type="button" class="text-button" data-voice-portal="fish">去获取密钥</button></div>
                 <input id="voice-fish-key" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 API Key">
               </div>
+            <div class="preference-row">
+              <div><label for="voice-fish-ref">使用流萤参考音</label><p>开启后，每次合成会将选中的参考音和对应台词发送给服务商。</p></div>
+              <input id="voice-fish-ref" type="checkbox" role="switch">
+            </div>
               <div class="voice-field">
-                <label for="voice-fish-ref-id">音色 ID（reference_id）</label>
-                <input id="voice-fish-ref-id" type="text" placeholder="粘贴 32 位模型 ID">
+                <div class="voice-key-head"><label for="voice-fish-ref-id">指定声音（可选）</label><button type="button" class="text-button" data-voice-portal="voices">我的音色</button></div>
+                <input id="voice-fish-ref-id" type="text" placeholder="留空使用默认声音，或粘贴声音页链接、音色 ID">
               </div>
             </div>
-            <div class="voice-field-grid">
-              <div class="voice-field">
-                <label for="voice-fish-model">引擎版本</label>
-                <select id="voice-fish-model">
-                  <option value="s1">Fish Speech S1（推荐）</option>
-                  <option value="speech-1.6">speech-1.6</option>
-                  <option value="speech-1.5">speech-1.5</option>
-                </select>
+            <details class="voice-more">
+              <summary>更多设置 · 模型、语速和地址</summary>
+              <div class="voice-field-grid">
+                <div class="voice-field">
+                  <label for="voice-fish-model">引擎版本</label>
+                  <select id="voice-fish-model">
+                    <option value="s3-pro-free">S3 Pro 免费体验（有限额）</option>
+                    <option value="s3-pro">S3 Pro</option>
+                    <option value="s2-pro">S2 Pro</option>
+                    <option value="s1">Fish Speech S1</option>
+                    <option value="speech-1.6">speech-1.6</option>
+                    <option value="speech-1.5">speech-1.5</option>
+                  </select>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-fish-speed">语速：<output id="voice-fish-speed-value" for="voice-fish-speed">1.00x</output></label>
+                  <input id="voice-fish-speed" class="voice-range-row" type="range" min="0.6" max="1.6" step="0.05" value="1.0">
+                </div>
               </div>
-              <div class="voice-field">
-                <label for="voice-fish-speed">语速：<output id="voice-fish-speed-value" for="voice-fish-speed">1.00x</output></label>
-                <input id="voice-fish-speed" class="voice-range-row" type="range" min="0.6" max="1.6" step="0.05" value="1.0">
+              <div class="voice-field-grid single">
+                <div class="voice-field">
+                  <label for="voice-fish-url">服务地址（默认官方，可填自定义反代）</label>
+                  <input id="voice-fish-url" type="url" placeholder="https://api.fish.audio">
+                </div>
               </div>
-            </div>
-            <div class="voice-field-grid single">
-              <div class="voice-field">
-                <label for="voice-fish-url">服务地址（默认官方，可填自定义反代）</label>
-                <input id="voice-fish-url" type="url" placeholder="https://api.fish.audio">
-              </div>
-            </div>
+            </details>
             <div class="voice-cloud-actions">
               <button type="button" id="voice-fish-save" class="secondary-button">保存配置</button>
               <button type="button" id="voice-fish-test" class="primary-button">保存并试听</button>
@@ -1662,43 +1754,51 @@
                 <button type="button" id="voice-sf-key-clear" class="text-button" hidden>清除</button>
               </div>
             </div>
-            <p class="field-help">国内直连且兼容 OpenAI /audio/speech；可选官方女声，或上传流萤干声自动生成专属音色 URI。</p>
+            <p class="field-help">登录后新建并复制 API 密钥，粘贴到下方即可试听。首次使用可直接选预设音色。</p>
             <div class="voice-field-grid single">
               <div class="voice-field">
-                <label for="voice-sf-key">API Key</label>
+                <div class="voice-key-head"><label for="voice-sf-key">API Key</label><button type="button" class="text-button" data-voice-portal="sf">去获取密钥</button></div>
                 <input id="voice-sf-key" type="password" autocomplete="new-password" placeholder="留空则保留已保存的 API Key">
               </div>
             </div>
-            <div class="voice-field-grid">
-              <div class="voice-field">
-                <label for="voice-sf-url">服务地址（Base URL）</label>
-                <input id="voice-sf-url" type="url" placeholder="https://api.siliconflow.cn/v1">
-              </div>
-              <div class="voice-field">
-                <label for="voice-sf-model">模型 ID</label>
-                <input id="voice-sf-model" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B">
-              </div>
+            <div class="preference-row">
+              <div><label for="voice-sf-ref">使用流萤参考音</label><p>开启后，每次合成会将选中的参考音和对应台词发送给服务商。</p></div>
+              <input id="voice-sf-ref" type="checkbox" role="switch">
             </div>
-            <div class="voice-field-grid single">
-              <div class="voice-field">
-                <label for="voice-sf-voice">音色 ID 或自定义 URI</label>
-                <input id="voice-sf-voice" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B:anna 或 speech:...">
-                <div class="voice-preset-chips">
-                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:anna">anna</button>
-                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:bella">bella</button>
-                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:claire">claire</button>
-                  <button type="button" class="voice-preset-chip" data-sf-model-preset="FunAudioLLM/CosyVoice2-0.5B" data-sf-voice-preset="FunAudioLLM/CosyVoice2-0.5B:diana">diana</button>
+            <div class="voice-preset-chips" id="voice-sf-presets" role="group" aria-label="预设音色">
+              <button type="button" class="voice-preset-chip" data-sf-voice-preset="anna">沉稳女声</button>
+              <button type="button" class="voice-preset-chip" data-sf-voice-preset="claire">温柔女声</button>
+              <button type="button" class="voice-preset-chip" data-sf-voice-preset="diana">欢快女声</button>
+              <button type="button" class="voice-preset-chip" data-sf-voice-preset="bella">激情女声</button>
+              <button type="button" class="voice-preset-chip" data-sf-voice-preset="alex">沉稳男声</button>
+              <span class="voice-pill" id="voice-sf-custom" hidden>自定义音色</span>
+            </div>
+            <details class="voice-more">
+              <summary>更多设置 · 自定义音色、语速、模型和地址</summary>
+              <div class="voice-field-grid">
+                <div class="voice-field">
+                  <label for="voice-sf-url">服务地址（Base URL）</label>
+                  <input id="voice-sf-url" type="url" placeholder="https://api.siliconflow.cn/v1">
+                </div>
+                <div class="voice-field">
+                  <label for="voice-sf-model">模型 ID</label>
+                  <input id="voice-sf-model" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B">
                 </div>
               </div>
-              <div class="voice-field">
-                <label for="voice-sf-speed">语速：<output id="voice-sf-speed-value" for="voice-sf-speed">1.00x</output></label>
-                <input id="voice-sf-speed" class="voice-range-row" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+              <div class="voice-field-grid single">
+                <div class="voice-field">
+                  <label for="voice-sf-voice">音色 ID 或自定义 URI</label>
+                  <input id="voice-sf-voice" type="text" placeholder="FunAudioLLM/CosyVoice2-0.5B:anna 或 speech:...">
+                </div>
+                <div class="voice-field">
+                  <label for="voice-sf-speed">语速：<output id="voice-sf-speed-value" for="voice-sf-speed">1.00x</output></label>
+                  <input id="voice-sf-speed" class="voice-range-row" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+                </div>
               </div>
-            </div>
-
+            </details>
             <details class="provider-drawer">
               <summary class="provider-drawer-summary">
-                <div class="field-heading"><h3>上传本地干声生成专属音色 URI</h3><span class="provider-tag">克隆</span></div>
+                <div class="field-heading"><h3>上传参考音频，创建自己的音色</h3><span class="provider-tag">可选</span></div>
                 <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </summary>
               <div class="provider-drawer-body">
@@ -1734,7 +1834,40 @@
         </div>
       </div>
 
-      <p id="voice-status" class="settings-status" role="status" aria-live="polite"></p>
+
+      <div id="voice-reference" class="voice-group-card" hidden>
+          <div id="voice-cloud-reference" class="voice-group-row" hidden>
+            <p class="voice-group-desc" id="voice-cloud-pack-summary"></p>
+            <button type="button" id="voice-cloud-import" class="secondary-button">导入参考音…</button>
+          </div>
+          <details class="voice-more voice-ref-details" id="voice-reference-fields">
+            <summary>手动选择参考音、填写台词与设置情绪</summary>
+              <div class="voice-field-grid single">
+                <div class="voice-field">
+                  <label for="voice-ref-audio">默认参考音频路径（3~10 秒干净干声）</label>
+                  <div class="voice-path-row">
+                    <input id="voice-ref-audio" type="text" placeholder="例如 D:\GPT-SoVITS\ref\firefly_default.wav">
+                    <button type="button" id="voice-pick-ref-audio" class="secondary-button">浏览…</button>
+                  </div>
+                </div>
+                <div class="voice-field">
+                  <label for="voice-prompt-text">默认参考音频对应的文字内容</label>
+                  <input id="voice-prompt-text" type="text" placeholder="填写参考音频里说的完整台词">
+                </div>
+              </div>
+            <details class="provider-drawer">
+              <summary class="provider-drawer-summary">
+                <div class="field-heading"><h3>按情绪映射参考音频</h3><span id="voice-emotion-count" class="provider-tag">0 项已配</span></div>
+                <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div class="provider-drawer-body">
+                <p class="field-help">日常微笑/陪看使用温柔默认参考音；遇到明确开心、难过、生气、害羞等情绪时自动切换。</p>
+                <div id="voice-emotion-list" class="voice-emotion-list"></div>
+              </div>
+            </details>
+            <div class="voice-cloud-actions"><button type="button" id="voice-save-reference" class="secondary-button">保存参考音设置</button></div>
+          </details>
+      </div>
 
       <div class="preference-row">
         <div><label for="voice-auto-chat">聊天回复自动朗读</label><p>关闭时仍可点击单条消息右上角的「朗读」按钮重听。</p></div>
@@ -1745,8 +1878,19 @@
         <input id="voice-auto-companion" type="checkbox" role="switch">
       </div>
       <div class="preference-row">
+        <div><label for="voice-streaming-sentences">流式分句播报（低延迟）</label><p>按标点边生成边合成，首句更快开口。</p></div>
+        <input id="voice-streaming-sentences" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
         <div><label for="voice-lip-sync">Live2D 口型同步</label><p>根据播放音频实时振幅驱动流萤嘴型张合。</p></div>
         <input id="voice-lip-sync" type="checkbox" role="switch">
+      </div>
+      <div class="preference-row">
+        <div><label for="voice-lip-gain">口型灵敏度</label><p>微调说话时 Live2D 嘴巴张合幅度。</p></div>
+        <div class="size-control">
+          <div class="size-control-head"><output id="voice-lip-gain-value" for="voice-lip-gain">1.35x</output></div>
+          <input id="voice-lip-gain" class="voice-range-row" type="range" min="0.4" max="2.5" step="0.05" value="1.35">
+        </div>
       </div>
       <div class="preference-row">
         <div><label for="voice-volume">播放音量</label><p>仅调整播报音量，不影响口型灵敏度。</p></div>
@@ -1762,21 +1906,9 @@
           <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </summary>
         <div class="provider-drawer-body">
-          <div class="preference-row">
-            <div><label for="voice-streaming-sentences">流式分句播报（低延迟）</label><p>按标点边生成边合成，首句更快开口。</p></div>
-            <input id="voice-streaming-sentences" type="checkbox" role="switch">
-          </div>
-          <div class="preference-row">
-            <div><label for="voice-lip-gain">口型灵敏度</label><p>微调说话时 Live2D 嘴巴张合幅度。</p></div>
-            <div class="size-control">
-              <div class="size-control-head"><output id="voice-lip-gain-value" for="voice-lip-gain">1.35x</output></div>
-              <input id="voice-lip-gain" class="voice-range-row" type="range" min="0.4" max="2.5" step="0.05" value="1.35">
-            </div>
-          </div>
-
           <div id="voice-advanced-local">
             <section class="voice-section-card" aria-labelledby="voice-gs-heading">
-              <h3 id="voice-gs-heading">本地 GPT-SoVITS 连接与默认参考音频</h3>
+              <h3 id="voice-gs-heading">本地 GPT-SoVITS 连接与合成参数</h3>
               <div class="voice-field-grid">
                 <div class="voice-field">
                   <label for="voice-base-url">本地服务地址</label>
@@ -1789,19 +1921,6 @@
                     <option value="cuda">强制 CUDA（NVIDIA 显卡）</option>
                     <option value="cpu">强制 CPU（无独显）</option>
                   </select>
-                </div>
-              </div>
-              <div class="voice-field-grid single">
-                <div class="voice-field">
-                  <label for="voice-ref-audio">默认参考音频路径（3~10 秒干净干声）</label>
-                  <div class="voice-path-row">
-                    <input id="voice-ref-audio" type="text" placeholder="例如 D:\GPT-SoVITS\ref\firefly_default.wav">
-                    <button type="button" id="voice-pick-ref-audio" class="secondary-button">浏览…</button>
-                  </div>
-                </div>
-                <div class="voice-field">
-                  <label for="voice-prompt-text">默认参考音频对应的文字内容</label>
-                  <input id="voice-prompt-text" type="text" placeholder="填写参考音频里说的完整台词">
                 </div>
               </div>
               <div class="voice-field-grid">
@@ -1865,17 +1984,6 @@
                 <button type="button" id="voice-apply-weights" class="secondary-button">立即切换权重</button>
               </div>
             </section>
-
-            <details class="provider-drawer">
-              <summary class="provider-drawer-summary">
-                <div class="field-heading"><h3>按情绪映射参考音频</h3><span id="voice-emotion-count" class="provider-tag">0 项已配</span></div>
-                <svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-              </summary>
-              <div class="provider-drawer-body">
-                <p class="field-help">日常微笑/陪看使用温柔默认参考音；遇到明确开心、难过、生气、害羞等情绪时自动切换。</p>
-                <div id="voice-emotion-list" class="voice-emotion-list"></div>
-              </div>
-            </details>
           </div>
 
           <div class="voice-advanced-footer">
@@ -2038,6 +2146,25 @@
     <button type="button" id="picker-custom" hidden>使用输入的模型 ID</button>
     <footer class="picker-footer"><span id="picker-count"></span><button type="button" id="picker-refresh">刷新列表</button></footer>
   </dialog>
+  <dialog id="editor-compare-dialog" aria-labelledby="compare-title">
+    <header class="editor-bar">
+      <h2 id="compare-title">版本对照</h2>
+      <button id="compare-prev" type="button">上一处</button>
+      <button id="compare-next" type="button">下一处</button>
+      <button id="compare-close" type="button">关闭</button>
+    </header>
+    <div class="compare-heading">
+      <select id="compare-version" aria-label="选择对照版本"></select>
+      <span>当前编辑内容</span>
+    </div>
+    <div id="compare-body" tabindex="0" aria-label="版本差异"></div>
+    <footer class="editor-bar">
+      <span id="compare-status" role="status"></span>
+      <button id="compare-keep" type="button" hidden>保留草稿，更新基准</button>
+      <button id="compare-apply" type="button" disabled>将左侧版本载入编辑器</button>
+    </footer>
+  </dialog>
+
   <dialog id="project-dialog" aria-labelledby="project-dialog-title">
     <form id="project-form" class="project-dialog-form">
       <header class="project-dialog-header">

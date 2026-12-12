@@ -353,8 +353,16 @@ window.workspaceUI = (() => {
       clearTimeout(refreshTimer);
     } else if (dirty || !dirCache.has("")) {
       refreshTree();
+      window.FireflyEditor?.refresh();
     }
     window.FireflyWritingPane?.sync();
+  }
+
+  function edit(path) {
+    window.reviewUI?.close?.();
+    setOpen(true, true);
+    setCreateBar("");
+    window.FireflyEditor?.open(path);
   }
 
   function setCreateBar(kind = "") {
@@ -388,13 +396,14 @@ window.workspaceUI = (() => {
     }
     const kind = createKind;
     const generation = treeRequest;
+    const creatingProject = !chatState?.active_project;
     const call = kind === "folder"
       ? (cb) => review.createFolder(raw, cb)
       : (cb) => review.createFile(raw, cb);
     call(response => {
-      if (generation !== treeRequest) return;
       let data;
       try { data = JSON.parse(response); } catch { data = {ok: false, error: "创建失败。"}; }
+      if (generation !== treeRequest && !(creatingProject && data.project && data.project === chatState?.active_project)) return;
       if (!data.ok) {
         if (status) status.textContent = data.error || "创建失败。";
         return;
@@ -402,6 +411,7 @@ window.workspaceUI = (() => {
       if (status) status.textContent = kind === "folder" ? `已创建文件夹：${data.path}` : `已创建文件：${data.path}`;
       setCreateBar("");
       revealCreated(data.path);
+      if (open && kind === "file" && !/\.docx$/i.test(data.path)) edit(data.path);
     });
   }
 
@@ -413,6 +423,8 @@ window.workspaceUI = (() => {
   }
 
   function loadAcademicTemplates(selected = "basic") {
+    $("project-template-select").replaceChildren();
+    $("project-template-preview").textContent = "";
     bridge?.listAcademicTemplates(raw => {
       try { academicTemplates = JSON.parse(raw) || []; } catch { academicTemplates = []; }
       const select = $("project-template-select");
@@ -421,10 +433,10 @@ window.workspaceUI = (() => {
       academicTemplates.forEach(template => {
         const option = el("option", template.name);
         option.value = template.id;
-        option.title = template.summary + "；引文：" + template.citation_style;
+        option.title = template.summary + (template.citation_style && selected !== "novel" ? "；引文：" + template.citation_style : "");
         select.append(option);
       });
-      select.value = academicTemplates.some(item => item.id === selected) ? selected : "basic";
+      select.value = academicTemplates.some(item => item.id === selected) ? selected : "none";
       renderTemplatePreview(academicTemplates.find(item => item.id === select.value));
     });
   }
@@ -435,12 +447,13 @@ window.workspaceUI = (() => {
     $("project-name-input").value = "";
     $("project-dialog-status").textContent = "";
     const code = chatState?.mode === "code";
-    $("project-dialog-title").textContent = code ? window.FireflyCode.copy.newProject : "新建写作项目";
-    $("project-name-input").placeholder = code ? "例如：my-app 或 cli-tool" : "例如：毕业论文_2026 或 AI综述";
+    const novel = chatState?.writing_track === "novel";
+    $("project-dialog-title").textContent = code ? window.FireflyCode.copy.newProject : novel ? "新建小说项目" : "新建写作项目";
+    $("project-name-input").placeholder = code ? "例如：my-app 或 cli-tool" : novel ? "例如：雾港来信" : "例如：毕业论文_2026 或 AI综述";
     document.querySelector('label[for="project-template-select"]').hidden = code;
     $("project-template-select").hidden = code;
     $("project-template-preview").hidden = code;
-    if (!code) loadAcademicTemplates();
+    if (!code) loadAcademicTemplates(novel ? "novel" : "basic");
     bridge.defaultProjectsParent(parent => {
       $("project-parent-input").value = parent || "";
       if (!dialog.open) dialog.showModal();
@@ -558,7 +571,10 @@ window.workspaceUI = (() => {
           let res;
           try { res = JSON.parse(raw); } catch { res = {ok: false, error: "创建失败"}; }
           if (status) status.textContent = res.ok ? "已创建 outline.md" : (res.error || "创建失败");
-          if (res.ok) revealCreated(res.path || "outline.md");
+          if (res.ok) {
+            revealCreated(res.path || "outline.md");
+            if (open) edit(res.path || "outline.md");
+          }
         });
       };
       const btnImport = el("button", "导入文档", "secondary-button");
@@ -628,6 +644,7 @@ window.workspaceUI = (() => {
       if (badge.className !== className) badge.className = className;
     }
     row.disabled = !entry.supported && !change;
+    if (item.edit) item.edit.hidden = !entry.editable;
   }
 
   function createNode(entry) {
@@ -685,6 +702,15 @@ window.workspaceUI = (() => {
       row.append(exportAction);
     }
     node.append(row);
+    if (entry.kind === "file" && window.FireflyEditor) {
+      item.edit = el("button", "编辑", "explorer-edit");
+      item.edit.type = "button";
+      item.edit.title = `编辑 ${entry.path}`;
+      item.edit.setAttribute("aria-label", item.edit.title);
+      item.edit.onclick = () => edit(entry.path);
+      node.classList.add("explorer-file-row");
+      node.append(item.edit);
+    }
     if (item.children) node.append(item.children);
     nodes.set(entry.path, item);
     return item;
@@ -843,7 +869,8 @@ window.workspaceUI = (() => {
     bridge.openProjectFolder(raw => {
       let res;
       try { res = JSON.parse(raw); } catch { return; }
-      if (res.ok && open) refreshTree();
+      if (res.ok && res.project_id === chatState?.active_project) setOpen(true, true);
+      else if (res.error && $("notice")) $("notice").textContent = res.error;
     });
   }
 
@@ -853,6 +880,7 @@ window.workspaceUI = (() => {
       let res;
       try { res = JSON.parse(raw); } catch { return; }
       if (res.ok && open) refreshTree();
+      else if (res.error && $("explorer-status")) $("explorer-status").textContent = res.error;
     });
   }
 
@@ -861,8 +889,10 @@ window.workspaceUI = (() => {
     const prevActive = chatState?.active_project;
     const prevPath = chatState?.workspace?.path;
     chatState = state;
+    window.FireflyEditor?.context(state);
     if (prevMode !== state?.mode || prevActive !== state?.active_project || prevPath !== state?.workspace?.path) {
       ++treeRequest;
+      setCreateBar("");
       clearTimeout(refreshTimer);
       expandedDirs.clear();
       dirCache.clear();
@@ -883,8 +913,13 @@ window.workspaceUI = (() => {
     }
 
     const project = isProjectMode(state?.mode);
+    const files = $("welcome-project-files");
+    if (files) {
+      files.hidden = !project || !state.active_project;
+      files.title = state.workspace?.path || "";
+    }
     for (const id of ["explorer-import", "explorer-audit", "explorer-export"]) {
-      if ($(id)) $(id).hidden = state?.mode !== "writing";
+      if ($(id)) $(id).hidden = state?.mode !== "writing" || (id === "explorer-audit" && state.writing_track === "novel");
     }
     $("explorer-new-file").title = state?.mode === "code" ? "新建文件" : "新建文档";
     $("explorer-new-file").setAttribute("aria-label", $("explorer-new-file").title);
@@ -915,10 +950,14 @@ window.workspaceUI = (() => {
   function bind(chatBridge, reviewBridge) {
     bridge = chatBridge;
     review = reviewBridge;
+    window.FireflyEditor?.bind(review);
     review?.changed.connect(() => {
       dirty = true;
       clearTimeout(refreshTimer);
-      if (open && isProjectMode(chatState?.mode)) refreshTimer = setTimeout(refreshTree, 250);
+      if (open && isProjectMode(chatState?.mode)) refreshTimer = setTimeout(() => {
+        refreshTree();
+        window.FireflyEditor?.refresh();
+      }, 250);
     });
     review?.auditFinished?.connect(raw => {
       try { auditResult = JSON.parse(raw); } catch { auditResult = {ok: false, error: "体检结果无法读取。", issues: [], summary: {}}; }
@@ -971,6 +1010,10 @@ window.workspaceUI = (() => {
     $("open-project-folder")?.addEventListener("click", openExistingFolder);
     $("welcome-new-folder")?.addEventListener("click", openProjectDialog);
     $("welcome-open-folder")?.addEventListener("click", openExistingFolder);
+    $("welcome-project-files")?.addEventListener("click", () => {
+      window.FireflyEditor?.back();
+      setOpen(true, true);
+    });
 
     $("project-browse")?.addEventListener("click", () => {
       bridge?.pickParentFolder($("project-parent-input").value, picked => {
@@ -985,8 +1028,12 @@ window.workspaceUI = (() => {
       const parent = $("project-parent-input").value.trim();
       const name = $("project-name-input").value.trim();
       const code = chatState?.mode === "code";
-      const template = code ? "none" : $("project-template-select").value || "basic";
+      const template = code ? "none" : $("project-template-select").value;
       const status = $("project-dialog-status");
+      if (!template) {
+        status.textContent = "请等待项目模板加载完成。";
+        return;
+      }
       if (!name) {
         status.textContent = "请输入项目文件夹名称。";
         $("project-name-input").focus();
@@ -1088,5 +1135,5 @@ window.workspaceUI = (() => {
   $("export-open")?.addEventListener("click", () => exportResult && review?.openExportFile(exportResult.host_path));
   $("export-reveal")?.addEventListener("click", () => exportResult && review?.revealExportFile(exportResult.host_path));
 
-  return {bind, context, refresh: refreshTree, openDialog: openProjectDialog, setOpen};
+  return {bind, context, refresh: refreshTree, openDialog: openProjectDialog, setOpen, edit};
 })();

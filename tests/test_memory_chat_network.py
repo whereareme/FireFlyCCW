@@ -129,7 +129,7 @@ def test_trace_keeps_traversal_outside_selected_nodes(network):
 
 
 def test_supersede_bitemporal_history_and_edges(network):
-    old = network.upsert_node("state", "居住地", "北京", valid_from="2020-01-01T00:00:00Z")
+    old = network.upsert_node("core_profile", "居住地", "北京", valid_from="2020-01-01T00:00:00Z")
     other = network.upsert_node("entity", "学校")
     edge = network.upsert_edge(old["id"], other["id"], "靠近")
     new = network.supersede_node(old["id"], summary="上海", valid_from="2021-01-01T00:00:00Z")

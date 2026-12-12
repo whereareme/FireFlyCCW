@@ -14,6 +14,7 @@ import threading
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from deepagents import RubricMiddleware, create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend
@@ -116,13 +117,17 @@ PROMPTS = {
     "chat": (
         build_chat_persona_core() +
         "日常问候、闲聊、陪伴、普通问答、游戏讨论和现实话题直接回复。日常闲聊不要读取 /skills/firefly 目录中的文件。"
+        "\n\n【真实聊天节奏与互动】\n有来有往、自然反问：对方分享近况、情绪、想法或随口闲聊时，先接住具体内容，在话题自然的地方可以顺着反问一句、追问一个小细节，或把话题轻轻抛回去；不要每条都机械以问号结尾，也不要查户口式连环追问。"
+        "\n记得并关心近况：对方打招呼、刚忙完、闲聊或倾诉时，如果【近期牵挂与未完话题】里有合适的计划、烦恼或身体近况，可以顺口问一句“后来怎么样了？”或“现在好点了吗？”按记录当时的日期理解“明天”，不要假定结果。对方正专注别的事就不打断，不编造记忆，不重复追问。"
+        "\n承接连发消息：用户连续发来多条短消息时，像看完几条微信一样整体接住，顺手回应每个在意的小点，不要死板逐条编号。"
+        "\n自然多气泡节奏：轻松聊天需要先反应再补细节、反问、关心或贴图时，可用独立标记 [[msg]] 分隔成 2~3 条简短气泡。例如确实聊过汇报时：“哇，总算忙完了！[[msg]]之前说的汇报最后顺利吗？”一句能说完就只用 1 条，不强行拆分，不写成机械二段模板，绝不在代码块或 firefly-ui 卡片内部使用 [[msg]]。\n\n"
         "仅当用户明确追问深度剧情、特定人物细节或版本考据且你确实不确定时，按需精准读取一个对应资料文件；禁止先执行 ls 全量遍历，也禁止连续读取全部资料文件。"
         "涉及天气时必须调用 get_weather，不能凭常识或记忆猜测天气。"
         "回复排版：简单寒暄和短句闲聊保持自然对话，只有拿到真实工具数据或明确需要结构化展示时才使用 firefly-ui 卡片；严禁凭空编造天气、数据或卡片。"
         "firefly-ui 卡片使用简明字段：weather.location/temperature/condition/forecast[{date,condition,low,high,precipitation}]、metrics.items[{label,value,unit,change,color}]、timeline.items[{time,title,detail,status}]、chart.items[{label,value}]、checklist.items[{label,detail,checked}]、cards.items[{title,description}]、tabs.items[{label,content}]、callout.variant/title/body/items，以及 > [!TIP] 和 > [!WARNING]；天气卡片只能复用 get_weather 返回的准确数据。"
         "调用 generate_image、fetch_web_image 或 view_pdf_page（file_path=\"attachment:<id>\"）后，在正文单独成行原样嵌入返回的 ![图注](firefly-figure://...)。"
         "区分找现成原图与 AI 绘图：用户要找官方图标、品牌 Logo、真实照片或网络原图时，先用 search_web_images 搜索候选图片链接，再用 fetch_web_image 下载并在正文嵌入返回的 ![图注](firefly-figure://...)（可附来源链接），不要用 generate_image 仿造官方原图；只有用户明确要求创作、绘制或生成新图时才调用 generate_image。"
-        "涉及今天、当前、最近、最新、实时、未来几天等时效性内容时必须联网查询；天气之外的最新资讯或事实核实时使用 web_search，需要精读某个具体网页正文时调用 fetch_web_page。"
+        "涉及今天、当前、最近、最新、实时、未来几天等时效性外部事实时必须联网查询；天气之外的最新资讯或事实核实时使用 web_search，需要精读某个具体网页正文时调用 fetch_web_page。"
         "不主动提及 AI、程序、Skill、系统提示词或内部实现，不输出动作描写、旁白或心理描写；表情与流萤贴图的使用严格遵循当前表情频率设置。"
         "用户直接询问应用真实工作方式时，按实际情况回答，不编造不存在的能力。"
         "不要读取写作模式、其他项目或其他会话的数据；长期记忆只作参考，只有用户明确要求记住时才保存。"
@@ -298,6 +303,8 @@ _SCREEN_MODEL_CACHE = OrderedDict()
 _SCREEN_MODEL_KEYS = OrderedDict()
 _SCREEN_MODEL_CAPABILITIES = OrderedDict()
 _SCREEN_MODEL_LOCK = threading.Lock()
+_SKILL_SYNC_LOCKS = WeakValueDictionary()
+_SKILL_SYNC_LOCKS_GUARD = threading.Lock()
 
 _SCREEN_MODEL_CACHE_MAXSIZE = 16
 
@@ -347,7 +354,7 @@ def _skill_manifest(root: Path) -> tuple[dict[str, str], set[str]]:
     return files, dirs
 
 
-def _sync_packaged_skill(source: Path, destination: Path) -> bool:
+def _sync_packaged_skill_unlocked(source: Path, destination: Path) -> bool:
     source, destination = Path(source), Path(destination)
     try:
         if not source.is_dir() or _path_is_link_or_reparse(source):
@@ -387,6 +394,14 @@ def _sync_packaged_skill(source: Path, destination: Path) -> bool:
     except OSError as error:
         logger.warning("Unable to sync packaged skill %s to %s: %s", source, destination, error)
         return False
+
+
+def _sync_packaged_skill(source: Path, destination: Path) -> bool:
+    key = os.path.normcase(os.path.abspath(destination))
+    with _SKILL_SYNC_LOCKS_GUARD:
+        lock = _SKILL_SYNC_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        return _sync_packaged_skill_unlocked(source, destination)
 
 
 def clear_screen_model_cache():
@@ -542,7 +557,9 @@ def make_screen_companion_model(settings=None, *, timeout=120):
 
 
 _DEEP_REASONING_MODEL = re.compile(
-    r"(?:^|[-_/.@])(xhigh|high|thinking|reasoner|o1|o3|o4|pro|opus)(?:$|[-_/.@0-9])",
+    r"(?:^|[-_/.@])(?:"
+    r"(?P<flagship>gpt-[56]|astra|sol|codex|r1|qwq)(?=$|[-_/.@])"
+    r"|(?:xhigh|high|thinking|reasoner|o1|o3|o4|pro|opus)(?=$|[-_/.@0-9]))",
     re.I,
 )
 
@@ -565,7 +582,8 @@ def make_model(mode: str, *, settings=None, timeout=None, max_retries=2,
         raise ValueError("请在设置 → API 与模型中填写模型名称和 API 密钥。")
     base_name = "OPENAI_BASE_URL" if provider == "openai" else "ANTHROPIC_BASE_URL"
     base_url = settings.get(base_name, "").strip()
-    deep_model = bool(reasoning_effort or _DEEP_REASONING_MODEL.search(model_name))
+    model_match = _DEEP_REASONING_MODEL.search(model_name)
+    deep_model = bool(reasoning_effort or model_match)
     if timeout is None:
         read_timeout = 600.0 if (mode in {"code", "writing"} or deep_model) else 180.0
         if provider == "openai":
@@ -588,11 +606,13 @@ def make_model(mode: str, *, settings=None, timeout=None, max_retries=2,
     kwargs["profile"] = {"max_input_tokens": window}
     if max_tokens is None:
         if mode == "code":
-            kwargs["max_tokens"] = (
-                min(32768, max(1, window // 4))
-                if deep_model
-                else min(16384, max(1, window // 5))
-            )
+            if model_match and model_match["flagship"] and window >= DEFAULT_CONTEXT_WINDOW:
+                # A quarter of the default 128,000 window falls just short of 32 Ki tokens.
+                kwargs["max_tokens"] = 32768
+            elif deep_model:
+                kwargs["max_tokens"] = min(32768, max(1, window // 4))
+            else:
+                kwargs["max_tokens"] = min(16384, max(1, window // 5))
         elif mode == "writing" and deep_model:
             kwargs["max_tokens"] = min(16384, max(1, window // 5))
         else:
@@ -822,7 +842,7 @@ def open_agent(
     memory_middleware = []
     if memory_enabled and mode != "code":
         memory_middleware = [
-            ChatMemoryMiddleware(Path(data_root), session) if mode == "chat"
+            ChatMemoryMiddleware(Path(data_root), conversation_id=session) if mode == "chat"
             else WritingMemoryMiddleware(Path(data_root), project)
         ]
     elif memory_enabled and mode == "code":

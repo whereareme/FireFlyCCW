@@ -4,8 +4,12 @@ window.FireflyVoice = (() => {
   let voiceBridge = null;
   let voiceState = null;
   let activeProvider = "local_gptsovits";
-  let clearFishKey = false;
-  let clearSfKey = false;
+  const groupProviders = {local: "local_model", cloud: "cloud_siliconflow"};
+  const panes = {
+    cloud_fish: "fish", cloud_siliconflow: "siliconflow",
+  };
+  const clearKeys = new Set();
+  const sfModel = "FunAudioLLM/CosyVoice2-0.5B";
   let playback = {enabled: false, speaking: false, loading: false, active: false, source_id: "", error: ""};
   let engine = {state: "stopped", managed: false, pid: 0, port: 9880, device: "", message: "语音引擎未启动"};
   let emotionRowsRendered = false;
@@ -76,6 +80,7 @@ window.FireflyVoice = (() => {
       stopBtn.hidden = !playback.active;
       stopBtn.disabled = !playback.active;
     }
+    syncHeroBar();
   }
 
   function createMessageButton(item, mode) {
@@ -107,17 +112,92 @@ window.FireflyVoice = (() => {
   }
 
   function setProviderView(provider) {
-    activeProvider = ["local_gptsovits", "cloud_fish", "cloud_siliconflow"].includes(provider)
-      ? provider
-      : "local_gptsovits";
+    activeProvider = provider;
+    const group = activeProvider.split("_")[0];
+    groupProviders[group] = activeProvider;
+    document.querySelectorAll("[data-voice-group]").forEach(btn => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.voiceGroup === group));
+    });
     document.querySelectorAll("[data-voice-provider]").forEach(btn => {
       btn.setAttribute("aria-pressed", String(btn.dataset.voiceProvider === activeProvider));
     });
-    if ($("voice-pane-local")) $("voice-pane-local").hidden = activeProvider !== "local_gptsovits";
-    if ($("voice-pane-fish")) $("voice-pane-fish").hidden = activeProvider !== "cloud_fish";
-    if ($("voice-pane-siliconflow")) $("voice-pane-siliconflow").hidden = activeProvider !== "cloud_siliconflow";
-    if ($("voice-advanced-local")) $("voice-advanced-local").hidden = activeProvider !== "local_gptsovits";
+    for (const [id, pane] of Object.entries(panes)) {
+      $(`voice-pane-${pane}`).hidden = activeProvider !== id;
+    }
+    $("voice-cloud-options").hidden = group !== "cloud";
+    $("voice-local-library").hidden = group !== "local";
+    const gpt = provider === "local_gptsovits" && Boolean(voiceState.local_model_id || voiceState.engine?.state === "external");
+    $("voice-advanced-local").hidden = !gpt;
+    $("voice-gpt-runtime").hidden = !gpt;
     syncHeroBar();
+  }
+
+  function renderModels(snap, configuredCount) {
+    const models = snap.local_models || {};
+    const current = models[snap.local_model_id];
+    const labels = {gptsovits: "GPT-SoVITS", zipvoice: "ZipVoice", kokoro: "Kokoro", vits: "Piper / VITS", python: "自定义"};
+    const select = $("voice-model-select");
+    const options = Object.entries(models).map(([id, model]) => {
+      const label = model.kind === "python" && model.engine !== "python" ? model.engine : labels[model.kind];
+      return new Option(model.name.includes(label) ? model.name : `${model.name} · ${label}`, id);
+    });
+    if (!current) options.unshift(new Option("请选择模型整合包", ""));
+    select.replaceChildren(...options);
+    select.value = snap.local_model_id || "";
+    const path = $("voice-model-path");
+    path.textContent = current?.root || current?.path || "选择解压后的 TTS 引擎目录，应用会自动识别整合包。";
+    path.title = path.textContent;
+    const gpu = $("voice-gpu-pill");
+    gpu.hidden = !snap.gptsovits_dir_info?.valid;
+    gpu.textContent = snap.gptsovits_dir_info?.has_cuda ? "NVIDIA GPU" : "CPU 模式";
+    const packs = $("voice-pack-select");
+    const manual = current?.use_reference ? "手动设置参考音" : "使用整合包自带音色";
+    packs.replaceChildren(new Option(current ? manual : "请先选择整合包", ""),
+      ...Object.entries(snap.voice_packs || {}).map(([id, pack]) => new Option(pack.name, id)));
+    packs.value = current?.pack_id || "";
+    packs.disabled = !current;
+    $("voice-import-pack").disabled = !current;
+    $("voice-pack-manage").hidden = !current;
+    $("voice-pack-remove").disabled = !current?.pack_id;
+    const summary = $("voice-pack-summary");
+    summary.title = snap.active_voice?.pack_dir || "";
+    summary.textContent = !current ? "每个整合包会记住上次选择的语音包。"
+      : current.use_reference ? (snap.active_voice?.ref_audio_path ? `已设置默认参考音与 ${configuredCount} 组情绪参考音` : "添加语音包，或在下方选择参考音并填写台词。")
+      : current.kind === "python" ? summary.title || "可选择整合包配套的语音资源目录。"
+      : `音色编号 ${current.sid} · 支持导入配套的音色配置包`;
+    $("voice-adapter-ref").checked = Boolean(current?.use_reference);
+    if (!current) return;
+    $("voice-model-name").value = current.name;
+    $("voice-model-speed-field").hidden = current.kind === "gptsovits";
+    $("voice-model-speaker").hidden = current.use_reference || snap.active_voice?.sid != null;
+    $("voice-model-sid").value = current.sid;
+    $("voice-model-speed").value = current.speed;
+    $("voice-adapter-ref-row").hidden = current.kind !== "python" || current.engine !== "python";
+    $("voice-model-hint").textContent = current.adapter ? `加载脚本：${current.adapter}` : "";
+  }
+
+  function syncReference() {
+    const fish = $("voice-fish-ref").checked;
+    const sf = $("voice-sf-ref").checked;
+    $("voice-fish-ref-id").closest(".voice-field").hidden = fish;
+    $("voice-sf-presets").hidden = sf;
+    $("voice-sf-voice").closest(".voice-field").hidden = sf;
+    $("voice-sf-upload-btn").closest("details").hidden = sf;
+    $("voice-cloud-reference").hidden = !activeProvider.startsWith("cloud_");
+    $("voice-reference").hidden = !((activeProvider.startsWith("local_") && $("voice-adapter-ref").checked) ||
+      (activeProvider === "local_gptsovits" && voiceState.engine?.state === "external") ||
+      (activeProvider === "cloud_fish" && fish) || (activeProvider === "cloud_siliconflow" && sf));
+  }
+
+  function syncPreset() {
+    let matched = false;
+    document.querySelectorAll("[data-sf-voice-preset]").forEach(btn => {
+      const active = $("voice-sf-model").value === sfModel &&
+        $("voice-sf-voice").value === `${sfModel}:${btn.dataset.sfVoicePreset}`;
+      btn.setAttribute("aria-pressed", String(active));
+      matched ||= active;
+    });
+    $("voice-sf-custom").hidden = matched;
   }
 
   function syncHeroBar() {
@@ -134,18 +214,23 @@ window.FireflyVoice = (() => {
       } else if (activeProvider === "local_gptsovits") {
         heroPill.textContent = localReady ? "已就绪" : st === "starting" ? "启动中" : "已开启";
         heroPill.dataset.tone = localReady ? "ok" : "warn";
-      } else if (activeProvider === "cloud_fish") {
-        const ok = Boolean(voiceState?.cloud?.fish_audio?.has_key && voiceState?.cloud?.fish_audio?.reference_id);
-        heroPill.textContent = ok ? "Fish Audio" : "待配置";
-        heroPill.dataset.tone = ok ? "ok" : "warn";
       } else {
-        const ok = Boolean(voiceState?.cloud?.siliconflow?.has_key && voiceState?.cloud?.siliconflow?.voice);
-        heroPill.textContent = ok ? "硅基流动" : "待配置";
+        const ok = voiceState?.configured;
+        heroPill.textContent = ok ? "已开启" : "待配置";
         heroPill.dataset.tone = ok ? "ok" : "warn";
       }
     }
     if (heroBtn) {
-      if (activeProvider === "local_gptsovits" && !localReady) {
+      if (playback.loading && playback.source_id?.startsWith("test:")) {
+        heroBtn.textContent = "准备中…";
+        heroBtn.disabled = true;
+      } else if (activeProvider.startsWith("local_") && !voiceState?.local_model_id && voiceState?.engine?.state !== "external") {
+        heroBtn.textContent = "试听声音";
+        heroBtn.disabled = true;
+      } else if (activeProvider === "local_model") {
+        heroBtn.textContent = "加载并试听";
+        heroBtn.disabled = !voiceState?.local_model_id;
+      } else if (activeProvider === "local_gptsovits" && !localReady) {
         heroBtn.textContent = st === "starting" ? "启动中…" : "启动并试听";
         heroBtn.disabled = st === "starting";
       } else {
@@ -164,6 +249,9 @@ window.FireflyVoice = (() => {
       badge.textContent = pendingClear ? "保存后将清除" : configured ? "已保存密钥" : "未配置密钥";
     }
     if (clearBtn) clearBtn.hidden = !hasKey || pendingClear;
+    const input = $(badgeId.replace("-badge", ""));
+    if (input) input.placeholder = configured ? "留空保留原密钥" :
+      "粘贴从服务商复制的 API Key";
   }
 
   function renderEngineState(nextEngine) {
@@ -174,8 +262,6 @@ window.FireflyVoice = (() => {
     const text = $("voice-engine-text");
     const startBtn = $("voice-engine-start");
     const stopBtn = $("voice-engine-stop");
-    const step2 = $("voice-step-engine");
-    const step3 = $("voice-step-test");
 
     const st = engine.state || "stopped";
     const ready = st === "running" || st === "external";
@@ -189,10 +275,6 @@ window.FireflyVoice = (() => {
     if (stopBtn) {
       stopBtn.hidden = !engine.managed || st === "stopped";
       stopBtn.disabled = !engine.managed;
-    }
-    if (step2) {
-      const hasDir = Boolean(voiceState?.gptsovits_dir_info?.valid || voiceState?.gptsovits?.gptsovits_dir);
-      step2.dataset.done = (ready || hasDir) ? "true" : "false";
     }
     syncHeroBar();
   }
@@ -301,23 +383,22 @@ window.FireflyVoice = (() => {
     if ($("voice-speed") && $("voice-speed-value")) {
       $("voice-speed-value").textContent = `${Number($("voice-speed").value).toFixed(2)}x`;
     }
-    if ($("voice-fish-speed") && $("voice-fish-speed-value")) {
-      $("voice-fish-speed-value").textContent = `${Number($("voice-fish-speed").value).toFixed(2)}x`;
-    }
-    if ($("voice-sf-speed") && $("voice-sf-speed-value")) {
-      $("voice-sf-speed-value").textContent = `${Number($("voice-sf-speed").value).toFixed(2)}x`;
+    for (const key of ["fish", "sf", "model"]) {
+      $(`voice-${key}-speed-value`).textContent = `${Number($(`voice-${key}-speed`).value).toFixed(2)}x`;
     }
   }
 
-  function saveAll(statusText = "") {
+  function resetKeys() {
+    clearKeys.clear();
+    for (const key of ["fish", "sf"]) $(`voice-${key}-key`).value = "";
+  }
+
+  function saveAll(statusText = "", payload = collectPayload()) {
     if (!voiceBridge?.save) return;
-    voiceBridge.save(JSON.stringify(collectPayload()), raw => {
+    voiceBridge.save(JSON.stringify(payload), raw => {
       const res = parseJson(raw, {ok: false, error: "保存失败。"});
       if (res?.ok) {
-        clearFishKey = false;
-        clearSfKey = false;
-        if ($("voice-fish-key")) $("voice-fish-key").value = "";
-        if ($("voice-sf-key")) $("voice-sf-key").value = "";
+        resetKeys();
         if (res.settings) renderForm(res.settings);
         if (statusText) setStatus(statusText, "success");
       } else {
@@ -339,75 +420,30 @@ window.FireflyVoice = (() => {
     const cloud = snap.cloud || {};
     const fish = cloud.fish_audio || {};
     const sf = cloud.siliconflow || {};
-    const emotionRefs = gs.emotion_refs || {};
+    const voice = snap.active_voice || gs;
+    const emotionRefs = voice.emotion_refs || {};
     const configuredCount = (snap.emotion_slots || []).filter(slot => Boolean(emotionRefs[slot.key]?.ref_audio_path)).length;
+    renderModels(snap, configuredCount);
+    for (const [key, config] of Object.entries({fish, sf})) {
+      $(`voice-${key}-ref`).checked = Boolean(config.use_reference);
+      renderKeyBadge(`voice-${key}-key-badge`, `voice-${key}-key-clear`, Boolean(config.has_key), clearKeys.has(key));
+    }
 
-    // Local Step 1 & Step 2 summaries
-    const step1 = $("voice-step-pack");
-    const packPill = $("voice-pack-pill");
-    const packMeta = $("voice-pack-summary");
-    const packBtn = $("voice-import-pack");
-    const hasLocalRef = Boolean(gs.ref_audio_path);
-    if (step1) step1.dataset.done = hasLocalRef ? "true" : "false";
-    if (packPill) {
-      packPill.dataset.tone = hasLocalRef ? "ok" : "";
-      packPill.textContent = gs.pack_name || (hasLocalRef ? "已配置" : "未导入");
-    }
-    if (packMeta) {
-      if (hasLocalRef) {
-        packMeta.textContent = `已加载默认参考音与 ${configuredCount} 组情绪干声`;
-      } else {
-        packMeta.textContent = "选择含 voice-pack.json 的语音包文件夹，一键导入模型权重与情绪参考音。";
-      }
-    }
-    if (packBtn) packBtn.textContent = hasLocalRef ? "更换语音包…" : "导入语音包…";
-
-    const dirMetaWrap = $("voice-dir-meta");
-    const dirMeta = $("voice-dir-summary");
-    const dirHint = $("voice-dir-hint");
-    const gpuPill = $("voice-gpu-pill");
-    const dirBtn = $("voice-pick-gptsovits-dir");
-    const dirInfo = snap.gptsovits_dir_info || {};
-    if (dirInfo.valid) {
-      if (dirMetaWrap) dirMetaWrap.hidden = false;
-      if (dirMeta) {
-        dirMeta.textContent = dirInfo.root;
-        dirMeta.title = dirInfo.root;
-      }
-      if (dirHint) dirHint.hidden = true;
-      if (gpuPill) {
-        gpuPill.hidden = false;
-        gpuPill.dataset.tone = dirInfo.has_cuda ? "ok" : "warn";
-        gpuPill.textContent = dirInfo.has_cuda ? "NVIDIA GPU" : "CPU 模式";
-      }
-      if (dirBtn) dirBtn.textContent = "更换目录…";
-    } else {
-      if (dirMetaWrap) dirMetaWrap.hidden = true;
-      if (gpuPill) gpuPill.hidden = true;
-      if (dirHint) {
-        dirHint.hidden = false;
-        dirHint.textContent = gs.gptsovits_dir
-          ? (dirInfo.error || gs.gptsovits_dir)
-          : (snap.engine?.state === "external"
-            ? "已检测到外部运行的 9880 服务；如需随应用自动启停，可选定整合包目录。"
-            : "选择解压后的 GPT-SoVITS 根目录，由应用后台静默启停。");
-      }
-      if (dirBtn) dirBtn.textContent = "选择目录…";
-    }
+    syncReference();
+    $("voice-cloud-pack-summary").textContent = gs.pack_name || (gs.ref_audio_path ? "已配置参考音" : "请选择参考音");
 
     // Fish Audio fields
     if ($("voice-fish-url")) $("voice-fish-url").value = fish.base_url || "https://api.fish.audio";
     if ($("voice-fish-ref-id")) $("voice-fish-ref-id").value = fish.reference_id || "";
-    if ($("voice-fish-model")) $("voice-fish-model").value = fish.model || "s1";
+    if ($("voice-fish-model")) $("voice-fish-model").value = fish.model || "s3-pro-free";
     if ($("voice-fish-speed")) $("voice-fish-speed").value = String(fish.speed ?? 1.0);
-    renderKeyBadge("voice-fish-key-badge", "voice-fish-key-clear", Boolean(fish.has_key), clearFishKey);
 
     // SiliconFlow fields
     if ($("voice-sf-url")) $("voice-sf-url").value = sf.base_url || "https://api.siliconflow.cn/v1";
     if ($("voice-sf-model")) $("voice-sf-model").value = sf.model || "FunAudioLLM/CosyVoice2-0.5B";
     if ($("voice-sf-voice")) $("voice-sf-voice").value = sf.voice || "FunAudioLLM/CosyVoice2-0.5B:anna";
     if ($("voice-sf-speed")) $("voice-sf-speed").value = String(sf.speed ?? 1.0);
-    renderKeyBadge("voice-sf-key-badge", "voice-sf-key-clear", Boolean(sf.has_key), clearSfKey);
+    syncPreset();
 
     // Main switches & controls
     if ($("voice-enabled")) $("voice-enabled").checked = Boolean(snap.enabled);
@@ -422,8 +458,8 @@ window.FireflyVoice = (() => {
     // Local advanced fields
     if ($("voice-base-url")) $("voice-base-url").value = gs.base_url || "http://127.0.0.1:9880";
     if ($("voice-device")) $("voice-device").value = gs.device || "auto";
-    if ($("voice-ref-audio")) $("voice-ref-audio").value = gs.ref_audio_path || "";
-    if ($("voice-prompt-text")) $("voice-prompt-text").value = gs.prompt_text || "";
+    if ($("voice-ref-audio")) $("voice-ref-audio").value = voice.ref_audio_path || "";
+    if ($("voice-prompt-text")) $("voice-prompt-text").value = voice.prompt_text || "";
     if ($("voice-prompt-lang")) $("voice-prompt-lang").value = gs.prompt_lang || "zh";
     if ($("voice-text-lang")) $("voice-text-lang").value = gs.text_lang || "zh";
     if ($("voice-split-method")) $("voice-split-method").value = gs.text_split_method || "cut5";
@@ -443,7 +479,6 @@ window.FireflyVoice = (() => {
     if ($("voice-emotion-count")) $("voice-emotion-count").textContent = `${configuredCount} 项已配`;
     syncRangeLabels();
     renderEngineState(snap.engine || engine);
-    window.FireflySelect?.syncAll?.($("voice-settings"));
   }
 
   function collectPayload() {
@@ -454,9 +489,8 @@ window.FireflyVoice = (() => {
         prompt_text: $(`voice-emo-prompt-${slot.key}`)?.value.trim() || "",
       };
     }
-    const fishKey = $("voice-fish-key")?.value.trim() || "";
-    const sfKey = $("voice-sf-key")?.value.trim() || "";
-    return {
+    const keyFields = key => ({use_reference: $(`voice-${key}-ref`).checked, api_key: $(`voice-${key}-key`).value.trim(), clear_key: clearKeys.has(key)});
+    const payload = {
       provider: activeProvider,
       enabled: Boolean($("voice-enabled")?.checked),
       auto_play_chat: Boolean($("voice-auto-chat")?.checked),
@@ -465,39 +499,56 @@ window.FireflyVoice = (() => {
       lip_sync_enabled: Boolean($("voice-lip-sync")?.checked),
       volume: Number($("voice-volume")?.value ?? 0.85),
       lip_sync_gain: Number($("voice-lip-gain")?.value ?? 1.35),
-      gptsovits: {
+    };
+    if (activeProvider.startsWith("local_") && voiceState?.local_model_id) {
+      payload.model_edit = {name: $("voice-model-name").value.trim()};
+      if (activeProvider === "local_model") {
+        payload.model_edit.speed = Number($("voice-model-speed").value);
+        if (!$("voice-model-speaker").hidden) payload.model_edit.sid = Number($("voice-model-sid").value);
+        if (!$("voice-adapter-ref-row").hidden) payload.model_edit.use_reference = $("voice-adapter-ref").checked;
+      }
+    }
+    if (activeProvider === "local_gptsovits") {
+      payload.gptsovits = {
         base_url: $("voice-base-url")?.value.trim() || "http://127.0.0.1:9880",
         auto_start_server: Boolean($("voice-auto-start")?.checked),
         device: $("voice-device")?.value || "auto",
-        ref_audio_path: $("voice-ref-audio")?.value.trim() || "",
-        prompt_text: $("voice-prompt-text")?.value.trim() || "",
-        prompt_lang: $("voice-prompt-lang")?.value || "zh",
         text_lang: $("voice-text-lang")?.value || "zh",
         text_split_method: $("voice-split-method")?.value || "cut5",
         speed_factor: Number($("voice-speed")?.value ?? 1.0),
-        gpt_weights_path: $("voice-gpt-weights")?.value.trim() || "",
-        sovits_weights_path: $("voice-sovits-weights")?.value.trim() || "",
+      };
+    } else if (activeProvider === "cloud_fish") {
+      payload.cloud = {fish_audio: {
+        base_url: $("voice-fish-url").value.trim(),
+        reference_id: $("voice-fish-ref-id").value.trim(),
+        model: $("voice-fish-model").value,
+        speed: Number($("voice-fish-speed").value),
+        ...keyFields("fish"),
+      }};
+    } else if (activeProvider === "cloud_siliconflow") {
+      payload.cloud = {siliconflow: {
+        base_url: $("voice-sf-url").value.trim(),
+        model: $("voice-sf-model").value.trim() || sfModel,
+        voice: $("voice-sf-voice").value.trim(),
+        speed: Number($("voice-sf-speed").value),
+        ...keyFields("sf"),
+      }};
+    }
+    if (!$("voice-reference").hidden) {
+      const voice = {
+        ref_audio_path: $("voice-ref-audio").value.trim(),
+        prompt_text: $("voice-prompt-text").value.trim(),
         emotion_refs: emotionRefs,
-      },
-      cloud: {
-        fish_audio: {
-          base_url: $("voice-fish-url")?.value.trim() || "https://api.fish.audio",
-          reference_id: $("voice-fish-ref-id")?.value.trim() || "",
-          model: $("voice-fish-model")?.value || "s1",
-          speed: Number($("voice-fish-speed")?.value ?? 1.0),
-          clear_key: clearFishKey,
-          ...(fishKey ? {api_key: fishKey} : {}),
-        },
-        siliconflow: {
-          base_url: $("voice-sf-url")?.value.trim() || "https://api.siliconflow.cn/v1",
-          model: $("voice-sf-model")?.value.trim() || "FunAudioLLM/CosyVoice2-0.5B",
-          voice: $("voice-sf-voice")?.value.trim() || "",
-          speed: Number($("voice-sf-speed")?.value ?? 1.0),
-          clear_key: clearSfKey,
-          ...(sfKey ? {api_key: sfKey} : {}),
-        },
-      },
-    };
+      };
+      if (activeProvider === "local_gptsovits") {
+        voice.prompt_lang = $("voice-prompt-lang").value;
+        voice.gpt_weights_path = $("voice-gpt-weights").value.trim();
+        voice.sovits_weights_path = $("voice-sovits-weights").value.trim();
+      }
+      if (activeProvider.startsWith("local_") && voiceState.local_model_id) payload.voice_edit = voice;
+      else payload.gptsovits = {...payload.gptsovits, ...voice};
+    }
+    return payload;
   }
 
   function runTestSpeak(mood = "") {
@@ -510,19 +561,16 @@ window.FireflyVoice = (() => {
     });
   }
 
-  function runStartAndTest(enableVoice = true) {
+  function runStartAndTest() {
     if (!voiceBridge?.startAndTest) return;
     const text = $("voice-test-text")?.value.trim() || "";
-    setStatus(activeProvider === "local_gptsovits" ? "正在准备本地语音引擎并试听…" : "正在请求云端 TTS 合成试听…");
+    setStatus("正在准备试听…");
     voiceBridge.startAndTest(
-      JSON.stringify({settings: collectPayload(), text, mood: "", enable_voice: enableVoice}),
+      JSON.stringify({settings: collectPayload(), text, mood: ""}),
       raw => {
         const res = parseJson(raw, {ok: false, message: "试听启动失败。"});
         if (res?.status) renderEngineState(res.status);
-        clearFishKey = false;
-        clearSfKey = false;
-        if ($("voice-fish-key")) $("voice-fish-key").value = "";
-        if ($("voice-sf-key")) $("voice-sf-key").value = "";
+        if (res?.ok) resetKeys();
         setStatus(res?.message || "", res?.ok ? "" : "error");
       },
     );
@@ -534,12 +582,61 @@ window.FireflyVoice = (() => {
     if (!panel) return;
     bound = true;
 
-    // 3-provider tab switcher
-    document.querySelectorAll("[data-voice-provider]").forEach(btn => {
+    document.querySelectorAll("[data-voice-group], [data-voice-provider]").forEach(btn => {
       btn.addEventListener("click", () => {
-        setProviderView(btn.dataset.voiceProvider);
+        const provider = btn.dataset.voiceProvider || groupProviders[btn.dataset.voiceGroup];
+        if (provider === activeProvider) return;
+        setStatus("");
+        saveAll("", {provider});
+      });
+    });
+    document.querySelectorAll("[data-add-model]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const custom = btn.hasAttribute("data-custom");
+        voiceBridge.importLocalModel(btn.dataset.addModel, custom, $("voice-model-python").checked, raw => {
+          const res = parseJson(raw);
+          if (res?.cancelled) return;
+          if (!res?.ok) return setStatus(res?.error || "添加模型失败。", "error");
+          renderForm(res.settings);
+          $("voice-model-custom").open = false;
+          setStatus("已选中整合包，请选择配套语音包或直接试听。", "success");
+        });
+      });
+    });
+    $("voice-model-select").addEventListener("change", event => {
+      saveAll("已切换整合包。", {local_model_id: event.target.value});
+    });
+    $("voice-pack-select").addEventListener("change", event => {
+      saveAll("已切换语音包。", {voice_pack_id: event.target.value});
+    });
+    $("voice-pack-remove").addEventListener("click", () => {
+      const key = voiceState.local_models[voiceState.local_model_id].pack_id;
+      voiceBridge.removeVoicePack(key, raw => {
+        const res = parseJson(raw);
+        if (!res?.ok) return setStatus(res?.error || "移除失败。", "error");
+        renderForm(res.settings);
+        setStatus("已移除语音包记录，磁盘文件仍保留。", "success");
+      });
+    });
+    $("voice-model-remove").addEventListener("click", () => {
+      voiceBridge.removeLocalModel(voiceState.local_model_id, raw => {
+        const res = parseJson(raw);
+        if (!res?.ok) return setStatus(res?.error || "移除失败。", "error");
+        renderForm(res.settings);
+        setStatus("已从列表移除，磁盘文件仍保留。", "success");
+      });
+    });
+    for (const key of ["fish", "sf", "adapter"]) {
+      $(`voice-${key}-ref`).addEventListener("change", () => {
+        syncReference();
         saveAll("");
       });
+    }
+    $("voice-save-reference").addEventListener("click", () => saveAll("参考音设置已保存。"));
+    document.querySelectorAll("[data-voice-portal]").forEach(btn => {
+      btn.addEventListener("click", () => voiceBridge?.openVoicePortal?.(btn.dataset.voicePortal, ok => {
+        if (!ok) setStatus("无法打开系统浏览器，请检查默认浏览器设置。", "error");
+      }));
     });
 
     // Instant-save switches & sliders
@@ -550,16 +647,18 @@ window.FireflyVoice = (() => {
       "voice-lip-sync",
       "voice-auto-start",
       "voice-streaming-sentences",
+      "voice-model-name",
+      "voice-model-sid",
     ]) {
       $(id)?.addEventListener("change", () => saveAll(""));
     }
-    for (const id of ["voice-volume", "voice-lip-gain", "voice-speed", "voice-fish-speed", "voice-sf-speed"]) {
+    for (const id of ["voice-volume", "voice-lip-gain", "voice-speed", "voice-fish-speed", "voice-sf-speed", "voice-model-speed"]) {
       $(id)?.addEventListener("input", syncRangeLabels);
       $(id)?.addEventListener("change", () => saveAll(""));
     }
 
-    // Local GPT-SoVITS 3-step controls
-    $("voice-import-pack")?.addEventListener("click", () => {
+    // Shared references and GPT-SoVITS controls
+    function importPack() {
       if (!voiceBridge?.importVoicePack) return;
       voiceBridge.importVoicePack(raw => {
         const res = parseJson(raw, {ok: false, error: "导入语音包失败。"});
@@ -571,22 +670,9 @@ window.FireflyVoice = (() => {
           setStatus(res?.error || "导入语音包失败。", "error");
         }
       });
-    });
-
-    $("voice-pick-gptsovits-dir")?.addEventListener("click", () => {
-      if (!voiceBridge?.pickGptsovitsDir) return;
-      const cur = voiceState?.gptsovits?.gptsovits_dir || "";
-      voiceBridge.pickGptsovitsDir(cur, raw => {
-        const res = parseJson(raw, {ok: false, error: "无法识别目录。"});
-        if (res?.cancelled) return;
-        if (res?.ok) {
-          if (res.settings) renderForm(res.settings);
-          setStatus(res.message || "已绑定 GPT-SoVITS 目录。", "success");
-        } else {
-          setStatus(res?.error || "所选目录无效。", "error");
-        }
-      });
-    });
+    }
+    $("voice-import-pack").addEventListener("click", importPack);
+    $("voice-cloud-import").addEventListener("click", importPack);
 
     $("voice-engine-start")?.addEventListener("click", () => {
       if (!voiceBridge?.startEngine) return;
@@ -609,54 +695,44 @@ window.FireflyVoice = (() => {
 
     $("voice-engine-log")?.addEventListener("click", () => voiceBridge?.openEngineLog?.(() => {}));
 
-    $("voice-start-and-test")?.addEventListener("click", () => runStartAndTest(true));
-    $("voice-fish-test")?.addEventListener("click", () => runStartAndTest(true));
-    $("voice-sf-test")?.addEventListener("click", () => runStartAndTest(true));
+    for (const id of ["voice-start-and-test", "voice-fish-test", "voice-sf-test"]) {
+      $(id).addEventListener("click", runStartAndTest);
+    }
 
     for (const id of ["voice-stop-test", "voice-fish-stop", "voice-sf-stop"]) {
       $(id)?.addEventListener("click", () => voiceBridge?.stop?.(() => setStatus("已停止播放。")));
     }
 
-    // Cloud save & clear key buttons
     $("voice-fish-save")?.addEventListener("click", () => saveAll("Fish Audio 设置已保存。"));
     $("voice-sf-save")?.addEventListener("click", () => saveAll("硅基流动语音设置已保存。"));
 
-    $("voice-fish-key-clear")?.addEventListener("click", () => {
-      clearFishKey = true;
-      if ($("voice-fish-key")) $("voice-fish-key").value = "";
-      renderKeyBadge("voice-fish-key-badge", "voice-fish-key-clear", true, true);
-      setStatus("点击保存后将清除已保存的 Fish Audio API Key。");
-    });
-    $("voice-fish-key")?.addEventListener("input", () => {
-      if ($("voice-fish-key").value.trim()) {
-        clearFishKey = false;
-        renderKeyBadge("voice-fish-key-badge", "voice-fish-key-clear", Boolean(voiceState?.cloud?.fish_audio?.has_key), false);
-      }
-    });
-
-    $("voice-sf-key-clear")?.addEventListener("click", () => {
-      clearSfKey = true;
-      if ($("voice-sf-key")) $("voice-sf-key").value = "";
-      renderKeyBadge("voice-sf-key-badge", "voice-sf-key-clear", true, true);
-      setStatus("点击保存后将清除已保存的硅基流动 API Key。");
-    });
-    $("voice-sf-key")?.addEventListener("input", () => {
-      if ($("voice-sf-key").value.trim()) {
-        clearSfKey = false;
-        renderKeyBadge("voice-sf-key-badge", "voice-sf-key-clear", Boolean(voiceState?.cloud?.siliconflow?.has_key), false);
-      }
-    });
+    for (const key of ["fish", "sf"]) {
+      const id = `voice-${key}-key`;
+      $(`${id}-clear`).addEventListener("click", () => {
+        clearKeys.add(key);
+        $(id).value = "";
+        renderKeyBadge(`${id}-badge`, `${id}-clear`, true, true);
+        setStatus("点击保存后将清除已保存的密钥。");
+      });
+      $(id).addEventListener("input", () => {
+        if ($(id).value.trim() && clearKeys.delete(key)) {
+          renderKeyBadge(`${id}-badge`, `${id}-clear`, true, false);
+          setStatus("");
+        }
+      });
+    }
 
     // SiliconFlow preset voice chips
     document.querySelectorAll("[data-sf-voice-preset]").forEach(btn => {
       btn.addEventListener("click", () => {
-        if ($("voice-sf-voice")) $("voice-sf-voice").value = btn.dataset.sfVoicePreset || "";
-        if ($("voice-sf-model") && btn.dataset.sfModelPreset) {
-          $("voice-sf-model").value = btn.dataset.sfModelPreset;
-        }
-        setStatus("已填入预设音色，点击「试听并开启」或「保存配置」生效。");
+        $("voice-sf-voice").value = `${sfModel}:${btn.dataset.sfVoicePreset}`;
+        $("voice-sf-model").value = sfModel;
+        syncPreset();
+        setStatus("已选中预设音色，点击「保存并试听」试听。");
       });
     });
+    $("voice-sf-voice").addEventListener("input", syncPreset);
+    $("voice-sf-model").addEventListener("input", syncPreset);
 
     // SiliconFlow one-click reference audio upload -> custom voice URI
     $("voice-sf-upload-pick")?.addEventListener("click", () => pickIntoInput("audio", $("voice-sf-upload-audio")));
@@ -721,6 +797,9 @@ window.FireflyVoice = (() => {
         setStatus(next.message, next.state === "error" ? "error" : next.state === "running" ? "success" : "");
       }
     });
+    voiceBridge.previewProgress?.connect(message => {
+      if (activeProvider === "local_model" && playback.loading) setStatus(message);
+    });
     voiceBridge.testCompleted?.connect(raw => {
       const res = parseJson(raw, {ok: false, message: "试听失败。"});
       setStatus(res?.message || "", res?.ok ? "success" : "error");
@@ -742,8 +821,7 @@ window.FireflyVoice = (() => {
   }
 
   function openSettings() {
-    clearFishKey = false;
-    clearSfKey = false;
+    resetKeys();
     setStatus("");
     voiceBridge?.snapshot?.(raw => {
       const snap = parseJson(raw, null);

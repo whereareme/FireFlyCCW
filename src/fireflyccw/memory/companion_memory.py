@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
+import sqlite3
 import time
+import unicodedata
 from contextlib import closing
 from pathlib import Path
 
 from fireflyccw.thinking import split_thinking
 
 from .chat_network import ChatMemoryNetwork
-from .extractors import parse_json_object
+from .core import fingerprint, transaction
+from .extraction_events import (
+    auto_memory_setting, chat_input_hash, claim_extraction, complete_extraction_in_transaction,
+    ensure_extraction_events, fail_extraction,
+)
+from .extractors import _records, parse_json_object
 from .middleware import message_text
 
 logger = logging.getLogger(__name__)
@@ -21,6 +27,8 @@ logger = logging.getLogger(__name__)
 COMPANION_MEMORY_MODES = ("off", "replies_only", "replies_and_habits")
 DEFAULT_COMPANION_MEMORY_MODE = "replies_and_habits"
 COMPANION_CONVERSATION_ID = "desktop-companion"
+COMPANION_REPLY_VERSION = "companion-reply-v1"
+COMPANION_OBSERVATION_VERSION = "companion-observation-v1"
 
 _DEFAULT_PRIVACY_KEYWORDS = (
     "password", "1password", "bitwarden", "keepass", "lastpass", "keychain", "vault",
@@ -58,7 +66,8 @@ MEMORY_SENSITIVE_KEYWORDS = tuple(dict.fromkeys(_DEFAULT_PRIVACY_KEYWORDS + (
     "请假", "简历", "合同", "工资", "薪酬", "社保", "医保", "医院", "病历", "体检",
     "门诊", "处方", "身份证", "护照", "驾驶证", "银行卡", "信用卡", "账单", "发票",
     "转账", "余额", "验证码", "登录", "注册", "证券", "券商", "税务", "政务", "保密",
-    "机密", "内部资料", ".env", "secret", "token", "api_key", "apikey", "private key",
+    "机密", "内部资料", "令牌", "私钥", "口令", ".env", "secret", "token", "api_key", "apikey",
+    "api key", "api-key", "private key", "passwd",
     "id_rsa", "mail.google", "outlook.live", "mail.qq", "mail.163", "webmail", "banking",
     "alipay", "wechatpay",
 )))
@@ -73,12 +82,12 @@ explicit/inferred；edges 使用 source_label、target_label、relation。"""
 
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----", re.I)
 _SECRET_TOKEN_RES = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}\b"),
-    re.compile(r"\bAIza[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}\b"),
-    re.compile(r"\bBearer\s+\S+", re.I),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}", re.I | re.ASCII),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{8,}", re.ASCII),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}", re.ASCII),
+    re.compile(r"\bAIza[A-Za-z0-9_-]{10,}", re.ASCII),
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{12,}", re.ASCII),
+    re.compile(r"\bBearer\s+\S+", re.I | re.ASCII),
 )
 _CREDENTIAL_RE = re.compile(
     r"(?:password|passwd|secret|token|api_key|apikey|验证码|密码)\s*[:=：]\s*\S+",
@@ -91,16 +100,10 @@ _CHINESE_ID_RE = re.compile(
 _MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _BANK_CARD_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){15,18}(?!\d)")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b")
-_LOCAL_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s]+|/(?:Users|home)/[^\s]+)")
-_AUTH_URL_RE = re.compile(
-    r"https?://[^\s]+[?&](?:token|key|api_key|auth|secret|sig|session|password)=",
-    re.I,
-)
-_URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
-_FILE_RE = re.compile(
-    r"(?<![\w])(?:[\w .()\\/-]+)\.(?:docx?|xlsx?|pptx?|pdf|env|pem|key)\b",
-    re.I,
-)
+# Reject paths and filenames before truncating a topic, quote or model-generated field.
+# A Chinese character following an extension is not a regex word boundary.
+_PATH_OR_URL_RE = re.compile(r"\\|/\S|www\.", re.I)
+_FILE_RE = re.compile(r"\.(?:[a-z][a-z0-9_-]*|7z|3gp|3ds)|\b(?:Dockerfile|Makefile)\b", re.I | re.ASCII)
 
 
 def _process_basename(process_name: str) -> str:
@@ -145,12 +148,13 @@ def is_memory_sensitive_context(
 def contains_sensitive_text(text: str) -> bool:
     if not isinstance(text, str) or not text:
         return False
+    text = unicodedata.normalize("NFKC", text)
     if _PRIVATE_KEY_RE.search(text) or _CREDENTIAL_RE.search(text):
         return True
     if any(pattern.search(text) for pattern in _SECRET_TOKEN_RES):
         return True
     if any(pattern.search(text) for pattern in (
-        _CHINESE_ID_RE, _MOBILE_RE, _BANK_CARD_RE, _EMAIL_RE, _LOCAL_PATH_RE, _AUTH_URL_RE,
+        _CHINESE_ID_RE, _MOBILE_RE, _BANK_CARD_RE, _EMAIL_RE, _PATH_OR_URL_RE, _FILE_RE,
     )):
         return True
     lowered = text.casefold()
@@ -164,9 +168,7 @@ def sanitize_topic_for_memory(topic: str, extra_keywords: str = "") -> str:
         return ""
     if is_memory_sensitive_context(topic=topic, extra_keywords=extra_keywords):
         return ""
-    value = _URL_RE.sub("", topic)
-    value = _FILE_RE.sub("", value)
-    value = re.sub(r"\s+", " ", value).strip()[:32].strip()
+    value = " ".join(topic.split())[:32].strip()
     if not value or contains_sensitive_text(value):
         return ""
     if is_memory_sensitive_context(topic=value, extra_keywords=extra_keywords):
@@ -191,13 +193,16 @@ def _model_json(model, payload: dict) -> dict:
         except Exception:
             text = str(raw)
     _, visible = split_thinking(text)
-    return parse_json_object(visible) or parse_json_object(text) or {}
+    data = parse_json_object(visible)
+    if data is None:
+        raise ValueError("Invalid companion memory response")
+    return data
 
 
 def _node_is_formal(network: ChatMemoryNetwork, node: dict) -> bool:
-    if node["pinned"]:
+    if node["pinned"] or node.get("confirmed_at") or node.get("memory_origin") in ("manual", "user_confirmed"):
         return True
-    if node["epistemic_type"] != "explicit":
+    if node.get("extraction_source") in ("companion_reply", "companion_observation"):
         return False
     rows = network.db.execute(
         "SELECT conversation_id FROM memory_sources WHERE target_kind='node' AND target_id=?",
@@ -225,6 +230,70 @@ def _is_suppressed(network: ChatMemoryNetwork, label: str) -> bool:
     ).fetchone() is not None
 
 
+def _private_text(text: str, extra_keywords: str) -> bool:
+    return contains_sensitive_text(text) or is_memory_sensitive_context(
+        topic=text, extra_keywords=extra_keywords,
+    )
+
+
+def _apply_companion_reply(network: ChatMemoryNetwork, data: dict, provenance: dict, extra_keywords: str) -> dict:
+    """Only validated fields enter the caller's graph transaction."""
+    counts = {"skipped": False, "nodes": 0, "edges": 0}
+    labels: dict[str, int] = {}
+    for item in _records(data, "nodes"):
+        node_type = item.get("node_type")
+        if node_type not in ("core_profile", "relationship", "entity", "event", "commitment", "state"):
+            continue
+        label, summary = item.get("label"), item.get("summary", "")
+        aliases = item.get("aliases", [])
+        if (not isinstance(label, str) or not label.strip() or len(label) > 120
+                or not isinstance(summary, str) or len(summary) > 2000
+                or not isinstance(aliases, list) or len(aliases) > 20
+                or any(not isinstance(alias, str) or len(alias) > 120 for alias in aliases)
+                or item.get("sensitivity", "normal") != "normal"
+                or _private_text(" ".join([label, summary, *aliases]), extra_keywords)):
+            continue
+        label = label.strip()
+        key = label.casefold()
+        if key in labels or _is_suppressed(network, label):
+            continue
+        old = _existing_node(network, node_type, label)
+        if old is not None:
+            if old["review_state"] == "rejected" or old["sensitivity"] != "normal":
+                continue
+            if old["review_state"] == "accepted" or _node_is_formal(network, old):
+                labels[key] = old["id"]
+                continue
+        explicit = item.get("epistemic_type") == "explicit"
+        node = network._upsert_node(
+            node_type, label, summary.strip(), aliases=aliases,
+            epistemic_type="explicit" if explicit else "inferred",
+            strength=None if old else (0.42 if explicit else 0.35),
+            source="auto", review_state="candidate", **provenance,
+        )
+        if node is not None:
+            counts["nodes"] += 1
+            if node["status"] in ("active", "dormant"):
+                labels[key] = node["id"]
+
+    seen = set()
+    for item in _records(data, "edges"):
+        fields = [item.get(key) for key in ("source_label", "target_label", "relation")]
+        if (not all(isinstance(value, str) and value.strip() for value in fields)
+                or item.get("sensitivity", "normal") != "normal"
+                or _private_text(" ".join(fields), extra_keywords)):
+            continue
+        src, dst, relation = (value.strip() for value in fields)
+        source, target = labels.get(src.casefold()), labels.get(dst.casefold())
+        key = (source, target, relation)
+        if source is None or target is None or source == target or key in seen:
+            continue
+        seen.add(key)
+        network.upsert_edge(source, target, relation, **provenance)
+        counts["edges"] += 1
+    return counts
+
+
 def record_companion_reply_memory(
     data_root: Path,
     user_text: str,
@@ -236,12 +305,13 @@ def record_companion_reply_memory(
     extra_keywords: str = "",
     memory_mode: str = DEFAULT_COMPANION_MEMORY_MODE,
     model=None,
+    message_id: int | str | None = None,
 ) -> dict:
     if memory_mode not in {"replies_only", "replies_and_habits"} or not str(user_text or "").strip():
         return _skip("disabled_or_empty")
     if is_memory_sensitive_context(window_title, process_name, extra_keywords, topic):
         return _skip("sensitive_context")
-    if contains_sensitive_text(user_text) or contains_sensitive_text(assistant_text):
+    if _private_text(user_text, extra_keywords) or _private_text(assistant_text, extra_keywords):
         return _skip("sensitive_text")
     if model is None:
         return {"skipped": False, "nodes": 0, "edges": 0}
@@ -252,88 +322,47 @@ def record_companion_reply_memory(
         "user": str(user_text).strip()[:500],
         "assistant": str(assistant_text).strip()[:500],
     }
-    try:
-        data = _model_json(model, payload)
-    except Exception as error:
-        logger.exception("Companion memory extraction failed")
-        return {"ok": False, "error": str(error), "nodes": 0, "edges": 0}
-
-    quote = f"[桌面陪伴]{f'({safe_topic}) ' if safe_topic else ''}{str(user_text).strip()[:160]}"
-    counts = {"skipped": False, "nodes": 0, "edges": 0}
-    labels: dict[str, int | None] = {}
+    # Never collapse identical replies across distinct turns without a stable ID.
+    turn = str(message_id).strip() if message_id is not None else ""
+    if turn and (not re.fullmatch(r"[a-zA-Z0-9_:-]{1,128}", turn) or _private_text(turn, extra_keywords)):
+        turn = "hash:" + fingerprint(turn)
+    provenance = {
+        "conversation_id": COMPANION_CONVERSATION_ID, "message_id": turn or None,
+        "quote_excerpt": f"[桌面陪伴]{f'({safe_topic}) ' if safe_topic else ''}{payload['user'][:160]}",
+        "extraction_source": "companion_reply", "extractor_version": COMPANION_REPLY_VERSION,
+    }
     try:
         with closing(ChatMemoryNetwork(data_root)) as network:
-            for item in data.get("nodes", []) if isinstance(data.get("nodes"), list) else []:
-                if not isinstance(item, dict):
-                    continue
-                label = str(item.get("label") or "").strip()
-                summary = str(item.get("summary") or "").strip()
-                aliases = item.get("aliases")
-                if not isinstance(aliases, list):
-                    aliases = []
-                text_to_check = " ".join([label, summary, *(str(alias) for alias in aliases)])
-                if (
-                    not label
-                    or contains_sensitive_text(text_to_check)
-                    or is_memory_sensitive_context(
-                        topic=text_to_check, extra_keywords=extra_keywords
-                    )
-                ):
-                    continue
-                node_type = item.get("node_type")
-                epistemic_type = item.get("epistemic_type", "inferred")
-                if node_type not in {"core_profile", "relationship", "entity", "event", "commitment", "state"}:
-                    continue
-                if epistemic_type not in {"explicit", "inferred"}:
-                    epistemic_type = "inferred"
-                old = _existing_node(network, node_type, label)
-                key = label.casefold()
-                if old is None and _is_suppressed(network, label):
-                    labels[key] = None
-                    continue
-                if old is not None and _node_is_formal(network, old):
-                    labels[key] = old["id"]
-                    continue
-                node = network.upsert_node(
-                    node_type,
-                    label,
-                    summary,
-                    aliases=aliases,
-                    epistemic_type=epistemic_type,
-                    strength=(
-                        None
-                        if old is not None
-                        else (0.42 if epistemic_type == "explicit" else 0.35)
-                    ),
-                    source="auto",
-                    conversation_id=COMPANION_CONVERSATION_ID,
-                    quote_excerpt=quote,
+            setting = auto_memory_setting(network.db)
+            if not setting[0]:
+                return _skip("disabled")
+            claim = None
+            if turn:
+                ensure_extraction_events(network.db)
+                claim = claim_extraction(
+                    network.db, COMPANION_CONVERSATION_ID, turn, chat_input_hash(user_text, assistant_text),
+                    extractor_version=COMPANION_REPLY_VERSION,
                 )
-                labels[key] = node["id"] if node and node["status"] in {"active", "dormant"} else None
-                counts["nodes"] += int(node is not None)
-
-            for item in data.get("edges", []) if isinstance(data.get("edges"), list) else []:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    source = labels.get(str(item["source_label"]).casefold())
-                    target = labels.get(str(item["target_label"]).casefold())
-                    relation = str(item["relation"]).strip()
-                    if source is not None and target is not None and relation:
-                        network.upsert_edge(
-                            source,
-                            target,
-                            relation,
-                            conversation_id=COMPANION_CONVERSATION_ID,
-                            quote_excerpt=quote,
-                        )
-                        counts["edges"] += 1
-                except Exception:
-                    logger.exception("Invalid companion memory edge skipped")
-            return counts
+                if not claim.claimed:
+                    return _skip(claim.status)
+            try:
+                data = _model_json(model, payload)
+                with transaction(network.db):
+                    if auto_memory_setting(network.db) != setting:
+                        result = _skip("disabled")
+                    else:
+                        result = _apply_companion_reply(network, data, provenance, extra_keywords)
+                    if claim:
+                        complete_extraction_in_transaction(network.db, claim.event_id, claim.claim_token, result)
+                return result
+            except Exception as error:
+                if claim:
+                    # Provider exceptions can contain request bodies, paths or credentials.
+                    fail_extraction(network.db, claim.event_id, claim.claim_token, type(error).__name__)
+                raise
     except Exception as error:
-        logger.exception("Companion memory write failed")
-        return {"ok": False, "error": str(error), **counts}
+        logger.warning("Companion memory extraction failed: %s", type(error).__name__)
+        return {"ok": False, "error": type(error).__name__, "nodes": 0, "edges": 0}
 
 
 def classify_safe_habit(process_name: str, topic: str) -> tuple[str, str, str, str] | None:
@@ -361,11 +390,16 @@ def classify_safe_habit(process_name: str, topic: str) -> tuple[str, str, str, s
     return None
 
 
-def _write_habits(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-    os.replace(temporary, path)
+def _observation_setting(data_root: Path) -> tuple[bool, int]:
+    # A disabled chat graph must not accumulate samples for later promotion. Avoid
+    # creating or migrating a chat database just to check the switch.
+    path = Path(data_root) / "memory" / "chat_network.sqlite"
+    if not path.is_file():
+        return True, 0
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if not db.execute("PRAGMA table_info(chat_memory_options)").fetchone():
+            return True, 0
+        return auto_memory_setting(db)
 
 
 def record_companion_habit_observation(
@@ -391,58 +425,61 @@ def record_companion_habit_observation(
     habit = classify_safe_habit(process_name, safe_topic)
     if habit is None:
         return _skip("unclassified", habits=True)
-    now = time.time() if now is None else float(now)
-    min_count = max(1, int(min_count))
-    cooldown_seconds = max(0.0, float(cooldown_seconds))
-    habit_key, node_type, label, summary = habit
-    path = Path(data_root) / "memory" / "companion_habits.json"
-    try:
-        habits = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    except (OSError, ValueError, TypeError):
-        habits = {}
-    if not isinstance(habits, dict):
-        habits = {}
-    item = habits.get(habit_key)
-    if not isinstance(item, dict):
-        item = {"count": 0, "last_seen": 0.0, "written_count": 0}
-    last_seen = float(item.get("last_seen", 0.0) or 0.0)
-    if int(item.get("count", 0) or 0) > 0 and now - last_seen < cooldown_seconds:
-        return _skip("cooldown", habits=True)
-    item["count"] = max(0, int(item.get("count", 0) or 0)) + 1
-    item["last_seen"] = now
-    item["written_count"] = max(0, int(item.get("written_count", 0) or 0))
-    habits[habit_key] = {
-        "count": item["count"],
-        "last_seen": item["last_seen"],
-        "written_count": item["written_count"],
-    }
-    _write_habits(path, habits)
-    threshold = min_count if item["written_count"] == 0 else item["written_count"] + 3
-    if item["count"] < threshold:
-        return {"skipped": False, "nodes": 0, "count": item["count"]}
 
-    result = {"skipped": False, "nodes": 0, "count": item["count"]}
+    from .companion_store import CompanionObservationStore
+
+    now = time.time() if now is None else float(now)
+    habit_key, node_type, label, summary = habit
     try:
-        with closing(ChatMemoryNetwork(data_root)) as network:
-            old = _existing_node(network, node_type, label)
-            if (old is None and not _is_suppressed(network, label)) or (
-                old is not None and not _node_is_formal(network, old)
-            ):
-                node = network.upsert_node(
-                    node_type,
-                    label,
-                    summary,
-                    epistemic_type="inferred",
-                    strength=None if old is not None else 0.35,
-                    source="auto",
-                    conversation_id=COMPANION_CONVERSATION_ID,
-                    quote_excerpt=f"[桌面习惯聚合] 观察到 {item['count']} 次非敏感同类活动",
-                )
-                result["nodes"] = int(node is not None)
-            item["written_count"] = item["count"]
-            habits[habit_key]["written_count"] = item["written_count"]
-            _write_habits(path, habits)
+        setting = _observation_setting(data_root)
+        if not setting[0]:
+            return _skip("disabled", habits=True)
+        with CompanionObservationStore(data_root) as store:
+            observation = store.record_observation(
+                habit_key,
+                node_type=node_type,
+                label=label,
+                summary=summary,
+                observed_at=now,
+                cooldown_seconds=cooldown_seconds,
+                min_count=min_count,
+                context_class="screen_safe",
+            )
+            if observation.get("skipped"):
+                return {"skipped": True, "reason": observation["reason"], "count": observation["count"], "nodes": 0}
+            result = {
+                "skipped": False,
+                "nodes": 0,
+                "count": observation["count"],
+                "first_seen": observation["first_seen"],
+                "last_seen": observation["last_seen"],
+                "promotion_threshold": observation["promotion_threshold"],
+            }
+            if not observation["should_promote"]:
+                return result
+            with closing(ChatMemoryNetwork(data_root)) as network, transaction(network.db):
+                if auto_memory_setting(network.db) != setting:
+                    return {**result, "skipped": True, "reason": "disabled"}
+                old = _existing_node(network, node_type, label)
+                if _is_suppressed(network, label) or (old and old["review_state"] == "rejected"):
+                    store.mark_suppressed(habit_key, now=now)
+                    return {**result, "reason": "suppressed"}
+                if old is None or (
+                    old["sensitivity"] == "normal" and old["review_state"] == "accepted"
+                    and old["epistemic_type"] == "inferred" and old["summary"] == summary
+                    and not _node_is_formal(network, old)
+                ):
+                    node = network._upsert_node(
+                        node_type, label, summary, epistemic_type="inferred",
+                        strength=None if old is not None else 0.35,
+                        source="auto", review_state="accepted",
+                        conversation_id=COMPANION_CONVERSATION_ID,
+                        extraction_source="companion_observation", extractor_version=COMPANION_OBSERVATION_VERSION,
+                        quote_excerpt=f"[桌面习惯聚合] 观察到 {observation['count']} 次非敏感同类活动",
+                    )
+                    result["nodes"] = int(node is not None)
+            store.mark_written(habit_key, observation["count"])
+            return result
     except Exception as error:
         logger.exception("Companion habit write failed")
-        return {"ok": False, "error": str(error), **result}
-    return result
+        return {"ok": False, "error": str(error), "nodes": 0}

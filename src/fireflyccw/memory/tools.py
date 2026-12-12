@@ -9,6 +9,7 @@ from langchain_core.tools import tool
 
 from .chat_network import ChatMemoryNetwork
 from .code_ledger import CODE_MEMORY_KINDS, GuardrailLockedError, open_code_ledger
+from .core import transaction
 from .middleware import render_writing_brief
 from .writing_ledger import CharterLockedError, open_writing_ledger
 
@@ -40,7 +41,7 @@ def chat_memory_tools(data_root: Path, conversation_id: str) -> list:
     def search_chat_memory(query: str, include_dormant: bool = False) -> dict:
         """只读检索长期聊天记忆及关联边；需要追溯休眠记忆时启用 include_dormant。"""
         def search(network):
-            result = network.recall(query, conversation_id=conversation_id, reinforce=False)
+            result = network.recall(query, conversation_id=conversation_id, reinforce=False, intent="search")
             if not include_dormant:
                 result["nodes"] = [node for node in result["nodes"] if node["status"] == "active"]
             ids = {node["id"] for node in result["nodes"] + result["pinned"]}
@@ -50,27 +51,38 @@ def chat_memory_tools(data_root: Path, conversation_id: str) -> list:
         return _run(factory, search)
 
     @tool
-    def save_chat_memory(node_type: str, label: str, summary: str,
-                         relation_to_label: str = "", relation: str = "") -> dict:
-        """仅在用户明确要求记住某事时保存；不得编造经历，也不得覆盖置顶或复活已删除记忆。
+    def save_chat_memory(
+        node_type: str, label: str, summary: str,
+        relation_to_label: str = "", relation: str = "",
+        fact_key: str = "", confidence: float | None = None,
+        sensitivity: Literal["normal", "sensitive", "restricted"] = "normal",
+        valid_from: str = "",
+    ) -> dict:
+        """仅在用户明确要求记住某事时保存。
 
+        这是用户确认入口，写入走 manual 来源并进入 accepted 状态；
+        自动提取必须使用独立的 auto 来源，不能借此接口静默覆盖已有明确事实。
         node_type: core_profile / relationship / entity / event / commitment / state。
+        fact_key 用于把同一事实的不同时间版本串起来。
         """
         def save(network):
-            node = network.upsert_node(
-                node_type, label, summary, source="auto", conversation_id=conversation_id,
-            )
-            edge = None
-            if node and node["status"] in {"active", "dormant"} and relation_to_label and relation:
-                target = network.db.execute(
-                    "SELECT id FROM memory_nodes WHERE label=? COLLATE NOCASE "
-                    "AND status IN ('active','dormant') ORDER BY id DESC LIMIT 1", (relation_to_label,),
-                ).fetchone()
-                if target and target["id"] != node["id"]:
-                    edge = network.upsert_edge(
-                        node["id"], target["id"], relation, conversation_id=conversation_id,
-                    )
-            return {"node": node, "edge": edge, "suppressed": node is None}
+            with transaction(network.db):
+                node = network.upsert_node(
+                    node_type, label, summary, source="manual", conversation_id=conversation_id,
+                    fact_key=fact_key or None, confidence=confidence, sensitivity=sensitivity,
+                    valid_from=valid_from or None,
+                )
+                edge = None
+                if node and node["status"] in {"active", "dormant"} and relation_to_label and relation:
+                    target = network.db.execute(
+                        "SELECT id FROM memory_nodes WHERE label=? COLLATE NOCASE "
+                        "AND status IN ('active','dormant') AND review_state='accepted' ORDER BY id DESC LIMIT 1", (relation_to_label,),
+                    ).fetchone()
+                    if target and target["id"] != node["id"]:
+                        edge = network.upsert_edge(
+                            node["id"], target["id"], relation, conversation_id=conversation_id,
+                        )
+                return {"node": node, "edge": edge, "suppressed": node is None}
         return _run(factory, save)
 
     return _validated([search_chat_memory, save_chat_memory])

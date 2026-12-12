@@ -26,9 +26,11 @@ window.FireflyCode = (() => {
   const contextIcons = {file: "▤", folder: "□", git_diff: "⑂", terminal: "›_"};
   const memoryKinds = {guardrail: "红线", command: "命令", convention: "约定", pitfall: "排错"};
   let bridge = null, state = null, pendingApproval = null, terminalLogs = [];
+  let terminalDraft = null;
   const conversationTitles = new Map();
   let memory = null, memoryState = null, memoryFilter = "all";
-  let approvalLocked = false, stopRequested = false, bound = false, permissionOpen = false;
+  let approvalLocked = false, bound = false, permissionOpen = false;
+  const stopRequestedIds = new Set();
   let contextOpen = false, contextTimer = 0, contextQuery = "";
 
   const $ = id => document.getElementById(id);
@@ -344,7 +346,8 @@ window.FireflyCode = (() => {
 
   function syncMode(mode) {
     const code = mode === "code";
-    document.querySelector(".brand-subtitle").textContent = code ? copy.brand : mode === "writing" ? "学术写作" : "流萤陪伴";
+    const writingLabel = state?.writing_track === "novel" ? "小说写作" : "学术写作";
+    document.querySelector(".brand-subtitle").textContent = code ? copy.brand : mode === "writing" ? writingLabel : "流萤陪伴";
     document.querySelector(".writing-folder-actions").setAttribute("aria-label", code ? "代码项目操作" : "写作项目操作");
     for (const id of ["new-project-folder", "welcome-new-folder", "open-project-folder", "welcome-open-folder"]) {
       const button = document.getElementById(id);
@@ -477,134 +480,317 @@ window.FireflyCode = (() => {
     dock.append(card);
   }
 
-  function renderBackgroundRunBanner() {
-    const banner = $("background-run-banner");
-    if (!banner) return;
-    const approvalId = pendingApproval?.conversation_id;
-    const busyId = state?.busy && state.busy !== state.active ? state.busy : "";
-    const target = approvalId || busyId;
-    const visible = Boolean(target && (target !== state?.active || currentMode() !== "code"));
-    banner.hidden = !visible;
-    if (!visible) {
-      banner.replaceChildren();
-      return;
-    }
-    const title = conversationTitles.get(target);
-    const label = title ? `「${title}」` : "";
-    const message = approvalId
-      ? `另一会话${label}正在等待终端命令审批`
-      : `另一会话${label}${state?.compacting ? "正在整理上下文…" : "正在执行中…"}`;
-    banner.replaceChildren(text("span", message, "background-run-message"));
-    const jump = text("button", "切回会话", "secondary-button");
-    jump.type = "button";
-    jump.dataset.bgAction = "jump";
-    jump.onclick = () => bridge?.selectConversation?.(target);
-    banner.append(jump);
-    if (!state?.compacting || state?.busy) {
-      const stop = text("button", stopRequested ? "正在停止…" : "停止执行", "code-approval-deny");
-      stop.type = "button";
-      stop.dataset.bgAction = "stop";
-      stop.disabled = stopRequested;
-      stop.onclick = () => {
-        if (stopRequested) return;
-        stopRequested = true;
-        renderBackgroundRunBanner();
-        setTimeout(() => {
-          try { bridge?.cancelRequest?.(); } catch (_) {}
-        }, 0);
-      };
-      banner.append(stop);
+  function requestStop(id) {
+    if (!id || stopRequestedIds.has(id)) return;
+    stopRequestedIds.add(id);
+    renderRunControls();
+    renderBackgroundRunBanner();
+    if (typeof bridge?.cancelConversation === "function") bridge.cancelConversation(id);
+    else bridge?.cancelRequest?.();
+  }
+
+  function renderRunControls() {
+    const active = isCurrentBusy(state) && !isCurrentCompacting(state);
+    const cancelling = Boolean(state?.current_cancelling || stopRequestedIds.has(state?.active));
+    const send = $("send"), stop = $("stop");
+    if (send) send.hidden = active && state.mode !== "chat";
+    if (stop) {
+      stop.hidden = !active;
+      stop.disabled = !active || cancelling;
+      stop.classList.toggle("is-cancelling", cancelling);
+      stop.title = cancelling ? "正在停止当前执行…" : "停止当前执行";
+      stop.setAttribute("aria-label", cancelling ? "正在停止当前执行" : "停止生成");
     }
   }
 
+  function renderBackgroundRunBanner() {
+    const banner = $("background-run-banner");
+    if (!banner) return;
+    const runs = new Map(getActiveRuns(state).map(run => [run.conversation_id, run]));
+    // Partial and legacy snapshots may only identify the running conversations.
+    for (const id of [...(state?.busy_ids || []), state?.busy]) {
+      if (id && !runs.has(id)) runs.set(id, {conversation_id: id});
+    }
+    const approvals = new Set([pendingApproval, state?.pending_approval_elsewhere, ...(state?.pending_approvals || [])]
+      .map(item => item?.conversation_id).filter(Boolean));
+    for (const id of approvals) if (!runs.has(id)) runs.set(id, {conversation_id: id});
+    runs.delete(state?.active);
+    banner.hidden = !runs.size;
+    banner.replaceChildren();
+    if (!runs.size) return;
+
+    const waiting = run => Boolean(run.has_pending_approval || approvals.has(run.conversation_id));
+    const ordered = [...runs.values()].sort((a, b) => Number(waiting(b)) - Number(waiting(a)));
+    const primary = ordered[0];
+    const titleFor = run => run.title || conversationTitles.get(run.conversation_id) || "";
+    const label = titleFor(primary) ? `「${titleFor(primary)}」` : "";
+    const status = waiting(primary) ? "正在等待终端命令审批" : primary.compacting ? "正在整理上下文…" : "正在执行中…";
+    const message = runs.size === 1 ? `另一会话${label}${status}` : `共 ${runs.size} 个后台会话运行中 · ${label}${status}`;
+    banner.append(text("span", message, "background-run-message"));
+
+    function addActions(host, run, compact = false) {
+      const id = run.conversation_id;
+      const title = titleFor(run) || id;
+      const stopping = run.cancelling || stopRequestedIds.has(id);
+      const jump = text("button", compact ? title : "切回会话", "secondary-button");
+      const stop = text("button", stopping ? "正在停止…" : compact ? "停止" : "停止执行", "code-approval-deny");
+      jump.type = stop.type = "button";
+      jump.dataset.bgAction = "jump";
+      stop.dataset.bgAction = "stop";
+      jump.dataset.conversationId = stop.dataset.conversationId = id;
+      jump.title = `切回会话「${title}」`;
+      stop.title = `停止会话「${title}」`;
+      jump.onclick = () => bridge?.selectConversation?.(id);
+      stop.disabled = Boolean(stopping);
+      stop.onclick = () => requestStop(id);
+      host.append(jump, stop);
+    }
+    addActions(banner, primary);
+    if (runs.size > 1) {
+      const chips = text("div", "", "bg-run-chips");
+      for (const run of ordered) {
+        const chip = text("div", "", "bg-run-chip");
+        chip.classList.toggle("is-approval-waiting", waiting(run));
+        addActions(chip, run, true);
+        chips.append(chip);
+      }
+      banner.append(chips);
+    }
+  }
+
+  function terminalBlockReason() {
+    if (!isCode() || !currentConversation() || !state.active_project) return "请先打开代码项目并选择会话。";
+    if (state.show_archived) return "归档会话仅可查看日志。";
+    if (!["implement", "debug"].includes(state.code_mode)) return "当前为只读模式，请切换到开发或排错。";
+    if (!state.workspace?.exists) return "项目目录不可用，请重新打开项目。";
+    if (typeof bridge?.runTerminalCommand !== "function" || typeof bridge?.stopTerminalCommand !== "function")
+      return "当前版本仅支持查看终端日志。";
+    if (state.project_busy_by) return "同一项目的另一会话正在执行任务。";
+    if (state.terminal_run_id) {
+      if (state.current_cancelling) return "正在停止命令…";
+      return pendingApproval ? "请在会话中确认命令，或停止执行。" : "正在执行命令…";
+    }
+    if (isCurrentBusy(state)) return "请等待当前会话任务完成。";
+    if (terminalDraft?.sending) return "正在提交命令…";
+    return "";
+  }
+
+  function renderTerminalControls() {
+    const input = $("code-terminal-input");
+    if (!input) return;
+    const reason = terminalBlockReason(), stop = $("code-terminal-stop"), run = $("code-terminal-run");
+    const running = Boolean(isCode() && state?.terminal_run_id);
+    input.disabled = Boolean(reason) && !running && !terminalDraft?.sending;
+    run.disabled = Boolean(reason) || !input.value.trim();
+    run.hidden = running;
+    stop.hidden = !running;
+    stop.disabled = !running || state.current_cancelling;
+    const clear = $("code-terminal-clear");
+    if (clear) clear.disabled = !terminalLogs.length || isCurrentBusy(state) || Boolean(terminalDraft?.sending);
+    const hint = $("code-terminal-hint");
+    hint.textContent = reason || terminalDraft?.error || `${permissionLabels[currentPermission()]} · Enter 执行 · ↑ ↓ 手动历史`;
+    hint.classList.toggle("is-error", !reason && Boolean(terminalDraft?.error));
+    const path = $("code-terminal-path");
+    path.textContent = path.title = state?.workspace?.path || "未选择项目目录";
+    $("code-terminal-runtime").textContent = state?.terminal_shell
+      ? `${state.terminal_shell} · 单次执行 · 非交互 · ${state.terminal_timeout} 秒超时` : "";
+  }
+
+  async function submitTerminal() {
+    const input = $("code-terminal-input"), draft = terminalDraft;
+    if (!draft || terminalBlockReason() || !input.value.trim()) return;
+    const command = input.value;
+    draft.sending = true;
+    draft.error = "";
+    renderTerminalControls();
+    const result = await callback("runTerminalCommand", [currentConversation(), state.workspace.path, command]);
+    if (draft !== terminalDraft) return;
+    draft.sending = false;
+    if (result?.ok) {
+      if (input.value === command) input.value = "";
+      draft.offset = 0;
+    } else {
+      draft.error = result?.error || "未收到执行确认，请检查终端日志。";
+    }
+    renderTerminalControls();
+  }
+
+  function bindTerminal() {
+    const panel = $("code-terminal-panel");
+    if (!panel || $("code-terminal-input")) return;
+    const box = text("div", "", "code-terminal-controls"), line = text("div", "", "code-terminal-line");
+    const input = document.createElement("input"), runtime = text("div"), path = text("div"), hint = text("div");
+    runtime.id = "code-terminal-runtime";
+    path.id = "code-terminal-path";
+    hint.id = "code-terminal-hint";
+    hint.setAttribute("role", "status");
+    input.id = "code-terminal-input";
+    input.setAttribute("aria-label", "终端命令");
+    input.setAttribute("aria-describedby", "code-terminal-runtime code-terminal-path code-terminal-hint");
+    input.placeholder = "输入单行命令";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    const run = text("button", "执行", "primary-button"), stop = text("button", "停止", "code-approval-deny");
+    run.id = "code-terminal-run";
+    stop.id = "code-terminal-stop";
+    run.type = stop.type = "button";
+    run.onclick = submitTerminal;
+    stop.onclick = () => {
+      if (isCode() && state?.terminal_run_id) bridge.stopTerminalCommand(currentConversation(), state.terminal_run_id);
+    };
+    input.oninput = () => {
+      terminalDraft.offset = 0;
+      terminalDraft.error = "";
+      renderTerminalControls();
+    };
+    input.onpaste = event => {
+      if (/[\r\n]/.test(event.clipboardData?.getData("text/plain") || "")) {
+        event.preventDefault();
+        terminalDraft.error = "请一次粘贴一行命令。";
+        renderTerminalControls();
+      }
+    };
+    input.onkeydown = event => {
+      if (event.isComposing || event.keyCode === 229 || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!event.repeat) submitTerminal();
+        return;
+      }
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      const history = terminalLogs.filter(log => log.terminal_id && log.cwd === state.workspace.path
+        && !log.command.includes("[REDACTED"));
+      const draft = terminalDraft;
+      if (!history.length || (!draft.offset && event.key === "ArrowDown")) return;
+      event.preventDefault();
+      if (!draft.offset) draft.saved = input.value;
+      draft.offset = Math.min(history.length, draft.offset + (event.key === "ArrowUp" ? 1 : -1));
+      input.value = draft.offset ? history.at(-draft.offset).command : draft.saved;
+      input.setSelectionRange(input.value.length, input.value.length);
+      draft.error = "";
+      renderTerminalControls();
+    };
+    line.append(input, run, stop);
+    box.append(runtime, path, line, hint);
+    panel.append(box);
+  }
+
   function terminalItem(log) {
-    const status = statusLabels[log.status] ? log.status : "failed";
     const item = document.createElement("details");
-    item.className = `code-terminal-item code-terminal-${status}`;
+    item.dataset.logId = log.id;
     const summary = document.createElement("summary");
-    const duration = Number(log.duration_ms);
-    summary.append(text("span", statusLabels[status], "code-terminal-status"),
+    summary.append(text("span", "", "code-terminal-status"),
       text("code", log.command || "未命名命令", "code-terminal-command"),
-      text("span", `${log.exit_code == null ? "—" : `退出码 ${log.exit_code}`} · ${Number.isFinite(duration) ? `${duration} ms` : "—"}`, "code-terminal-summary-meta"));
+      text("span", "", "code-terminal-summary-meta"));
     item.append(summary);
     const body = text("div", "", "code-terminal-item-body");
     body.append(text("div", `工作目录：${log.cwd || "未指定"}`, "code-terminal-cwd"));
     const output = document.createElement("pre");
     output.className = "code-terminal-output";
-    output.textContent = log.output || (status === "running" ? "正在接收输出…" : "无输出");
     const copy = document.createElement("button");
     copy.type = "button"; copy.className = "text-button code-terminal-copy"; copy.textContent = "复制输出";
     copy.onclick = event => {
       event.preventDefault(); event.stopPropagation();
-      window.fireflyCopyText?.(log.output || "").then(ok => {
+      window.fireflyCopyText?.(terminalLogs.find(entry => entry.id === log.id)?.output || "").then(ok => {
         copy.textContent = ok ? "已复制" : "复制失败";
         setTimeout(() => { copy.textContent = "复制输出"; }, 1200);
       });
     };
     body.append(copy, output);
     item.append(body);
-    item.open = status === "running" || status === "failed" || status === "timeout";
+    item.open = Boolean(log.terminal_id) || ["running", "failed", "timeout"].includes(log.status);
     return item;
+  }
+
+  function updateTerminalItem(item, log) {
+    const status = statusLabels[log.status] ? log.status : "failed";
+    if (log.finished_at && item.classList.contains(`code-terminal-${status}`)) return;
+    if (!log.terminal_id && status === "running" && item.classList.contains("code-terminal-pending_approval")) item.open = true;
+    item.className = `code-terminal-item code-terminal-${status}`;
+    item.querySelector(".code-terminal-status").textContent = statusLabels[status];
+    const meta = [log.terminal_id ? "手动" : "", log.exit_code == null ? "" : `退出码 ${log.exit_code}`,
+      log.duration_ms == null ? "" : `${log.duration_ms} ms`, log.truncated ? "输出已截断" : ""];
+    item.querySelector(".code-terminal-summary-meta").textContent = meta.filter(Boolean).join(" · ");
+    const output = item.querySelector("pre");
+    const value = log.output || ({running: "正在接收输出…", pending_approval: "等待审批…"}[status] || "无输出");
+    if (output.textContent !== value) {
+      const follow = output.scrollTop + output.clientHeight >= output.scrollHeight - 4;
+      output.textContent = value;
+      if (follow) output.scrollTop = output.scrollHeight;
+    }
   }
 
   function renderTerminal() {
     const list = $("code-terminal-list"), badge = $("code-terminal-badge"), code = currentMode() === "code";
+    renderTerminalControls();
     if (badge) {
       const running = terminalLogs.filter(log => log.status === "running").length;
       badge.textContent = running ? `${running} 运行` : terminalLogs.length ? String(terminalLogs.length) : "";
       badge.hidden = !code || !terminalLogs.length;
     }
     if (!list) return;
-    list.replaceChildren();
     if (!terminalLogs.length) {
-      list.append(text("p", "本会话尚未执行终端命令。", "code-terminal-empty"));
+      list.replaceChildren(text("p", "本会话尚未执行终端命令。", "code-terminal-empty"));
       return;
     }
-    terminalLogs.forEach(log => list.append(terminalItem(log)));
+    const follow = list.scrollTop + list.clientHeight >= list.scrollHeight - 8;
+    const ids = new Set(terminalLogs.map(log => log.id));
+    for (const row of Array.from(list.children)) if (!ids.has(row.dataset.logId)) row.remove();
+    let added = false;
+    terminalLogs.forEach((log, i) => {
+      const row = list.children[i] || terminalItem(log);
+      if (!row.parentNode) {
+        list.append(row);
+        added = true;
+      }
+      updateTerminalItem(row, log);
+    });
+    if (added || follow) list.scrollTop = list.scrollHeight;
   }
 
   function onApproval(raw) {
-    pendingApproval = parse(raw);
-    approvalLocked = false;
-    if (state) state.pending_approval = pendingApproval;
+    const approval = parse(raw);
+    if (approval && approval.conversation_id !== currentConversation()) {
+      if (state) state.pending_approval_elsewhere = approval;
+    } else {
+      pendingApproval = approval;
+      approvalLocked = false;
+      if (state) state.pending_approval = approval;
+    }
     renderApproval();
     renderBackgroundRunBanner();
   }
 
   function onTerminal(raw) {
     const payload = parse(raw);
-    if (!payload || (payload.conversation_id && payload.conversation_id !== currentConversation())) return;
+    if (!isCode() || !payload?.conversation_id || payload.conversation_id !== currentConversation()) return;
     terminalLogs = Array.isArray(payload.logs) ? payload.logs : [];
+    state.terminal_logs = terminalLogs;
     renderTerminal();
   }
 
   function syncState(next) {
     const previousProject = state?.active_project;
     const previousMode = state?.mode;
+    const resetTerminal = !terminalDraft || previousMode !== next?.mode || previousProject !== next?.active_project
+      || state?.active !== next?.active || state?.workspace?.path !== next?.workspace?.path;
     state = next || null;
+    if (resetTerminal) {
+      terminalDraft = {offset: 0, saved: "", sending: false, error: ""};
+      if ($("code-terminal-input")) $("code-terminal-input").value = "";
+      $("code-terminal-list")?.replaceChildren();
+    }
     for (const conversation of state?.conversations || []) {
       if (conversation?.id) conversationTitles.set(conversation.id, conversation.title || "");
     }
-    if (state?.pending_approval) {
-      pendingApproval = state.pending_approval;
-    } else if (!state?.busy) {
-      pendingApproval = null;
-    } else if (pendingApproval && state.mode === "code" && state.active === pendingApproval.conversation_id) {
-      pendingApproval = null;
+    const approval = state?.pending_approval || state?.pending_approvals?.find(item => item.conversation_id === state.active);
+    if (approval?.call_id !== pendingApproval?.call_id) approvalLocked = false;
+    pendingApproval = approval || null;
+    for (const id of stopRequestedIds) {
+      if (!isSessionBusy(state, id) && !(id === state?.active && isCurrentBusy(state))) stopRequestedIds.delete(id);
     }
-    if (!state?.busy) stopRequested = false;
-    if (Array.isArray(state?.terminal_logs)) terminalLogs = state.terminal_logs;
-    const active = Boolean(state?.busy && state.busy === state.active && !state.compacting);
-    const send = $("send"), stop = $("stop");
-    if (send) send.hidden = active;
-    if (stop) {
-      if (!state?.busy) stopRequested = false;
-      stop.hidden = !active;
-      stop.disabled = !active || stopRequested;
-      stop.classList.toggle("is-cancelling", stopRequested);
-      stop.title = stopRequested ? "正在停止当前执行…" : "停止当前执行";
-      stop.setAttribute("aria-label", stopRequested ? "正在停止当前执行" : "停止生成");
-    }
+    terminalLogs = isCode() && Array.isArray(state?.terminal_logs) ? state.terminal_logs : [];
+    renderRunControls();
     renderPermission(); renderApproval(); renderBackgroundRunBanner(); renderTerminal();
     renderContextChips(); renderContextMenu(); renderCodeMode(); renderMemory();
     if (previousProject !== state?.active_project || previousMode !== state?.mode) refreshMemory();
@@ -623,13 +809,13 @@ window.FireflyCode = (() => {
     document.querySelectorAll("[data-permission-mode]").forEach(option =>
       option.addEventListener("click", () => selectPermission(option.dataset.permissionMode)));
     $("stop")?.addEventListener("click", () => {
-      if (!state?.busy || stopRequested) return;
-      stopRequested = true; syncState(state);
-      try { bridge?.cancelRequest?.(); } catch (_) {}
+      if (isCurrentBusy(state) && !isCurrentCompacting(state)) requestStop(state.active);
     });
+    bindTerminal();
     $("code-terminal-clear")?.addEventListener("click", () => {
-      try { bridge?.clearTerminalLogs?.(); } catch (_) {}
-      terminalLogs = []; renderTerminal();
+      if (!isCode() || !currentConversation() || isCurrentBusy(state)) return;
+      terminalDraft.offset = 0;
+      bridge?.clearTerminalLogs?.(currentConversation());
     });
     $("code-terminal-close")?.addEventListener("click", () => window.FireflyWritingPane?.setTerminalOpen?.(false, true));
     $("code-context-trigger")?.addEventListener("click", event => {

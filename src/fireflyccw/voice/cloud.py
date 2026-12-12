@@ -1,7 +1,8 @@
-"""Cloud TTS clients for Fish Audio and SiliconFlow (OpenAI-compatible /audio/speech)."""
+"""HTTP speech clients for Fish Audio and SiliconFlow."""
 
 from __future__ import annotations
 
+import base64
 import mimetypes
 import re
 import threading
@@ -11,6 +12,19 @@ from typing import Any
 import httpx
 
 from fireflyccw.voice.gptsovits import GPTSoVITSError, WavAudio, _extract_error_detail, parse_wav_pcm
+from fireflyccw.voice.settings import DEFAULT_FISH_MODEL
+
+
+def _speech_error(response: httpx.Response, service: str) -> str:
+    hints = {
+        401: "密钥无效，请在服务商控制台复制完整的 API Key。",
+        402: "可用额度不足，请检查 API 余额或更换模型。",
+        403: "没有访问权限，请检查密钥权限和所选音色。",
+        404: "找不到接口或模型，请检查服务地址和模型名称。",
+        429: "请求过于频繁或已达额度上限，请稍后再试。",
+    }
+    detail = hints.get(response.status_code) or _extract_error_detail(response)
+    return f"{service} 合成失败（HTTP {response.status_code}）：{detail}"
 
 
 class CloudTTSError(GPTSoVITSError):
@@ -24,10 +38,8 @@ class CloudTTSClient:
         self._transport = transport
 
     def _make_client(self, timeout: float) -> httpx.Client:
-        # Cloud APIs respect system proxy settings (trust_env=True).
         return httpx.Client(
             timeout=httpx.Timeout(connect=min(12.0, timeout), read=timeout, write=min(20.0, timeout), pool=10.0),
-            trust_env=True,
             transport=self._transport,
         )
 
@@ -37,6 +49,7 @@ class CloudTTSClient:
         config: dict[str, Any],
         *,
         cancel_event: threading.Event | None = None,
+        reference: dict[str, str] | None = None,
     ) -> WavAudio:
         if cancel_event is not None and cancel_event.is_set():
             raise CloudTTSError("语音合成已取消。")
@@ -45,14 +58,12 @@ class CloudTTSClient:
         base_url = str(fish.get("base_url") or "https://api.fish.audio").rstrip("/")
         api_key = str(fish.get("api_key") or "").strip()
         reference_id = str(fish.get("reference_id") or "").strip()
-        model = str(fish.get("model") or "s1").strip() or "s1"
+        model = str(fish.get("model") or DEFAULT_FISH_MODEL).strip()
         speed = float(fish.get("speed") or 1.0)
         timeout = float(fish.get("timeout_seconds") or 45.0)
 
         if not api_key:
             raise CloudTTSError("请先填写 Fish Audio API Key。")
-        if not reference_id:
-            raise CloudTTSError("请先填写 Fish Audio 音色 ID（reference_id）。")
 
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -61,18 +72,30 @@ class CloudTTSClient:
         }
         payload = {
             "text": text,
-            "reference_id": reference_id,
             "format": "wav",
             "prosody": {"speed": speed, "volume": 0},
         }
+        if fish.get("use_reference"):
+            import ormsgpack
+
+            if not reference:
+                raise CloudTTSError("请先选择流萤参考音和对应台词。")
+            audio = Path(reference["ref_audio_path"]).read_bytes()
+            payload["references"] = [{"audio": audio, "text": reference["prompt_text"]}]
+            headers["Content-Type"] = "application/msgpack"
+            body = {"content": ormsgpack.packb(payload)}
+        else:
+            if reference_id:
+                payload["reference_id"] = reference_id
+            body = {"json": payload}
         url = f"{base_url}/v1/tts"
 
         try:
             with self._make_client(timeout) as client:
-                with client.stream("POST", url, headers=headers, json=payload) as resp:
+                with client.stream("POST", url, headers=headers, **body) as resp:
                     if resp.status_code != 200:
                         resp.read()
-                        raise CloudTTSError(f"Fish Audio 合成失败（HTTP {resp.status_code}）：{_extract_error_detail(resp)}")
+                        raise CloudTTSError(_speech_error(resp, "Fish Audio"))
                     chunks: list[bytes] = []
                     for chunk in resp.iter_bytes(chunk_size=16384):
                         if cancel_event is not None and cancel_event.is_set():
@@ -96,6 +119,7 @@ class CloudTTSClient:
         config: dict[str, Any],
         *,
         cancel_event: threading.Event | None = None,
+        reference: dict[str, str] | None = None,
     ) -> WavAudio:
         if cancel_event is not None and cancel_event.is_set():
             raise CloudTTSError("语音合成已取消。")
@@ -113,7 +137,7 @@ class CloudTTSClient:
             raise CloudTTSError("请先填写硅基流动 API Key。")
         if not model:
             raise CloudTTSError("请先填写云端语音模型 ID。")
-        if not voice:
+        if not voice and not sf.get("use_reference"):
             raise CloudTTSError("请先填写云端音色 ID / URI。")
 
         headers = {
@@ -127,6 +151,14 @@ class CloudTTSClient:
             "response_format": response_format,
             "speed": speed,
         }
+        if sf.get("use_reference"):
+            if not reference:
+                raise CloudTTSError("请先选择流萤参考音和对应台词。")
+            path = Path(reference["ref_audio_path"])
+            mime = "audio/wav" if path.suffix.lower() == ".wav" else mimetypes.guess_type(path.name)[0] or "audio/mpeg"
+            audio = base64.b64encode(path.read_bytes()).decode("ascii")
+            payload["voice"] = ""
+            payload["references"] = [{"audio": f"data:{mime};base64,{audio}", "text": reference["prompt_text"]}]
         if response_format == "wav":
             payload["sample_rate"] = 32000
         elif response_format == "pcm":
@@ -139,7 +171,7 @@ class CloudTTSClient:
                 with client.stream("POST", url, headers=headers, json=payload) as resp:
                     if resp.status_code != 200:
                         resp.read()
-                        raise CloudTTSError(f"云端 TTS 合成失败（HTTP {resp.status_code}）：{_extract_error_detail(resp)}")
+                        raise CloudTTSError(_speech_error(resp, "硅基流动"))
                     chunks: list[bytes] = []
                     for chunk in resp.iter_bytes(chunk_size=16384):
                         if cancel_event is not None and cancel_event.is_set():

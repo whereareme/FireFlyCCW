@@ -77,6 +77,12 @@ class ReviewBridge(QObject):
         self.timer = QTimer(self)
         self.timer.setInterval(1500)
 
+    def _is_project_busy(self, project):
+        check = getattr(self.owner, "is_project_busy", None)
+        if callable(check):
+            return check(project)
+        return bool(getattr(self.owner, "busy_id", None))
+
     def project(self, create=False):
         if self.owner.mode not in PROJECT_MODES:
             raise ValueError("变更审视仅在写作或编程模式中使用。")
@@ -183,7 +189,7 @@ class ReviewBridge(QObject):
         files, truncated = self._preview_files.get(store, ([], False))
         value = {"run": store.run_payload(run_id) if run_id else store.latest_run(),
                  "runs": store.runs(), "files": files, "files_truncated": truncated}
-        value.update(project=project, busy=bool(self.owner.busy_id), notice=self.notices.get(project, ""),
+        value.update(project=project, busy=self._is_project_busy(project), notice=self.notices.get(project, ""),
                      active_run=self.active_runs.get(project),
                      selected_path=self.selection.get(project, ""))
         return value
@@ -271,7 +277,7 @@ class ReviewBridge(QObject):
             if self.owner.mode == "writing":
                 self._invalidate_preview(store)
             # Opening review must not import unsent drafts into a running request.
-            if not self.owner.busy_id and self.owner.mode == "writing":
+            if not self._is_project_busy(project) and self.owner.mode == "writing":
                 key = self.owner.active["writing"]
                 attachments = [a for a in self.owner.store.attachments(key) if a["message_id"] is not None] if key else []
                 imported = self.prepare_attachments(project, attachments)
@@ -312,7 +318,7 @@ class ReviewBridge(QObject):
 
     @Slot()
     def importFiles(self):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project(create=True)
@@ -384,13 +390,13 @@ class ReviewBridge(QObject):
 
     @Slot(str)
     def acceptFile(self, path):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         self._set_file(path, "accepted")
 
     @Slot(str)
     def rejectFile(self, path):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -403,7 +409,7 @@ class ReviewBridge(QObject):
         self._review_edited(self.owner.active_project, files=True)
 
     def _set_file(self, path, status):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -417,13 +423,13 @@ class ReviewBridge(QObject):
 
     @Slot(str, int)
     def acceptHunk(self, path, index):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         self._set_hunk(path, index, "accepted")
 
     @Slot(str, int)
     def rejectHunk(self, path, index):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -436,7 +442,7 @@ class ReviewBridge(QObject):
         self._review_edited(self.owner.active_project, files=True)
 
     def _set_hunk(self, path, index, status):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -460,13 +466,13 @@ class ReviewBridge(QObject):
 
     @Slot()
     def acceptAll(self):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         self._set_all("accepted")
 
     @Slot()
     def rejectAll(self):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -480,7 +486,7 @@ class ReviewBridge(QObject):
         self._review_edited(self.owner.active_project, files=True)
 
     def _set_all(self, status):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return
         try:
             project = self.project()
@@ -497,9 +503,48 @@ class ReviewBridge(QObject):
     def readFilePreview(self, path):
         try:
             project = self.project()
-            return json.dumps(self.store(project).read_file_preview(path), ensure_ascii=False)
+            store = self.store(project)
+            result = store.read_file_preview(path)
+            result["editable"] = store.can_edit(Path(path).suffix.lower(), (store.files_root / path).stat().st_size)
+            return json.dumps(result, ensure_ascii=False)
         except (ValueError, OSError) as error:
             return json.dumps({"error": str(error)}, ensure_ascii=False)
+
+    @Slot(str, str, result=str)
+    def readEditor(self, project, path):
+        try:
+            if project != self.project():
+                raise ValueError("当前项目已切换，请重新打开文件。")
+            result = self.store(project).read_editor(path)
+            return json.dumps({"ok": True, **result}, ensure_ascii=False)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
+
+    @Slot(str, str, str, str, result=str)
+    def compareEditor(self, project, path, revision, draft):
+        try:
+            if project != self.project():
+                raise ValueError("当前项目已切换，请重新打开文件。")
+            result = self.store(project).compare_editor(path, revision, draft)
+            return json.dumps({"ok": True, **result}, ensure_ascii=False)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
+
+    @Slot(str, str, str, str, result=str)
+    def saveEditor(self, project, path, version, content):
+        try:
+            if project != self.project():
+                raise ValueError("当前项目已切换，请重新打开文件。")
+            if self._is_project_busy(project):
+                raise ValueError("项目任务正在执行，请在完成后保存。")
+            store = self.store(project)
+            result = store.save_editor(path, version, content)
+            self._invalidate_preview(store)
+            self._git_diff_cache.pop(project, None)
+            self.changed.emit()
+            return json.dumps({"ok": True, **result}, ensure_ascii=False)
+        except (ValueError, OSError, sqlite3.Error) as error:
+            return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
 
     def _tree_response(self, relative=None):
         try:
@@ -541,7 +586,7 @@ class ReviewBridge(QObject):
 
     @Slot(str, result=str)
     def createFolder(self, relative_path):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return json.dumps({"ok": False, "error": "当前请求正在进行中，完成后再试。"}, ensure_ascii=False)
         try:
             project = self.project(create=True)
@@ -549,13 +594,13 @@ class ReviewBridge(QObject):
             created = store.create_folder(relative_path)
             self._invalidate_preview(store)
             self.changed.emit()
-            return json.dumps({"ok": True, "path": created}, ensure_ascii=False)
+            return json.dumps({"ok": True, "path": created, "project": project}, ensure_ascii=False)
         except (ValueError, OSError) as error:
             return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
 
     @Slot(str, result=str)
     def createFile(self, relative_path):
-        if self.owner.busy_id:
+        if self._is_project_busy(self.owner.active_project):
             return json.dumps({"ok": False, "error": "当前请求正在进行中，完成后再试。"}, ensure_ascii=False)
         try:
             project = self.project(create=True)
@@ -563,7 +608,7 @@ class ReviewBridge(QObject):
             created = store.create_file(relative_path)
             self._invalidate_preview(store)
             self.changed.emit()
-            return json.dumps({"ok": True, "path": created}, ensure_ascii=False)
+            return json.dumps({"ok": True, "path": created, "project": project}, ensure_ascii=False)
         except (ValueError, OSError) as error:
             return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
 

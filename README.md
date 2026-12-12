@@ -49,6 +49,8 @@ Qt / Live2D / 写作工作区
 7. 用户查看来源、纠正、删除与置顶；同步更新派生摘要和索引。
 8. 旧记忆的显式导入和校验，不自动读取旧项目的个人数据。
 
+本次聊天与桌宠记忆升级的实现说明见 [`docs/memory-system-upgrade.md`](docs/memory-system-upgrade.md)，包括幂等提取、候选记忆、事实版本、冲突审核、桌宠观察账本和人格分层。
+
 **执行 checkpoint 只用于恢复会话与任务。** 它不具备上述记忆治理能力。论文正文属于文档系统，记忆中保存引用与项目约定，避免维护两份“最新正文”。
 
 ## 本次部署范围
@@ -65,7 +67,7 @@ Qt / Live2D / 写作工作区
 已追加 Live2D 桌面入口：本地模型渲染、拖动缩放、鼠标跟随、表情操作及口型控制接口。
 已追加浅色三模式对话窗口：会话列表、新对话、聊天/写作/编程切换、后台模型请求、消息持久化、模型配置和审视工作区入口。
 
-已支持聊天、写作和编程中的文件选择、拖拽上传及随消息发送。聊天模式已接入适配后的流萤人格资料，并可按需查询公开网页和实时天气；写作模式提供文献搜索、开放全文/PDF 阅读、学术与小说写作、文档实际修改和审视；编程模式提供仓库检查、代码搜索、Git 差异、文件编辑和 Windows PowerShell 命令执行。聊天记忆、写作账本和编程记忆已接入运行时与桌面设置；语音合成（本地 GPT-SoVITS 便携语音包与云端 Fish Audio / 硅基流动 TTS）及 Live2D 口型同步已接入聊天与桌面陪伴模式。
+已支持聊天、写作和编程中的文件选择、拖拽上传及随消息发送。聊天模式已接入适配后的流萤人格资料，并可按需查询公开网页和实时天气；写作模式提供文献搜索、开放全文/PDF 阅读、学术与小说写作、文档实际修改和审视；编程模式提供仓库检查、代码搜索、Git 差异、文件编辑和 Windows PowerShell 命令执行。聊天记忆、写作账本和编程记忆已接入运行时与桌面设置；聊天与桌面陪伴支持自定义本地模型整合包与语音包、云端 TTS 和 Live2D 口型同步。
 
 ## 学术写作与文档修改
 
@@ -155,6 +157,8 @@ uv run --locked fireflyccw check
 
 ## 配置模型
 
+首次使用可参照 [模型 API 图文配置教程](docs/api-guide/API配置图文教程.md)，从获取密钥、添加服务商到刷新模型列表，均可在桌面端完成配置。
+
 ```powershell
 Copy-Item -LiteralPath .env.example -Destination .env
 notepad .env
@@ -199,9 +203,14 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 
 - 左侧显示当前模式的会话记录，点击“新对话 / 新的写作”新建；支持 `Ctrl+N`。
 - 顶部切换聊天、写作与编程，分别保留已选会话和当前窗口内的输入草稿。
-- `Enter` 发送、`Shift+Enter` 换行。后台执行 Deep Agents，完成后显示完整回复；当前没有逐 token 输出和停止按钮。
-- 回复绑定发起请求的会话，处理中切换模式不会把结果写入另一边。当前一次只运行一个请求。
-- 每个桌面写作或编程会话拥有独立项目范围；写作项目和代码工作区分别隔离。
+- 默认 `Enter` 发送、`Shift+Enter` 换行。聊天时连续发送的短消息可合并回应，回复过程中发出的追问会排队，当前回复结束后自动接上。
+- 不同聊天会话、不同写作或编程项目可并行执行。切换会话后可以查看后台任务、跳转或单独停止；同一项目一次只执行一个任务，避免同时修改文件。
+- 同一项目下的会话共享文件，分别保存写作方向和子模式，或编程工作方式和联网开关。切回会话时恢复选择。选择小说方向后新建项目，可用「小说创作」模板生成大纲、人物、伏笔和第一章。
+- 在项目欢迎页点「浏览文件」，或展开右侧文件面板。点文件名预览，点「编辑」修改源码、Markdown、TXT 或 LaTeX（最多 2 MB），用 `Ctrl+S` 保存。点「文件列表」可以再打开其他文件，切回标签时恢复光标和滚动位置。点「展开」放大编辑区，按 `Esc` 还原。未保存的草稿仅留在当前窗口。
+- 点「对照」可以查看草稿与磁盘文件的差异，也能选择该文件最近 10 次手动保存前的版本。可逐处采用左侧内容或载入整版，手动保存才会写入文件。项目任务执行期间暂停保存。若磁盘文件已被其他程序修改，核对后可选「保留草稿，更新基准」，再保存会用草稿覆盖核对过的磁盘版本。
+- 编程编辑器提供语法高亮、`Ctrl+F` 查找、`Ctrl+G` 跳行、`Tab` 和 `Shift+Tab` 批量缩进。大文件自动切换到纯文本显示。在开发或排错模式，打开右侧「项目终端」可按当前权限运行单行命令、停止执行、复制输出，用上下方向键调出本会话的手动命令。每条命令都从项目目录独立运行，不保留上一条命令的工作目录和环境变量，也不支持运行中输入。
+- 写作编辑器支持编辑、Markdown 预览和双栏视图，面板较窄时双栏上下排列。章节下拉框支持 Markdown 标题、中文章节和 LaTeX 章节命令。字数按原稿中的汉字和外文、数字词数估算，悬停可看明细。
+- 在编辑器选中文字，点「解释选段」或「润色选段」，会把路径、行号、选段和要求追加到输入框，确认后再发送。未选中文字时可引用文件路径。
 - 左下角“设置”打开完整设置中心：常规（默认启动模式、发送方式）、模型服务（多 API 卡片与聊天/写作/编程/图片/伴侣模型选择）、桌面角色（置顶、大小、位置）和数据与存储（本地目录）。模型服务首页保持简洁的提供商卡片：名称、自定义标签、配置状态点、编辑和删除；下方“添加模型提供商”新建连接，点击编辑才显示地址、密钥和模型配置。绿色状态点只表示已配置密钥，不代表在线检测成功。
 - 编辑页展开“模型与高级设置”，点击“刷新列表”仅更新当前接口的模型缓存。浮层菜单支持搜索、方向键、Enter 选择、Esc / 点击外部关闭。搜索无匹配时可直接使用输入的模型 ID；空列表不会自动发起网络请求。
 - 输入框旁的模型名称直接展开菜单，顶部可切换已保存的 API，下面显示该 API 的缓存模型。聊天、写作、编程、图片和桌面伴侣可分别保存模型选择；同名模型通过 API 身份区分。
@@ -233,14 +242,38 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 
 ### 语音合成（可选）
 
-在桌面端左下角「设置 → 语音合成」中可自由选择以下方案（仅聊天与桌面陪伴播报，写作和编程模式保持静音）：
+打开「设置 → 语音合成 → 本地模型」。先用「添加整合包」选解压后的引擎目录，再用「添加语音包」选音色目录，点击右上角试听。两个列表可以分别切换；每个整合包记住自己使用的语音包。移除记录不会删除磁盘文件。试听不会自动打开播报。
 
-- **本地 GPT-SoVITS v4（推荐，免费离线）**：
-  - **硬件要求**：推荐 **NVIDIA 独立显卡（6GB 及以上显存，支持 CUDA）**；4GB 显存可开启半精度（FP16）尝试；无 NVIDIA 独显 / 仅核显或纯 CPU 电脑建议直接选下方云端 TTS。
+- **使用流萤参考音**：添加 [ZipVoice 模型目录](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-zipvoice-distill-int8-zh-en-emilia.tar.bz2)，将 [vocos_24khz.onnx](https://github.com/k2-fsa/sherpa-onnx/releases/download/vocoder-models/vocos_24khz.onnx) 和 [lexicon-en-us.txt](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/lexicon-en-us.txt) 放在 `encoder*.onnx`、`decoder*.onnx`、`tokens.txt`、`lexicon.txt` 旁。导入流萤语音包，或选一段 16 位 PCM WAV 干声并填写对应台词。支持随情绪切换参考音。
+- **使用模型自带音色**：可直接添加 sherpa-onnx 格式的 [Piper / VITS](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-zh_CN-xiao_ya-medium-int8.tar.bz2) 或 [Kokoro](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_0.tar.bz2) 目录。保留 `tokens.txt` 和配套词典，Kokoro 还需 `voices.bin`。有多个主模型时直接选择 `.onnx` 文件。音色编号从 0 开始，示例 Kokoro 多语言包的小贝为 45。
+- **Qwen3-TTS Base**：将已装好 `qwen-tts` 和 `soundfile` 的 `runtime/python.exe` 或 `.venv/Scripts/python.exe` 和完整的 Base 模型目录 `model/` 放在同一个整合包根目录中。添加根目录后选择参考音语音包。[内置加载器](src/fireflyccw/voice/qwen3_base.py) 使用模型默认语速。
+- **GPT-SoVITS**：从同一个「添加整合包」入口选择带 `runtime` 和 `api.py` 或 `api_v2.py` 的目录。原有整合包与流萤语音包会自动出现在对应列表里。
+  - **硬件要求**：推荐 **NVIDIA 独立显卡（6GB 及以上显存，支持 CUDA）**；4GB 显存可开启半精度（FP16）尝试。
   1. 从 [GitHub Releases](https://github.com/whereareme/FireFlyCCW/releases) 下载可选附件 `firefly-v4-voice-pack.zip` 并解压（仅供个人学习与体验，严禁商用）；
   2. 下载官方 **GPT-SoVITS v4 Windows 整合包**（[官方中文语雀文档与国内网盘](https://www.yuque.com/baicaigongchang1145haoyuangong/ib3g1e) / [Hugging Face](https://huggingface.co/lj1995/GPT-SoVITS-windows-package)）并解压到纯英文目录；
-  3. 在设置页分别选择语音包文件夹和 GPT-SoVITS 整合包根目录，点击启动/测试即可自动后台托管运行（退出桌宠自动关闭释放显存）。
-- **云端 TTS（免显卡，填音色 ID 即用）**：支持 **Fish Audio** 与 **硅基流动（SiliconFlow）**，支持在设置页直接上传参考音频创建专属音色。
+  3. 在设置页依次选择 GPT-SoVITS 整合包根目录和语音包文件夹，点击「启动并试听」即可自动后台托管运行（退出桌宠自动关闭释放显存）。
+- **云端语音**：选服务商，点「去获取密钥」，登录后新建 API Key，复制回设置页，点「保存并试听」。[硅基流动](https://cloud.siliconflow.cn/account/ak) 可直接选中文预设，或上传参考音频创建音色。[Fish Audio](https://fish.audio/app/api-keys) 可留空使用默认声音，也可粘贴声音详情页链接或音色 ID。要沿用流萤的音色，可开启「使用流萤参考音」，每次合成时会将对应情绪的参考音和台词发送给当前服务商。模型、语速和地址在「更多设置」中。
+
+#### 自定义整合包和语音包
+
+其他 TTS 项目可将模型、推理脚本和环境放在同一目录，附带 `tts-engine.json`。用户只需选择整合包目录，不必单独指定脚本或启动服务。示例：
+
+```json
+{
+  "name": "我的本地引擎",
+  "engine": "my-tts",
+  "model": "model",
+  "python": "runtime/python.exe",
+  "adapter": "adapter.py",
+  "voice_mode": "reference"
+}
+```
+
+路径相对整合包根目录。`python` 留空时自动查找包内运行环境，找不到时使用应用的 Python。`adapter.py` 实现 `load_bundle(path, voice_pack)` 返回实例，以及 `synthesize(model, request, output_path)` 写出 16 位 PCM WAV；不需要在加载时读取音色的脚本也可实现 `load_model(path)`。`request` 包含 `text`、`sid`、`speed`、`mood`、`reference` 和 `voice_pack`，其中 `voice_pack` 包含 `pack_name`、`pack_dir`、可选的 `sid` 和 `files` 绝对路径映射。切换语音包后会重新加载。
+
+- 参考音模式 `reference`：语音包目录可只放 `default.wav` 和对应台词 `default.txt`（UTF-8），也可提供 `voice-pack.json`，如 `{"name":"流萤","default_ref":{"audio":"default.wav","text":"我先做个示范。"}}`。可选 `emotion_refs` 按情绪映射音频与文本。`request["reference"]` 提供 `ref_audio_path`、`prompt_text`、`prompt_lang`、`emotion_key`。旧流萤 v4 包的专属权重仅供 GPT-SoVITS 使用。
+- 资源模式 `custom`：可直接选择配套音色目录，或在其 `voice-pack.json` 中指定资源，如 `{"name":"我的音色","engine":"my-tts","files":{"speaker":"speaker.bin"}}`。`files` 里的路径相对语音包目录。标明 `engine` 的语音包只在对应整合包下显示。
+- 模型内置说话人也可保存成语音包，例如 `{"name":"小贝","engine":"kokoro","speaker_id":45}`。Kokoro 还支持选择含 `voices.bin` 的语音包目录。
 
 真实渲染验证：
 

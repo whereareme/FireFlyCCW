@@ -15,6 +15,7 @@ from fireflyccw.conversation.store import ConversationStore
 from .chat_network import ChatMemoryNetwork
 from .code_ledger import CODE_MEMORY_KINDS, GuardrailLockedError, open_code_ledger
 from .core import decode_row, utc_now
+from .extraction_events import auto_memory_setting, set_auto_memory
 from .extractors import backfill_chat_history, backfill_writing_project
 from .writing_ledger import open_writing_ledger
 
@@ -210,11 +211,7 @@ class MemoryBridge(QObject):
         try:
             network = self._chat()
             graph = network.export_graph(bool(include_dormant))
-            graph["conflicts"] = [
-                decode_row(row) for row in network.db.execute(
-                    "SELECT * FROM memory_nodes WHERE status='conflict' ORDER BY id"
-                )
-            ]
+            graph["auto_memory_enabled"] = auto_memory_setting(network.db)[0]
             return self._ok(graph=graph)
         except (OSError, ValueError, sqlite3.Error) as error:
             return self._error(error)
@@ -227,12 +224,43 @@ class MemoryBridge(QObject):
         network = None
         try:
             network = self._chat()
-            return self._ok(sources=network.list_sources(int(node_id)))
+            node = network.get_node(int(node_id))
+            versions = network.list_history(node["id"])
+            history = [item for item in versions if item["review_state"] == "accepted"]
+            sources = network.list_sources(node["id"])
+            # A corrected draft is not a former accepted fact. Keep its evidence
+            # visible without attributing the user's revised wording to the model.
+            if node["memory_origin"] == "manual" and any(
+                item["id"] == node["supersedes_id"] and item["review_state"] == "candidate" for item in versions
+            ):
+                sources.extend({**source, "before_edit": True}
+                               for source in network.list_sources(node["supersedes_id"]))
+            return self._ok(sources=sources, history=history)
         except (OSError, ValueError, sqlite3.Error) as error:
             return self._error(error)
         finally:
             if network:
                 network.close()
+
+    @Slot(bool, result=str)
+    def chatSetAutoMemory(self, enabled):
+        try:
+            with self._chat() as network:
+                set_auto_memory(network.db, bool(enabled))
+            self.changed.emit("chat")
+            return self._ok(auto_memory_enabled=bool(enabled))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return self._error(error)
+
+    @Slot(int, result=str)
+    def chatRestoreNode(self, node_id):
+        try:
+            with self._chat() as network:
+                node = network.restore_node(int(node_id))
+            self.changed.emit("chat")
+            return self._ok(node=node)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return self._error(error)
 
     @Slot(str, result=str)
     def chatSaveNode(self, payload_json):
@@ -242,7 +270,8 @@ class MemoryBridge(QObject):
             fields = {
                 key: payload[key] for key in (
                     "node_type", "label", "summary", "aliases", "pinned", "strength",
-                    "activation", "epistemic_type", "decay_rate", "valid_from",
+                    "activation", "epistemic_type", "decay_rate", "valid_from", "valid_to",
+                    "fact_key", "confidence", "sensitivity", "review_state",
                 ) if key in payload
             }
             if "id" in payload and payload["id"] not in (None, ""):
@@ -257,6 +286,34 @@ class MemoryBridge(QObject):
             self.changed.emit("chat")
             return self._ok(node=node)
         except (OSError, ValueError, TypeError, json.JSONDecodeError, sqlite3.Error) as error:
+            return self._error(error)
+        finally:
+            if network:
+                network.close()
+
+    @Slot(int, result=str)
+    def chatAcceptNode(self, node_id):
+        network = None
+        try:
+            network = self._chat()
+            node = network.accept_node(int(node_id))
+            self.changed.emit("chat")
+            return self._ok(node=node)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            return self._error(error)
+        finally:
+            if network:
+                network.close()
+
+    @Slot(int, result=str)
+    def chatRejectNode(self, node_id):
+        network = None
+        try:
+            network = self._chat()
+            node = network.reject_node(int(node_id))
+            self.changed.emit("chat")
+            return self._ok(node=node)
+        except (OSError, ValueError, sqlite3.Error) as error:
             return self._error(error)
         finally:
             if network:

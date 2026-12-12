@@ -65,6 +65,7 @@ class ConversationStore:
         with self.db:
             for table, name, definition in [
                 ("projects", "mode", "TEXT NOT NULL DEFAULT 'writing'"),
+                ("conversations", "workflow_json", "TEXT NOT NULL DEFAULT ''"),
                 ("attachments", "message_id", "INTEGER"),
                 ("messages", "status", "TEXT NOT NULL DEFAULT 'sent'"),
                 ("messages", "thinking_json", "TEXT NOT NULL DEFAULT ''"),
@@ -268,6 +269,13 @@ class ConversationStore:
         if row is None:
             raise ValueError("会话不存在")
         return dict(row)
+
+    def save_workflow(self, key: str, values: dict) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE conversations SET workflow_json=? WHERE id=? AND mode IN ('writing','code')",
+                (json.dumps(values), key),
+            )
 
     def rename(self, key: str, title: str) -> dict:
         self.get(key)
@@ -524,8 +532,15 @@ class ConversationStore:
                 (attachment_id, key),
             )
 
+    def delete_message(self, key: str, message_id: int) -> bool:
+        with self.db:
+            cur = self.db.execute(
+                "DELETE FROM messages WHERE conversation_id=? AND id=?", (key, message_id),
+            )
+        return cur.rowcount > 0
+
     def append(self, key: str, role: str, content: str, thinking: dict | None = None,
-               review: dict | None = None) -> int:
+               review: dict | None = None, *, superseded_error_id: int | None = None) -> int:
         item = self.get(key)
         thinking = bounded_thinking(thinking)
         raw = json.dumps(thinking, ensure_ascii=False) if thinking else ""
@@ -546,6 +561,9 @@ class ConversationStore:
             if item["project_id"]:
                 self.db.execute("UPDATE projects SET updated_at=strftime('%Y-%m-%dT%H:%M:%f','now') WHERE id=?",
                                 (item["project_id"],))
+            # Insert first so SQLite cannot reuse the old error's id. Commit both together.
+            if superseded_error_id is not None:
+                self.db.execute("DELETE FROM messages WHERE conversation_id=? AND id=?", (key, superseded_error_id))
         return cursor.lastrowid
 
     def update_thinking(self, key: str, message_id: int, thinking: dict) -> bool:

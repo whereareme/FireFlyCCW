@@ -2107,12 +2107,25 @@ class Live2DWindow(QWidget):
     _DRAG_MOVE_COALESCE_MS = 8
     _BUBBLE_REPOSITION_MS = 16
     _SYSTEM_MOVE_GUARD_MS = 120
+    _HEALTH_CHECK_DELAY_MS = 1200
+    _RECOVERY_WINDOW_S = 60.0
+    _MAX_RECOVERIES_PER_WINDOW = 3
 
     def __init__(self, url: str, *, check: bool = False, screenshot: Path | None = None, data_root: Path = DATA_ROOT):
         super().__init__()
+        self._url = url
         self.check = check
         self.screenshot = screenshot
         self.ready = False
+        self._recovering = False
+        self._recovery_timestamps: list[float] = []
+        self._health_check_seq = 0
+        self._health_check_mood = ""
+        self._health_check_frames: int | None = None
+        self._health_check_timer = QTimer(self)
+        self._health_check_timer.setSingleShot(True)
+        self._health_check_timer.setInterval(self._HEALTH_CHECK_DELAY_MS)
+        self._health_check_timer.timeout.connect(self._verify_frame_progress)
         self.verifying = False
         self.press_position = None
         self.window_position = None
@@ -2235,7 +2248,7 @@ class Live2DWindow(QWidget):
         page = Live2DPage(self.view)
         page.setBackgroundColor(QColor(0, 0, 0, 0))
         self.view.setPage(page)
-        page.renderProcessTerminated.connect(lambda *_: self.failed("WebEngine 渲染进程退出"))
+        page.renderProcessTerminated.connect(self._on_render_process_terminated)
         self.view.loadFinished.connect(self.loaded)
         self.view.setGeometry(self.rect())
         self.poll = QTimer(self)
@@ -2283,12 +2296,157 @@ class Live2DWindow(QWidget):
             self.failed("Live2D 页面加载失败")
 
     def failed(self, message: str):
+        self.ready = False
+        self._recovering = False
         self.poll.stop()
         self.deadline.stop()
+        health_timer = getattr(self, "_health_check_timer", None)
+        if health_timer is not None:
+            health_timer.stop()
         print(message, flush=True)
         self.setToolTip(message)
         if self.check:
             QApplication.instance().exit(1)
+
+    def _on_render_process_terminated(self, *_args):
+        self._recover_renderer("WebEngine 渲染进程退出", pending_mood=getattr(self, "current_mood", "idle"))
+
+    def _recover_renderer(self, reason: str, *, pending_mood: str | None = None) -> bool:
+        if getattr(self, "check", False):
+            self.failed(reason)
+            return False
+        target_mood = pending_mood or getattr(self, "_pending_mood", None) or getattr(self, "current_mood", "idle")
+        if getattr(self, "_recovering", False):
+            self._pending_mood = target_mood
+            return True
+        now = time.monotonic()
+        window_s = getattr(self, "_RECOVERY_WINDOW_S", 60.0)
+        max_retries = getattr(self, "_MAX_RECOVERIES_PER_WINDOW", 3)
+        history = [ts for ts in getattr(self, "_recovery_timestamps", []) if now - ts < window_s]
+        if len(history) >= max_retries:
+            self._recovery_timestamps = history
+            self.failed(f"{reason}（已达自动恢复上限）")
+            return False
+        history.append(now)
+        self._recovery_timestamps = history
+        logger.warning("Recovering Live2D renderer: %s", reason)
+        self._recovering = True
+        self.ready = False
+        self._pending_mood = target_mood
+        self.state = {}
+        self._drag_optimizing = False
+        self._system_move_active = False
+        self._system_move_pending = False
+        health_timer = getattr(self, "_health_check_timer", None)
+        if health_timer is not None:
+            health_timer.stop()
+        view = getattr(self, "view", None)
+        if view is not None and hasattr(view, "setUpdatesEnabled"):
+            view.setUpdatesEnabled(True)
+        deadline = getattr(self, "deadline", None)
+        if deadline is not None:
+            deadline.start(60000)
+        poll = getattr(self, "poll", None)
+        if poll is not None:
+            poll.start()
+        url = getattr(self, "_url", "")
+        if view is not None and url and hasattr(view, "load"):
+            view.load(QUrl(url))
+        return True
+
+    def _probe_renderer_health(self, mood: str) -> None:
+        if getattr(self, "check", False) or getattr(self, "_recovering", False):
+            return
+        view = getattr(self, "view", None)
+        page = view.page() if view is not None and callable(getattr(view, "page", None)) else None
+        run_js = getattr(page, "runJavaScript", None) if page is not None else None
+        if not callable(run_js):
+            return
+        seq = getattr(self, "_health_check_seq", 0) + 1
+        self._health_check_seq = seq
+        self._health_check_mood = mood
+        self._health_check_frames = None
+        health_timer = getattr(self, "_health_check_timer", None)
+        if health_timer is not None:
+            health_timer.stop()
+        run_js(
+            "(() => { const api = window.fireAgentLive2D; "
+            "return api && typeof api.health === 'function' ? JSON.stringify(api.health()) : ''; })()",
+            lambda raw, expected=seq, target=mood: self._on_health_probe(raw, seq=expected, mood=target),
+        )
+
+    def _on_health_probe(self, raw, *, seq: int, mood: str) -> None:
+        if seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False) or getattr(self, "check", False):
+            return
+        if not isinstance(raw, str) or not raw:
+            self._recover_renderer("Live2D 渲染脚本无响应", pending_mood=mood)
+            return
+        try:
+            health = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            self._recover_renderer("Live2D 健康检查数据异常", pending_mood=mood)
+            return
+        if not isinstance(health, dict) or not health.get("ready") or health.get("disposed") or health.get("contextLost") or health.get("error"):
+            reason = str(health.get("error") or "Live2D 渲染上下文异常") if isinstance(health, dict) else "Live2D 渲染状态异常"
+            self._recover_renderer(reason, pending_mood=mood)
+            return
+        if health.get("paused") and not self._is_drag_in_progress():
+            self.command("setPaused", False)
+            self.command("setMood", mood)
+        self._health_check_frames = int(health.get("frames", 0))
+        health_timer = getattr(self, "_health_check_timer", None)
+        if health_timer is not None and self.isVisible() and not self._is_drag_in_progress():
+            health_timer.start()
+
+    def _verify_frame_progress(self) -> None:
+        if (
+            not getattr(self, "ready", False)
+            or getattr(self, "_recovering", False)
+            or getattr(self, "check", False)
+            or not self.isVisible()
+            or self._is_drag_in_progress()
+        ):
+            return
+        before = getattr(self, "_health_check_frames", None)
+        if before is None:
+            return
+        view = getattr(self, "view", None)
+        page = view.page() if view is not None and callable(getattr(view, "page", None)) else None
+        run_js = getattr(page, "runJavaScript", None) if page is not None else None
+        if not callable(run_js):
+            return
+        seq = getattr(self, "_health_check_seq", 0)
+        mood = getattr(self, "_health_check_mood", "") or getattr(self, "current_mood", "idle")
+        run_js(
+            "(() => { const api = window.fireAgentLive2D; "
+            "return api && typeof api.health === 'function' ? JSON.stringify(api.health()) : ''; })()",
+            lambda raw, expected=seq, prev=before, target=mood: self._on_frame_progress(
+                raw, seq=expected, before=prev, mood=target,
+            ),
+        )
+
+    def _on_frame_progress(self, raw, *, seq: int, before: int, mood: str) -> None:
+        if seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False) or getattr(self, "check", False):
+            return
+        if not self.isVisible() or self._is_drag_in_progress():
+            return
+        if not isinstance(raw, str) or not raw:
+            self._recover_renderer("Live2D 渲染帧检测无响应", pending_mood=mood)
+            return
+        try:
+            health = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            self._recover_renderer("Live2D 渲染帧检测异常", pending_mood=mood)
+            return
+        if (
+            not isinstance(health, dict)
+            or not health.get("ready")
+            or health.get("disposed")
+            or health.get("contextLost")
+            or health.get("error")
+            or int(health.get("frames", 0)) <= before
+        ):
+            self._recover_renderer("Live2D 渲染帧停滞", pending_mood=mood)
 
     def command(self, method: str, *args):
         if self.ready:
@@ -2358,7 +2516,19 @@ class Live2DWindow(QWidget):
             view.setUpdatesEnabled(True)
         if not getattr(self, "ready", False):
             self._pending_mood = mood
+            poll = getattr(self, "poll", None)
+            if (
+                not getattr(self, "check", False)
+                and not getattr(self, "_recovering", False)
+                and getattr(self, "_url", "")
+                and (poll is None or not poll.isActive())
+            ):
+                self._recover_renderer("Live2D 未就绪", pending_mood=mood)
         self.command("setMood", mood)
+        if getattr(self, "ready", False) and not getattr(self, "check", False):
+            probe = getattr(self, "_probe_renderer_health", None)
+            if callable(probe):
+                probe(mood)
         if view is not None and callable(getattr(view, "update", None)):
             view.update()
         menu = getattr(self, "desktop_menu", None)
@@ -2450,6 +2620,7 @@ class Live2DWindow(QWidget):
             return
         if not self.ready:
             self.ready = True
+            self._recovering = False
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
@@ -3626,6 +3797,12 @@ class Live2DWindow(QWidget):
             str(getattr(self, "overlay_toggle_hotkey", "")),
         )
         menu.popup_at(position)
+        if not getattr(self, "_system_move_active", False):
+            view = getattr(self, "view", None)
+            if view is not None and hasattr(view, "updatesEnabled") and not view.updatesEnabled():
+                view.setUpdatesEnabled(True)
+            if getattr(self, "ready", False) and not self._is_drag_in_progress():
+                self.command("setPaused", False)
         self.request_mood_sync()
 
     def restart(self):
@@ -3635,7 +3812,8 @@ class Live2DWindow(QWidget):
 
     def closeEvent(self, event):
         if self.conversation_window and (
-            self.conversation_window.bridge.busy_id
+            getattr(self.conversation_window.bridge, "has_active_runs", False)
+            or bool(getattr(self.conversation_window.bridge, "busy_id", None))
             or self.conversation_window.settings.worker
             or getattr(self.conversation_window.settings, "quota_worker", None)
             or (
@@ -3670,6 +3848,9 @@ class Live2DWindow(QWidget):
                 self.live_watch_bar = None
             self.poll.stop()
             self.deadline.stop()
+            health_timer = getattr(self, "_health_check_timer", None)
+            if health_timer is not None:
+                health_timer.stop()
             self._system_move_active = False
             self._clear_drag_state()
             self._end_drag_optimization()
@@ -3808,6 +3989,8 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
                     window.live_watch_bar.close()
                 window.poll.stop()
                 window.deadline.stop()
+                if getattr(window, "_health_check_timer", None) is not None:
+                    window._health_check_timer.stop()
                 window.tap_timer.stop()
                 window._focus_timer.stop()
                 if getattr(window, "_global_focus_timer", None) is not None:

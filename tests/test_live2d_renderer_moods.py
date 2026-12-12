@@ -619,6 +619,9 @@ class Live2DRendererQtWebEngineIntegrationTests(unittest.TestCase):
             if not (state.get("ready") and state.get("webgl") and state.get("frames", 0) > 5):
                 self.skipTest(f"Live2D renderer did not reach active WebGL frames: {state}")
 
+            # First use of a menu item must work even if later asset requests are aborted.
+            server.close()
+
             # Attach probe AFTER renderer.js registered its beforeModelUpdate listener so we read final params.
             attached = run_js("""
 (function() {
@@ -1204,6 +1207,271 @@ await new Promise(r => globalThis.setTimeout(r, 5));
 if (motionState.currentGroup !== null) throw new Error("Stale smile motion was not stopped after switching to cat");
 """
         _run_node(script)
+
+    def test_long_run_resilience_wakes_hidden_paused_clears_null_cache_and_handles_webgl_loss(self):
+        script = f"""
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync({json.dumps(str(RENDERER))}, "utf8");
+const window = {{}};
+const stage = {{ clientWidth: 200, clientHeight: 200 }};
+const status = {{ textContent: "" }};
+const canvasListeners = {{}};
+const canvas = {{
+  style: {{ transform: "" }},
+  addEventListener(type, fn) {{ canvasListeners[type] = fn; }},
+  removeEventListener(type, fn) {{ if (canvasListeners[type] === fn) delete canvasListeners[type]; }},
+}};
+const events = [];
+const modelUpdates = [];
+let fromOptions = null;
+
+const exprHappyObj = {{ name: "expression10.exp3" }};
+const exprManager = {{
+  expressions: [{{ name: "expression00.exp3" }}, null, exprHappyObj],
+  currentExpression: exprHappyObj,
+  reserveExpressionIndex: 1,
+  getExpressionIndex(name) {{
+    return ["expression00.exp3", "expression5.exp3", "expression10.exp3"].indexOf(name);
+  }},
+  restoreExpression() {{ events.push("restoreExpression"); }},
+}};
+const motionGroupsCache = {{
+  "表情组": [{{}}, null, {{}}],
+}};
+const motionManager = {{
+  state: {{ reset() {{}} }},
+  expressionManager: exprManager,
+  motionGroups: motionGroupsCache,
+  stopAllMotions() {{}},
+}};
+
+const model = {{
+  scale: {{ set() {{}} }},
+  internalModel: {{
+    coreModel: {{ setParameterValueById() {{}} }},
+    motionManager,
+    focusController: {{ focus() {{}} }},
+    on() {{}},
+  }},
+  update(dt) {{ modelUpdates.push(dt); }},
+  getLocalBounds: () => ({{ x: 0, y: 0, width: 100, height: 100 }}),
+  getBounds: () => ({{ x: 0, y: 0, width: 100, height: 100 }}),
+  expression: async name => {{
+    events.push("expr:" + name);
+    const idx = exprManager.getExpressionIndex(name);
+    if (exprManager.expressions[idx] === null) return false;
+    if (exprManager.expressions[idx] && exprManager.expressions[idx] === exprManager.currentExpression) return false;
+    exprManager.expressions[idx] = {{ name }};
+    exprManager.currentExpression = exprManager.expressions[idx];
+    return true;
+  }},
+  motion: async (group, index) => {{
+    events.push(`motion:${{group}}:${{index}}`);
+    if (motionGroupsCache[group]?.[index] === null) return false;
+    return true;
+  }},
+  destroy() {{}},
+  focus() {{}},
+}};
+
+const config = {{
+  enabled: true,
+  modelUrl: "model.json",
+  modelName: "test",
+  motionGroups: {{ "表情组": ["回正", "生气（按键）", "嘻嘻（按键）"] }},
+  motionDurations: {{ "表情组:回正": 1.633, "表情组:生气（按键）": 1.633, "表情组:嘻嘻（按键）": 1.633 }},
+  motionSounds: {{}},
+}};
+
+let tickCb = null;
+const ticker = {{
+  maxFPS: 0,
+  started: true,
+  deltaMS: 3600000,
+  add(fn) {{ tickCb = fn; }},
+  stop() {{ this.started = false; events.push("ticker.stop"); }},
+  start() {{ this.started = true; events.push("ticker.start"); }},
+}};
+const app = {{
+  renderer: {{ gl: {{}} }},
+  stage: {{ addChild() {{}} }},
+  ticker,
+  stop() {{ events.push("app.stop"); }},
+  start() {{ events.push("app.start"); }},
+  destroy() {{}},
+}};
+
+const PIXI = {{
+  live2d: {{
+    config: {{}},
+    Live2DModel: {{
+      from: async (_url, opts) => {{ fromOptions = opts; return model; }},
+    }},
+  }},
+  Application: function() {{ return app; }},
+}};
+window.PIXI = PIXI;
+window.Live2DCubismCore = {{}};
+
+const document = {{
+  hidden: false,
+  querySelector(s) {{
+    if (s === "#stage") return stage;
+    if (s === "#status") return status;
+    if (s === "canvas") return canvas;
+    return {{}};
+  }},
+  addEventListener() {{}},
+}};
+
+const context = {{
+  window, PIXI, console, Promise, Math,
+  setTimeout: () => 1, clearTimeout() {{}},
+  setInterval: () => 2, clearInterval() {{}},
+  ResizeObserver: class {{ observe() {{}} disconnect() {{}} }},
+  fetch: async () => ({{ ok: true, json: async () => config }}),
+  document,
+}};
+
+vm.runInNewContext(source, context);
+await new Promise(r => globalThis.setTimeout(r, 10));
+
+// 1. Unified single ticker: autoUpdate is false and huge sleep deltaMS is clamped <= 100ms.
+if (fromOptions?.autoUpdate !== false) throw new Error("Expected autoUpdate: false, got " + JSON.stringify(fromOptions));
+tickCb();
+if (modelUpdates.length !== 1 || modelUpdates[0] !== 100) {{
+  throw new Error("Expected clamped dt === 100, got " + JSON.stringify(modelUpdates));
+}}
+
+// 2. Stuck document.hidden + renderPaused must still wake on explicit setMood.
+window.fireAgentLive2D.setPaused(true);
+document.hidden = true;
+events.length = 0;
+window.fireAgentLive2D.setMood("angry");
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (!ticker.started || window.fireAgentLive2DState.paused !== false) {{
+  throw new Error("setMood failed to wake paused/hidden renderer");
+}}
+if (exprManager.expressions[1] === null || motionGroupsCache["表情组"][1] === null) {{
+  throw new Error("Poisoned null expression/motion cache entries were not cleared before retry");
+}}
+if (exprManager.reserveExpressionIndex !== -1) {{
+  throw new Error("Stale reserveExpressionIndex was not cleared");
+}}
+
+// 3. Desynced activeExpression still calls restoreExpression when ExpressionManager already holds target.
+exprManager.currentExpression = exprHappyObj;
+events.length = 0;
+window.fireAgentLive2D.setMood("happy");
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (!events.includes("restoreExpression") || !window.fireAgentLive2DState.expressionApplied) {{
+  throw new Error("Expected restoreExpression when manager already had target expression: " + JSON.stringify(events));
+}}
+
+// 4. WebGL context loss stops rendering and flags health; restore resumes and re-applies lastMood.
+events.length = 0;
+let prevented = false;
+canvasListeners.webglcontextlost({{ preventDefault() {{ prevented = true; }} }});
+if (!prevented || !window.fireAgentLive2D.health().contextLost || ticker.started) {{
+  throw new Error("webglcontextlost did not pause and flag contextLost");
+}}
+events.length = 0;
+canvasListeners.webglcontextrestored();
+await new Promise(r => globalThis.setTimeout(r, 5));
+if (window.fireAgentLive2D.health().contextLost || !ticker.started) {{
+  throw new Error("webglcontextrestored did not resume rendering");
+}}
+"""
+        _run_node(script)
+
+    def test_desktop_live2d_watchdog_recovers_on_crash_context_loss_and_frozen_frames(self):
+        from unittest.mock import Mock
+        from fireflyccw.desktop import Live2DWindow
+
+        class _StubWindow:
+            _RECOVERY_WINDOW_S = 60.0
+            _MAX_RECOVERIES_PER_WINDOW = 3
+
+            def __init__(self):
+                self._url = "http://127.0.0.1:9999/live2d.html"
+                self.check = False
+                self.ready = True
+                self._recovering = False
+                self._recovery_timestamps = []
+                self._health_check_seq = 0
+                self._health_check_mood = ""
+                self._health_check_frames = None
+                self._health_check_timer = Mock()
+                self.current_mood = "happy"
+                self._pending_mood = None
+                self.state = {"ready": True, "frames": 10}
+                self._drag_optimizing = False
+                self._system_move_active = False
+                self._system_move_pending = False
+                self.poll = Mock()
+                self.deadline = Mock()
+                self.view = Mock()
+                self.view.updatesEnabled.return_value = True
+                self.commands = []
+                self.failed_messages = []
+
+            def isVisible(self):
+                return True
+
+            def _is_drag_in_progress(self):
+                return False
+
+            def command(self, method, *args):
+                self.commands.append((method, args))
+
+            def failed(self, message):
+                self.ready = False
+                self._recovering = False
+                self.failed_messages.append(message)
+
+        win = _StubWindow()
+        win._recover_renderer = Live2DWindow._recover_renderer.__get__(win)
+        win._on_render_process_terminated = Live2DWindow._on_render_process_terminated.__get__(win)
+        win._on_health_probe = Live2DWindow._on_health_probe.__get__(win)
+        win._on_frame_progress = Live2DWindow._on_frame_progress.__get__(win)
+
+        # 1. Renderer process termination triggers reload & preserves pending mood.
+        win._on_render_process_terminated()
+        self.assertFalse(win.ready)
+        self.assertTrue(win._recovering)
+        self.assertEqual(win._pending_mood, "happy")
+        self.assertEqual(win.view.load.call_count, 1)
+        win.poll.start.assert_called_once()
+
+        # 2. Frozen frame count after health probe triggers recovery.
+        win.ready = True
+        win._recovering = False
+        win._health_check_seq = 5
+        win._on_health_probe(json.dumps({"ready": True, "frames": 42, "paused": False}), seq=5, mood="angry")
+        self.assertEqual(win._health_check_frames, 42)
+        win._health_check_timer.start.assert_called_once()
+        win._on_frame_progress(json.dumps({"ready": True, "frames": 42}), seq=5, before=42, mood="angry")
+        self.assertFalse(win.ready)
+        self.assertTrue(win._recovering)
+        self.assertEqual(win._pending_mood, "angry")
+        self.assertEqual(win.view.load.call_count, 2)
+
+        # 3. Context lost triggers recovery; 4th failure in window hits cap and calls failed().
+        win.ready = True
+        win._recovering = False
+        win._health_check_seq = 6
+        win._on_health_probe(json.dumps({"ready": True, "contextLost": True, "frames": 10}), seq=6, mood="cat")
+        self.assertEqual(win.view.load.call_count, 3)
+
+        win.ready = True
+        win._recovering = False
+        win._health_check_seq = 7
+        win._on_health_probe("", seq=7, mood="cat")
+        self.assertEqual(win.view.load.call_count, 3)
+        self.assertEqual(len(win.failed_messages), 1)
+        self.assertIn("自动恢复上限", win.failed_messages[0])
 
 
 if __name__ == "__main__":

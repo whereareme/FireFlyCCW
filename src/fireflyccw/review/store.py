@@ -24,6 +24,7 @@ from .documents import FORMATS, decode, extract_docx_text, parse, parse_docx
 
 PREVIEWABLE = set(FORMATS)
 TRACKED = {".md", ".markdown", ".txt", ".tex", ".latex", ".docx"}
+TEXT_DOCUMENTS = TRACKED - {".docx"}
 MAX_FILE_BYTES = 50 * 1024 * 1024
 CODE_MAX_FILE_BYTES = 2 * 1024 * 1024
 CODE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico", ".svg"}
@@ -406,6 +407,13 @@ class ReviewStore:
                 CREATE TABLE IF NOT EXISTS attachment_imports (
                     source_id TEXT PRIMARY KEY, path TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS editor_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target TEXT NOT NULL,
+                    saved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    content TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS editor_history_target ON editor_history(target, id);
             """)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(review_runs)")}
             if "baseline_truncated" not in columns:
@@ -660,6 +668,8 @@ class ReviewStore:
                 result["supported"] = True
             else:
                 result["supported"] = self._code_supported(path, metadata)
+        if result["kind"] == "file":
+            result["editable"] = result["supported"] and self.can_edit(result["suffix"], result["size"])
         return result
 
     def list_dir(self, relative=""):
@@ -1195,7 +1205,7 @@ class ReviewStore:
             raise ValueError("项目文件路径无效。")
         return path
 
-    def _atomic_write(self, path, data):
+    def _atomic_write(self, path, data, *, expected_stat=None):
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
@@ -1207,6 +1217,14 @@ class ReviewStore:
                     resolve_path(self.files_root, path)
                     resolve_path(self.files_root, temporary)
                 stream.write(data)
+            if expected_stat is not None:
+                current = path.lstat()
+                if (not os.path.samestat(current, expected_stat)
+                        or current.st_mtime_ns != expected_stat.st_mtime_ns
+                        or current.st_size != expected_stat.st_size):
+                    raise ValueError("文件已在别处修改，请重新载入。")
+                if os.name != "nt":
+                    temporary.chmod(stat.S_IMODE(current.st_mode))
             os.replace(temporary, path)
         finally:
             if temporary is not None:
@@ -1340,6 +1358,88 @@ class ReviewStore:
         lines[start:end] = replacement
         self._atomic_write(target, "".join(lines).encode(encoding))
         return self.scan_run(run_id, only_path=path)
+
+    def can_edit(self, suffix, size):
+        if size > CODE_MAX_FILE_BYTES:
+            return False
+        if self.mode == "writing":
+            return suffix in TEXT_DOCUMENTS
+        return suffix not in BINARY_EXTENSIONS and suffix not in CODE_IMAGE_EXTENSIONS
+
+    @staticmethod
+    def _editor_version(target, data):
+        # Include the resolved filename: rebinding a project must invalidate old buffers.
+        return _sha(os.fsencode(target) + b"\0" + data)
+
+    def _editor_source(self, path):
+        target, metadata = self._tracked_snapshot_path(path)
+        if metadata is None:
+            raise ValueError("文件已移动或删除。")
+        if not self.can_edit(target.suffix.lower(), metadata.st_size):
+            raise ValueError("仅支持编辑不超过 2 MB 的纯文本。")
+        with target.open("rb") as stream:
+            data = stream.read(CODE_MAX_FILE_BYTES + 1)
+        if len(data) > CODE_MAX_FILE_BYTES:
+            raise ValueError("仅支持编辑不超过 2 MB 的文本。")
+        text, encoding = decode(data)
+        return target, metadata, self._editor_version(target, data), text, encoding
+
+    def read_editor(self, path):
+        _, _, version, text, encoding = self._editor_source(path)
+        return {"version": version, "content": text, "encoding": encoding}
+
+    def compare_editor(self, path, revision, draft):
+        target, _, version, disk, encoding = self._editor_source(path)
+        if len(draft) > CODE_MAX_FILE_BYTES:
+            raise ValueError("草稿过大，暂时无法对照。")
+        identity = os.path.normcase(str(target))
+        with self.connect() as db:
+            history = [dict(row) for row in db.execute(
+                "SELECT id, datetime(saved_at, 'localtime') AS saved_at FROM editor_history "
+                "WHERE target=? ORDER BY id DESC", (identity,))]
+            if revision:
+                row = db.execute("SELECT content FROM editor_history WHERE target=? AND id=?",
+                                 (identity, revision)).fetchone()
+                if row is None:
+                    raise ValueError("此版本已过期，请重新打开版本对照。")
+                before = row["content"]
+            else:
+                before = disk
+        before = before.replace("\r\n", "\n").replace("\r", "\n")
+        # Keep the synchronous WebChannel call bounded even for generated or repetitive files.
+        blocks = None
+        if len(before) + len(draft) <= 400_000 and before.count("\n") + draft.count("\n") <= 6000:
+            blocks = difflib.SequenceMatcher(None, before.split("\n"), draft.split("\n")).get_opcodes()
+        return {"history": history, "content": before, "blocks": blocks,
+                "disk_version": version, "disk_encoding": encoding}
+
+    def save_editor(self, path, version, content):
+        target, metadata, current, original, encoding = self._editor_source(path)
+        if current != version:
+            raise ValueError("磁盘文件已修改，草稿仍在。请打开「对照」核对两个版本。")
+        if "\x00" in content or len(content) > CODE_MAX_FILE_BYTES:
+            raise ValueError("仅支持保存不超过 2 MB 的纯文本。")
+        # A browser textarea normalizes all line endings to LF.
+        endings = re.findall(r"\r\n?|\n", original)
+        newline = endings[0] if endings else "\n"
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
+        if len(set(endings)) > 1:
+            remaining = iter(endings)
+            content = re.sub("\n", lambda _: next(remaining, newline), content)
+        else:
+            content = content.replace("\n", newline)
+        data = content.encode(encoding)
+        if len(data) > CODE_MAX_FILE_BYTES:
+            raise ValueError("保存后的文件不能超过 2 MB。")
+        if content != original:
+            identity = os.path.normcase(str(target))
+            with self.connect() as db:
+                db.execute("INSERT INTO editor_history(target, content) VALUES (?,?)", (identity, original))
+                db.execute("""DELETE FROM editor_history WHERE target=? AND id NOT IN (
+                    SELECT id FROM editor_history WHERE target=? ORDER BY id DESC LIMIT 10
+                )""", (identity, identity))
+                self._atomic_write(target, data, expected_stat=metadata)
+        return {"version": self._editor_version(target, data) if content != original else current}
 
     def read_file_preview(self, path):
         target = self._path(path)

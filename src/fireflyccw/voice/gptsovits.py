@@ -29,10 +29,10 @@ class WavAudio:
 def parse_wav_pcm(wav_bytes: bytes) -> WavAudio:
     """Parse WAV bytes (including streaming 0xFFFFFFFF chunk sizes) into int16 PCM."""
     if not isinstance(wav_bytes, (bytes, bytearray)) or len(wav_bytes) < 44:
-        raise GPTSoVITSError("GPT-SoVITS 返回的音频数据过短或格式无效。")
+        raise GPTSoVITSError("语音服务返回的音频数据过短或格式无效。")
     data = bytes(wav_bytes)
     if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-        raise GPTSoVITSError("GPT-SoVITS 返回的内容不是有效的 WAV 音频。")
+        raise GPTSoVITSError("语音服务没有返回有效的 WAV 音频，请确认接口支持 WAV 格式。")
 
     offset = 12
     total_len = len(data)

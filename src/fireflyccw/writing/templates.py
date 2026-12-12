@@ -125,8 +125,28 @@ ACADEMIC_TEMPLATES = {
 }
 
 
-def list_academic_templates() -> list[dict]:
-    return [{"id": key, "name": value["name"], "summary": value["summary"], "citation_style": value["citation_style"], "files": [*value["files"], *(f"{item}/" for item in value["dirs"]) ]} for key, value in ACADEMIC_TEMPLATES.items()]
+NOVEL_TEMPLATES = {
+    "novel": {
+        "name": "小说创作",
+        "summary": "从故事大纲、人物档案和第一章开始。",
+        "files": {
+            "outline.md": "# 故事大纲\n\n## 故事起点\n\n## 核心冲突\n\n## 转折与结局\n\n## 章节安排\n",
+            "notes/人物.md": "# 人物档案\n\n## 主角\n\n- 目标：\n- 阻力：\n- 说话习惯：\n- 已知信息：\n",
+            "notes/伏笔.md": "# 伏笔与回收\n\n| 线索 | 埋设章节 | 知情人物 | 回收章节 |\n| --- | --- | --- | --- |\n",
+            "drafts/01_第一章.md": "# 第一章\n\n",
+        },
+        "dirs": [],
+    },
+    "none": ACADEMIC_TEMPLATES["none"],
+}
+
+
+def list_academic_templates(*, novel=False) -> list[dict]:
+    templates = NOVEL_TEMPLATES if novel else ACADEMIC_TEMPLATES
+    return [{"id": key, "name": value["name"], "summary": value["summary"],
+             "citation_style": value.get("citation_style", ""),
+             "files": [*value["files"], *(f"{item}/" for item in value["dirs"])]}
+            for key, value in templates.items()]
 
 
 def apply_academic_template(root: Path, template_id: str, *, title: str = "", author: str = "", target_dir: str = "/") -> dict:
@@ -134,10 +154,10 @@ def apply_academic_template(root: Path, template_id: str, *, title: str = "", au
         if not isinstance(value, str) or any(ord(c) < 32 for c in value) or len(value) > 300:
             raise ValueError(f"{label} \u5fc5\u987b\u4e3a\u4e0d\u8d85\u8fc7 300 \u5b57\u7b26\u4e14\u4e0d\u542b\u63a7\u5236\u5b57\u7b26\u7684\u6587\u672c\u3002")
     root = Path(root).expanduser().resolve()
-    if template_id not in ACADEMIC_TEMPLATES:
+    template = ACADEMIC_TEMPLATES.get(template_id) or NOVEL_TEMPLATES.get(template_id)
+    if not template:
         raise ValueError(f"\u672a\u77e5\u5b66\u672f\u6a21\u677f\uff1a{template_id}")
     base = _safe_relative(root, target_dir)
-    template = ACADEMIC_TEMPLATES[template_id]
     created, skipped = [], []
     created_paths, created_dirs = [], []
 

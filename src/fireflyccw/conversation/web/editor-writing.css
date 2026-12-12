@@ -1,0 +1,115 @@
+#editor-mode-tools .writing-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 10px 7px;
+  font-size: var(--xs);
+  line-height: 1.5;
+  white-space: nowrap;
+  container: writing-tools / inline-size;
+}
+
+.writing-tools .writing-modes {
+  display: flex;
+  flex: none;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.writing-modes button {
+  padding: 3px 9px;
+  border-radius: 6px;
+  color: var(--ink-secondary);
+}
+.writing-modes button:hover { background: var(--surface-hover); }
+.writing-modes button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.writing-tools .writing-chapters {
+  flex: 0 1 96px;
+  min-width: 56px;
+  height: 26px;
+  padding-inline: 6px 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.writing-chapters:disabled { color: var(--muted); cursor: default; }
+.writing-chapters:enabled:hover { color: var(--accent); border-color: var(--accent-ring); }
+.writing-chapters option { background: var(--surface); color: var(--ink); }
+.writing-tools .writing-count {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@container writing-tools (max-width: 320px) {
+  .writing-tools .writing-modes, .writing-tools .writing-chapters { font-size: 12px; }
+  .writing-modes button { padding-inline: 5px; }
+  .writing-tools .writing-count { font-size: 11px; }
+}
+
+#editor-panes[data-writing-view="preview"] > .editor-buffer { display: none; }
+#editor-panes[data-writing-view="split"] {
+  container: writing-panes / inline-size;
+  flex-wrap: wrap;
+}
+#editor-panes[data-writing-view="split"] > .writing-preview {
+  border-inline-start: 1px solid var(--line-strong);
+}
+
+#editor-panes > .writing-preview {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 14px 16px;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--body);
+  line-height: 1.9;
+  user-select: text;
+}
+.writing-preview:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.writing-preview > section { max-width: 48em; margin-inline: auto; }
+.writing-preview > section:only-child:empty::before {
+  content: "输入正文后，这里会显示预览";
+  font-size: var(--small);
+  color: var(--muted);
+}
+.writing-preview > section:not(:empty) + section { margin-top: 1.4em; }
+.writing-preview > section > :first-child { margin-top: 0; }
+.writing-preview .writing-plain { white-space: pre-wrap; }
+.writing-preview .md-math { overflow-x: auto; overflow-y: hidden; }
+.writing-preview .md-task-label, .writing-preview .md-task-label input { cursor: default; }
+.writing-preview .md-link { text-decoration: none; }
+
+/* The sidebar may stay narrow even on a large desktop. */
+@container writing-panes (max-width: 539px) {
+  #editor-panes[data-writing-view="split"] > :is(.editor-buffer, .writing-preview) {
+    flex-basis: 100%;
+    height: 50%;
+    border-inline-start: 0;
+  }
+  #editor-panes[data-writing-view="split"] > .writing-preview {
+    border-top: 1px solid var(--line-strong);
+  }
+}
+
+.editor-buffer .writing-measure {
+  position: fixed;
+  visibility: hidden;
+  pointer-events: none;
+  inset: 0 auto auto 0;
+}

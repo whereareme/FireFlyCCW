@@ -881,7 +881,8 @@ class PreferencesBridge(QObject):
         busy = bool(
             parent is not None
             and (
-                getattr(getattr(parent, "bridge", None), "busy_id", None)
+                getattr(getattr(parent, "bridge", None), "has_active_runs", False)
+                or bool(getattr(getattr(parent, "bridge", None), "busy_id", None))
                 or getattr(getattr(parent, "settings", None), "worker", None)
                 or getattr(getattr(parent, "settings", None), "quota_worker", None)
             )

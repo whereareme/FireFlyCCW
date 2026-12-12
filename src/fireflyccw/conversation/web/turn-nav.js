@@ -46,16 +46,19 @@ window.turnNavUI = (() => {
     for (let index = 0; index < messages.length; index += 1) {
       const user = messages[index];
       if (user.role !== "user") continue;
+      const prompts = [summarize(user)];
+      while (messages[index + 1]?.role === "user") prompts.push(summarize(messages[++index]));
+      const title = prompts.join(" · ");
       let reply = "";
       for (let next = index + 1; next < messages.length && messages[next].role !== "user"; next += 1) {
-        if (!reply && messages[next].role === "assistant" && cleanText(messages[next].content)) {
-          reply = cleanText(messages[next].content);
-        }
+        if (messages[next].role !== "assistant") continue;
+        reply = cleanText(messages[next].content).replaceAll("[[msg]]", " ");
+        if (reply) break;
       }
       result.push({
         id: String(user.id),
         index: result.length + 1,
-        title: summarize(user),
+        title: title.length > 140 ? `${title.slice(0, 140)}…` : title,
         excerpt: reply.length > 240 ? `${reply.slice(0, 240)}…` : reply,
         time: formatTime(user.created_at),
       });

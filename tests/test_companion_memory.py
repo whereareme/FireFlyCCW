@@ -225,3 +225,83 @@ def test_habit_reinforcement_increases_strength_by_a_small_step(tmp_path):
             "SELECT * FROM memory_nodes WHERE label='常做代码开发'"
         ).fetchone()
         assert node["strength"] == 0.38
+        assert node["extraction_source"] == "companion_observation"
+        assert node["extractor_version"] and not node["confirmed_at"]
+
+
+def test_reply_filters_private_generated_fields_and_custom_keywords(tmp_path):
+    model = FakeModel({
+        "nodes": [
+            {"node_type": "entity", "label": "音乐"}, {"node_type": "entity", "label": "编程"},
+            {"node_type": "entity", "label": "笔记.md"},
+            {"node_type": "entity", "label": "项目", "summary": "编辑 /tmp/demo"},
+            {"node_type": "entity", "label": "事项", "aliases": [r"\\office\notes"]},
+            {"node_type": "entity", "label": "经历", "sensitivity": "restricted"},
+        ],
+        "edges": [{"source_label": "音乐", "target_label": "编程", "relation": relation}
+                  for relation in ("喜欢", "main.py文件", "D:/work", "暗号", "密码", "https://example.com")],
+    })
+    result = record_companion_reply_memory(tmp_path, "喜欢音乐和编程", "好呀", topic="随笔.txt",
+                                            extra_keywords="暗号", model=model)
+    assert result == {"skipped": False, "nodes": 2, "edges": 1}
+    assert "随笔.txt" not in model.calls[0]
+    with ChatMemoryNetwork(tmp_path) as network:
+        assert network.db.execute("SELECT relation FROM memory_edges").fetchone()[0] == "喜欢"
+        assert all("随笔.txt" not in row[0] for row in network.db.execute("SELECT quote_excerpt FROM memory_sources"))
+
+
+def test_reply_rolls_back_graph_and_retries_once_per_message(tmp_path):
+    model = FakeModel({
+        "nodes": [{"node_type": "entity", "label": label} for label in ("开发", "编程")],
+        "edges": [{"source_label": "开发", "target_label": "编程", "relation": "相关"}],
+    })
+
+    def record(message_id):
+        return record_companion_reply_memory(tmp_path, "我喜欢编程", "记住啦", model=model, message_id=message_id)
+
+    with ChatMemoryNetwork(tmp_path) as network:
+        network.db.execute("""CREATE TRIGGER fail_edge BEFORE INSERT ON memory_sources
+            WHEN NEW.target_kind='edge' BEGIN SELECT RAISE(ABORT,'private.txt'); END""")
+    result = record("turn-1")
+    assert not result["ok"] and result["nodes"] == result["edges"] == 0
+    with ChatMemoryNetwork(tmp_path) as network:
+        for table in ("memory_nodes", "memory_nodes_fts", "memory_edges", "memory_sources"):
+            assert not network.db.execute(f"SELECT 1 FROM {table}").fetchone()
+        event = network.db.execute("SELECT * FROM memory_extraction_events").fetchone()
+        assert event["status"] == "failed" and "private.txt" not in event["error"]
+        network.db.execute("DROP TRIGGER fail_edge")
+    assert record("turn-1")["edges"] == 1
+    assert record("turn-1")["skipped"]
+    assert len(model.calls) == 2
+    with ChatMemoryNetwork(tmp_path) as network:
+        assert network.db.execute("SELECT weight FROM memory_edges").fetchone()[0] == 0.5
+        rows = network.db.execute("SELECT * FROM memory_sources").fetchall()
+        assert len(rows) == 3
+        assert all(row["message_id"] == "turn-1" and row["extraction_source"] == "companion_reply"
+                   and row["extractor_version"] for row in rows)
+    assert record("turn-2")["edges"] == 1
+
+
+def test_auto_memory_switch_blocks_reply_and_observation_before_collection(tmp_path):
+    from fireflyccw.memory.extraction_events import set_auto_memory
+
+    with ChatMemoryNetwork(tmp_path) as network:
+        set_auto_memory(network.db, False)
+    model = FakeModel({"nodes": [{"node_type": "entity", "label": "编程"}]})
+    assert record_companion_reply_memory(tmp_path, "我喜欢编程", "好", model=model, message_id=1)["skipped"]
+    assert not model.calls
+    args = dict(process_name="code.exe", topic="编程", min_count=2, cooldown_seconds=0)
+    assert record_companion_habit_observation(tmp_path, now=1, **args)["skipped"]
+    assert not (tmp_path / "memory" / "companion_memory.sqlite").exists()
+    assert not (tmp_path / "memory" / "companion_habits.json").exists()
+    with ChatMemoryNetwork(tmp_path) as network:
+        set_auto_memory(network.db, True)
+    assert record_companion_habit_observation(tmp_path, now=2, **args)["count"] == 1
+    with ChatMemoryNetwork(tmp_path) as network:
+        set_auto_memory(network.db, False)
+    assert record_companion_habit_observation(tmp_path, now=3, **args)["skipped"]
+    assert not nodes(tmp_path)
+    with ChatMemoryNetwork(tmp_path) as network:
+        set_auto_memory(network.db, True)
+    promoted = record_companion_habit_observation(tmp_path, now=4, **args)
+    assert promoted["count"] == 2 and promoted["nodes"] == 1

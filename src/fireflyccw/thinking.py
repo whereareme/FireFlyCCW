@@ -17,7 +17,59 @@ def clipped(value, limit):
     return value if len(value) <= limit else value[:limit - len(TRUNCATED)] + TRUNCATED
 
 
+_SENTENCE_END = ".。!?！？"
+# Skip fences and inline code (even unfinished streams) before matching bold text.
+_REASONING_MARKUP = re.compile(
+    r"^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
+    r".*?(?:^ {0,3}(?P=fence)(?P=marker)*[ \t]*\r?$|\Z)"
+    r"|(?P<ticks>`+).*?(?:(?<!`)(?P=ticks)(?!`)|\Z)"
+    r"|(?P<bold>(?<!\\)\*\*(?!\s)(?:[^*`\r\n]|`[^`\r\n]*`)+(?<!\s)\*\*)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def normalize_reasoning_text(text: str) -> str:
+    """Separate colliding summary headings without guessing at ordinary token boundaries."""
+    if "**" not in text or ("****" not in text and not any(c + "**" in text for c in _SENTENCE_END)):
+        return text
+    parts = []
+    start, previous_end = 0, -1
+    for match in _REASONING_MARKUP.finditer(text):
+        if not match["bold"]:
+            continue
+        pos = match.start()
+        initial = text[pos + 2]
+        after_sentence = (
+            pos > 0 and text[pos - 1] in _SENTENCE_END
+            and (initial.isupper() or re.match(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", initial))
+        )
+        if pos == previous_end or after_sentence:
+            parts.append(text[start:pos])
+            start = pos
+        previous_end = match.end()
+    if not parts:
+        return text
+    parts.append(text[start:])
+    return "\n\n".join(parts)
+
+
+def _bounded_reasoning(value):
+    raw = clipped(value, MAX_REASONING)
+    return clipped(normalize_reasoning_text(raw), MAX_REASONING)
+
+
+def _append_reasoning(existing: str, incoming: str) -> str:
+    # Only a new asterisk can complete a heading. Avoid rescanning on every token.
+    if "*" not in incoming:
+        return clipped(existing + incoming, MAX_REASONING)
+    return _bounded_reasoning(existing + incoming)
+
+
 def provider_reasoning(data):
+    return normalize_reasoning_text(_raw_provider_reasoning(data))
+
+
+def _raw_provider_reasoning(data):
     """Only accept public text fields, never encrypted reasoning or signatures."""
     if not isinstance(data, dict):
         return ""
@@ -53,9 +105,14 @@ def provider_reasoning(data):
 
 def message_parts(message, *, text_separator=""):
     """Return (reasoning, text) without reading tool payloads or opaque blocks."""
+    reasoning, text = _raw_message_parts(message, text_separator=text_separator)
+    return normalize_reasoning_text(reasoning), text
+
+
+def _raw_message_parts(message, *, text_separator=""):
     content = message.content
     if isinstance(content, str):
-        return provider_reasoning(message.additional_kwargs), content
+        return _raw_provider_reasoning(message.additional_kwargs), content
     reasoning, text = [], []
     for block in content:
         if isinstance(block, str):
@@ -73,7 +130,7 @@ def message_parts(message, *, text_separator=""):
                         if isinstance(summary, dict) and isinstance(summary.get("text"), str):
                             reasoning.append(summary["text"])
     # Some adapters expose the same reasoning in both normalized blocks and kwargs.
-    return "".join(reasoning) or provider_reasoning(message.additional_kwargs), text_separator.join(text)
+    return "".join(reasoning) or _raw_provider_reasoning(message.additional_kwargs), text_separator.join(text)
 
 
 class ThinkParser:
@@ -317,7 +374,7 @@ def bounded_thinking(value):
                (("id", 160), ("tool", 80), ("label", 80), ("detail", 180), ("result", 180))},
             "status": step.get("status") if step.get("status") in {"running", "done", "error"} else "error",
         })
-    reasoning = clipped(value.get("reasoning"), MAX_REASONING)
+    reasoning = _bounded_reasoning(value.get("reasoning"))
     if not reasoning.strip() and not steps:
         return None
     duration = value.get("duration_ms", 0)
@@ -356,7 +413,7 @@ class ThinkingStream:
 
     def _flush(self):
         reasoning, content = self.parser.finish()
-        self.reasoning = clipped(self.reasoning + reasoning, MAX_REASONING)
+        self.reasoning = _append_reasoning(self.reasoning, reasoning)
         if not self.has_tools:
             self.content += content
 
@@ -446,9 +503,9 @@ class ThinkingStream:
             if key in self.completed_turns:
                 return False
             self._turn(key)
-            reasoning, text = message_parts(message)
+            reasoning, text = _raw_message_parts(message)
             tagged, plain = self.parser.feed(text)
-            self.reasoning = clipped(self.reasoning + reasoning + tagged, MAX_REASONING)
+            self.reasoning = _append_reasoning(self.reasoning, reasoning + tagged)
             if message.tool_call_chunks or message.tool_calls:
                 self.has_tools = True
                 self.content = ""
@@ -477,9 +534,9 @@ class ThinkingStream:
                             continue
                         if not reconcile:
                             self._turn(key)
-                        reasoning, text = message_parts(message)
+                        reasoning, text = _raw_message_parts(message)
                         tagged, plain = split_thinking(text)
-                        self.reasoning = clipped(reasoning + tagged, MAX_REASONING)
+                        self.reasoning = _bounded_reasoning(reasoning + tagged)
                         self.has_tools = bool(message.tool_calls)
                         self.content = "" if self.has_tools else plain
                         self.parser = ThinkParser()
@@ -508,7 +565,7 @@ class ThinkingStream:
 
     def snapshot(self):
         return {
-            "reasoning": clipped(self.reasoning_before + self.reasoning, MAX_REASONING),
+            "reasoning": _bounded_reasoning(self.reasoning_before + self.reasoning),
             "steps": [dict(step) for step in self.steps.values()],
             "content": self.content,
             "duration_ms": round((time.monotonic() - self.started) * 1000),

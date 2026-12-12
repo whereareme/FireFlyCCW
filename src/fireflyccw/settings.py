@@ -98,27 +98,49 @@ def configuration(raw, environ, *, require_model=True):
     return values
 
 
-def _extract_error_detail(error) -> str:
-    candidates = []
+def _iter_error_chain(error):
+    """Visit explicit causes before implicit contexts, including shared or cyclic chains."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.append(getattr(current, "__context__", None))
+        pending.append(getattr(current, "__cause__", None))
+
+
+def _error_detail_candidates(error):
     body = getattr(error, "body", None)
     if isinstance(body, dict):
         nested = body.get("error")
         if isinstance(nested, dict):
-            candidates.append(nested.get("message"))
-        candidates.append(body.get("message"))
-    candidates.extend((getattr(error, "message", None), str(error)))
-    for value in candidates:
-        if not isinstance(value, str):
-            continue
-        detail = re.sub(r"\s+", " ", value).strip()
-        if not detail or re.search(r"(?i)<html|<!doctype|traceback \(most recent call last\)", detail):
-            continue
-        detail = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [redacted]", detail)
-        detail = re.sub(r"(?i)\b(api_key|key|token)=\S+", r"\1=[redacted]", detail)
-        detail = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]+", "sk-[redacted]", detail)
-        detail = re.sub(r"(?i)https?://[^\s]+", "[url redacted]", detail)
-        return detail[:137] + "..." if len(detail) > 140 else detail
-    return ""
+            yield nested.get("message")
+        yield body.get("message")
+    yield getattr(error, "message", None)
+    yield str(error)
+
+
+def _extract_error_detail(error) -> str:
+    fallback = ""
+    for item in _iter_error_chain(error):
+        for value in _error_detail_candidates(item):
+            if not isinstance(value, str):
+                continue
+            detail = re.sub(r"\s+", " ", value).strip()
+            if not detail or re.search(r"(?i)<[!/?a-z]|\btraceback\b", detail):
+                continue
+            if detail.lower().rstrip(".") in ("connection error", "request timed out"):
+                fallback = fallback or detail
+                continue
+            detail = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [redacted]", detail)
+            detail = re.sub(r"(?i)\b(api[_-]?key|key|token)['\"]?\s*[:=]\s*\S+", r"\1=[redacted]", detail)
+            detail = re.sub(r"(?i)\bsk-[A-Za-z0-9_-]+", "sk-[redacted]", detail)
+            detail = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://\S+", "[url redacted]", detail)
+            return detail[:137] + "..." if len(detail) > 140 else detail
+    return fallback
 
 
 sanitize_error_detail = _extract_error_detail
@@ -227,18 +249,73 @@ def _v1_fallback_base_url(provider: str, base_url: str) -> str | None:
     return urlunsplit((parts.scheme, parts.netloc, f"{path}/v1", "", ""))
 
 
+def _connection_issue(error):
+    name = type(error).__name__
+    text = str(error).lower()
+    if isinstance(error, ssl.SSLError) or any(
+        phrase in text for phrase in ("ssl", "tls", "certificate", "cert verify")
+    ):
+        return "tls"
+    if isinstance(error, socket.gaierror) or any(
+        phrase in text for phrase in (
+            "getaddrinfo failed", "name or service not known", "nodename nor servname",
+            "temporary failure in name resolution", "no such host is known",
+        )
+    ):
+        return "dns"
+    if isinstance(error, ConnectionRefusedError) or "connection refused" in text:
+        return "refused"
+    if isinstance(error, TimeoutError) or "Timeout" in name:
+        return "connect_timeout" if "Connect" in name or "Pool" in name else "timeout"
+    if (
+        isinstance(error, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
+        or name in {
+            "APIConnectionError", "OpenAIConnectionError", "OpenAIStreamServerError",
+            "OpenAIResponsesServerError", "RemoteProtocolError", "ReadError", "WriteError",
+        }
+        or any(phrase in text for phrase in (
+            "reset by peer", "socket closed", "connection closed", "unexpected eof",
+            "remoteprotocolerror", "incomplete chunked read", "server disconnected",
+            "peer closed connection",
+        ))
+    ):
+        return "interrupted"
+    return None
+
+
+def is_transient_connection_error(error) -> bool:
+    """Require evidence of a disconnect and let permanent causes veto a retry."""
+    interrupted = False
+    for item in _iter_error_chain(error):
+        name = type(item).__name__
+        status = _http_status_code(item)
+        if status is not None and 400 <= status < 500:
+            return False
+        if name == "GraphRecursionError" or (
+            isinstance(item, ValueError) and name != "OpenAIResponsesServerError"
+        ):
+            return False
+        issue = _connection_issue(item)
+        if issue and issue != "interrupted":
+            return False
+        # A bare SDK APIError can contain arbitrary provider text, not a transport failure.
+        if issue == "interrupted" and name != "APIError":
+            interrupted = True
+    return interrupted
+
+
 def connection_error(error, *, model="", mode=""):
     # Never display provider error bodies: they can echo credentials or prompts.
     logger.debug("Provider error detail: %s", _extract_error_detail(error))
-    if type(error).__name__ == "GraphRecursionError":
+    chain = tuple(_iter_error_chain(error))
+    if any(type(item).__name__ == "GraphRecursionError" for item in chain):
         return (
             "本轮任务执行的工具步骤达到上限，已自动中止。"
             "你可以让助手先总结目前查到的内容，或将问题拆小后继续。"
         )
+    error = next((item for item in chain if (_http_status_code(item) or 0) >= 400), error)
+    status = _http_status_code(error)
     response = getattr(error, "response", None)
-    status = getattr(error, "status_code", None)
-    if status is None:
-        status = getattr(response, "status_code", None)
     if status in (400, 404):
         bodies = [getattr(error, "body", None)]
         if response is not None:
@@ -300,35 +377,22 @@ def connection_error(error, *, model="", mode=""):
         return "模型生成的工具调用参数不是有效 JSON，本轮已中断。请点击重试，或简化单次请求内容。"
     if status == 400:
         return "接口拒绝请求（HTTP 400），请检查模型 ID、指令角色，以及当前模型或网关是否支持所发送的图片 / PDF。"
-    if status:
+    # A stream can disconnect after the server already returned HTTP 200.
+    if status and not 200 <= status < 300:
         return f"接口请求失败（HTTP {status}），请检查服务状态。"
     error_type = type(error).__name__
-    error_text = str(error).lower()
-    if "Timeout" in error_type or isinstance(error, TimeoutError):
-        if any(token in error_type for token in ("Connect", "Pool")):
-            return "连接超时，请检查地址与网络后重试。"
-        return "等待模型响应超时（深度思考或单次大文件输出耗时较长），请重试、拆分任务，或切换更快的模型。"
-    if isinstance(error, ssl.SSLError) or any(
-        phrase in error_text for phrase in ("ssl", "tls", "certificate", "cert verify")
-    ):
+    issues = {_connection_issue(item) for item in chain}
+    if "tls" in issues:
         return f"安全连接验证失败（{error_type}），请检查接口证书或网络代理配置。"
-    if isinstance(error, socket.gaierror) or any(
-        phrase in error_text
-        for phrase in ("getaddrinfo failed", "name or service not known", "nodename nor servname")
-    ):
+    if "dns" in issues:
         return f"域名解析失败（{error_type}），请检查接口地址与网络连接。"
-    if isinstance(error, ConnectionRefusedError) or "connection refused" in error_text:
+    if "refused" in issues:
         return f"目标服务拒绝连接（{error_type}），请检查接口地址与服务状态。"
-    if (
-        isinstance(error, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError))
-        or any(
-            phrase in error_text
-            for phrase in (
-                "reset by peer", "socket closed", "connection closed",
-                "unexpected eof", "remoteprotocolerror",
-            )
-        )
-    ):
+    if "connect_timeout" in issues:
+        return "连接超时，请检查地址与网络后重试。"
+    if "timeout" in issues:
+        return "等待模型响应超时（深度思考或单次大文件输出耗时较长），请重试、拆分任务，或切换更快的模型。"
+    if "interrupted" in issues:
         return f"上游连接中断（{error_type}），请检查网络或重试。"
     return f"请求未完成（{error_type}），请检查网络和接口配置。"
 

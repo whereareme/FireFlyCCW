@@ -66,40 +66,68 @@ class MemoryBridgeTests(unittest.TestCase):
                           summary="周末爬山", aliases=["登山"])["node"]
         edited = self.save("chatSaveNode", id=first["id"], summary="周六爬山",
                            aliases=["登山", "远足"])["node"]
-        self.assertEqual(edited["id"], first["id"])
+        self.assertNotEqual(edited["id"], first["id"])
+        self.assertEqual(edited["supersedes_id"], first["id"])
+        previous, = self.call("chatNodeSources", edited["id"])["history"]
+        self.assertEqual((previous["summary"], previous["valid_to"]), ("周末爬山", edited["valid_from"]))
         self.assertEqual(edited["summary"], "周六爬山")
         self.assertEqual(edited["aliases"], ["登山", "远足"])
         second = self.save("chatSaveNode", node_type="entity", label="山峰", summary="目的地")["node"]
-        edge = self.call("chatSaveEdge", first["id"], second["id"], "前往", 0.8)["edge"]
+        edge = self.call("chatSaveEdge", edited["id"], second["id"], "前往", 0.8)["edge"]
         self.assertEqual((edge["source_id"], edge["target_id"], edge["relation"]),
-                         (first["id"], second["id"], "前往"))
+                         (edited["id"], second["id"], "前往"))
         with ChatMemoryNetwork(self.root) as network:
-            network.upsert_node("event", "爬山", "周六爬山", node_id=first["id"],
+            network.upsert_node("event", "爬山", "周六爬山", node_id=edited["id"],
                                 conversation_id="conversation", message_id=7, quote_excerpt="周六去爬山")
-        sources = self.call("chatNodeSources", first["id"])["sources"]
+        sources = self.call("chatNodeSources", edited["id"])["sources"]
         self.assertEqual(len(sources), 1)
         self.assertEqual((sources[0]["conversation_id"], sources[0]["message_id"],
                           sources[0]["quote_excerpt"]), ("conversation", "7", "周六去爬山"))
         before = self.call("chatGraph", True)["graph"]
         preview = self.call("chatPreviewRecall", "爬山")["preview"]
-        self.assertIn(first["id"], [item["id"] for item in preview["nodes"]])
+        self.assertIn(edited["id"], [item["id"] for item in preview["nodes"]])
         self.assertIn(edge["id"], preview["trace"]["traversed_edges"])
         self.assertEqual(self.call("chatGraph", True)["graph"], before)
-        self.assertEqual(self.call("chatTogglePin", first["id"], True)["node"]["pinned"], 1)
-        self.assertEqual(self.call("chatTogglePin", first["id"], False)["node"]["pinned"], 0)
+        self.assertEqual(self.call("chatTogglePin", edited["id"], True)["node"]["pinned"], 1)
+        self.assertEqual(self.call("chatTogglePin", edited["id"], False)["node"]["pinned"], 0)
         self.call("chatDeleteEdge", edge["id"])
         self.assertEqual(self.call("chatGraph", False)["graph"]["edges"], [])
-        self.call("chatSaveEdge", first["id"], second["id"], "前往", 0.8)
-        self.call("chatDeleteNode", first["id"], True)
+        self.call("chatSaveEdge", edited["id"], second["id"], "前往", 0.8)
+        self.call("chatDeleteNode", edited["id"], True)
         graph = self.call("chatGraph", True)["graph"]
-        self.assertNotIn(first["id"], [item["id"] for item in graph["nodes"]])
+        self.assertNotIn(edited["id"], [item["id"] for item in graph["nodes"]])
         self.assertEqual(graph["edges"], [])
         self.assertEqual(graph["stats"]["suppressions"], 1)
         with ChatMemoryNetwork(self.root) as network:
-            self.assertEqual(network.get_node(first["id"])["status"], "deleted")
+            self.assertEqual(network.get_node(edited["id"])["status"], "deleted")
             self.assertIsNone(network.upsert_node("event", "爬山", "周六爬山", source="auto"))
+        self.assertEqual([item["id"] for item in graph["deleted"]], [edited["id"]])
+        restored = self.call("chatRestoreNode", edited["id"])["node"]
+        self.assertEqual((restored["status"], restored["summary"]), ("active", "周六爬山"))
+        self.assertEqual(self.call("chatGraph", True)["graph"]["deleted"], [])
         self.assertTrue(self.changes)
         self.assertEqual(set(self.changes), {"chat"})
+
+    def test_chat_auto_switch_persists_and_cancels_inflight_extraction(self):
+        from fireflyccw.memory.extractors import extract_chat_turn
+
+        def toggle_while_extracting(_prompt):
+            self.call("chatSetAutoMemory", False)
+            self.call("chatSetAutoMemory", True)
+            return '{"nodes":[{"node_type":"event","label":"不应写入"}]}'
+
+        model = Mock()
+        model.invoke.side_effect = toggle_while_extracting
+        self.assertTrue(self.call("chatGraph", False)["graph"]["auto_memory_enabled"])
+        self.call("chatSetAutoMemory", False)
+        self.assertFalse(self.call("chatGraph", False)["graph"]["auto_memory_enabled"])
+        self.assertEqual(extract_chat_turn(self.root, "a", 1, "未启用", "好的", model=model)["reason"], "disabled")
+        model.invoke.assert_not_called()
+        self.call("chatSetAutoMemory", True)
+        self.assertEqual(extract_chat_turn(self.root, "a", 2, "处理中", "好的", model=model)["reason"], "disabled")
+        self.assertFalse(self.call("chatGraph", False)["graph"]["nodes"])
+        self.assertTrue(extract_chat_turn(self.root, "a", 1, "未启用", "好的", model=model)["skipped"])
+        model.invoke.assert_called_once()
 
     def test_chat_decay_wake_conflicts_and_last_trace(self):
         pinned = self.save("chatSaveNode", node_type="core_profile", label="偏好",
@@ -107,7 +135,8 @@ class MemoryBridgeTests(unittest.TestCase):
         transient = self.save("chatSaveNode", node_type="state", label="疲惫",
                               summary="需要休息", strength=0.2)["node"]
         with ChatMemoryNetwork(self.root) as network:
-            conflict = network.upsert_node("core_profile", "偏好", "喜欢热闹", aliases=["社交"])
+            conflict = network.upsert_node("core_profile", "偏好", "喜欢热闹", aliases=["社交"],
+                                           conversation_id="last-turn", message_id=3, quote_excerpt="有时也喜欢热闹")
             network.recall("疲惫", conversation_id="last-turn")
             with network.db:
                 network.db.execute("UPDATE memory_nodes SET last_decayed_at='2000-01-01T00:00:00Z'")
@@ -122,6 +151,11 @@ class MemoryBridgeTests(unittest.TestCase):
         self.assertIn(transient["id"], graph["last_trace"]["seed_ids"])
         self.assertEqual(len(self.call("chatGraph", True)["graph"]["nodes"]), 2)
         self.assertEqual(self.call("chatWakeNode", transient["id"])["node"]["status"], "active")
+        corrected = self.save("chatSaveNode", id=conflict["id"], summary="有时喜欢热闹", review_state="accepted")["node"]
+        details = self.call("chatNodeSources", corrected["id"])
+        self.assertEqual([item["id"] for item in details["history"]], [pinned["id"]])
+        self.assertTrue(details["sources"][0]["before_edit"])
+        self.assertEqual(details["sources"][0]["quote_excerpt"], "有时也喜欢热闹")
 
     def test_locked_charter_rejects_agent_but_user_can_revise_with_history(self):
         self.writing()

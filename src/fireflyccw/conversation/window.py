@@ -14,6 +14,7 @@ import sys
 import time
 import inspect
 from datetime import datetime
+from dataclasses import dataclass, field
 from collections import Counter, defaultdict, OrderedDict
 from pathlib import Path
 from threading import Event
@@ -38,6 +39,7 @@ from fireflyccw.conversation.thumbnails import attachment_full_image, attachment
 from fireflyccw.runtime import DATA_ROOT, DEFAULT_CONTEXT_WINDOW, make_model, open_agent
 from fireflyccw.coding.background import BackgroundProcessManager
 from fireflyccw.coding.permissions import PERMISSION_MODES, SessionPermissionState
+from fireflyccw.coding.shell import DEFAULT_TIMEOUT, redact_sensitive_text, shell_tool
 from fireflyccw.coding.context import (
     CODE_MODES, READONLY_CODE_MODES, code_mode_directive, render_context_refs,
     search_context_items,
@@ -51,6 +53,7 @@ from fireflyccw.settings import (
     SettingsBridge,
     connection_error,
     is_tool_call_json_error,
+    is_transient_connection_error,
     sanitize_error_detail,
 )
 from fireflyccw.preferences import PreferencesBridge
@@ -224,7 +227,7 @@ class RequestWorker(QThread):
 
     def __init__(self, conversation: dict, message: str, model, root: Path, parent, *,
                  message_id: int, attachments: list[dict], context_window: int = DEFAULT_CONTEXT_WINDOW,
-                 compose: bool = False, documents: list[dict] | None = None,
+                 compose: bool = False, documents: list[dict] | None = None, is_retry: bool = False,
                  workspace_dir: Path | None = None, review_store=None, search_settings=None,
                  literature_settings=None, image_settings_provider=None,
                  project_name: str = "", memory_queue=None, reading_mode: str = "",
@@ -245,6 +248,7 @@ class RequestWorker(QThread):
         super().__init__(parent)
         self.conversation, self.message, self.model, self.root = conversation, message, model, root
         self.message_id, self.attachments = message_id, attachments
+        self.is_retry = is_retry
         self.conversation_attachments = conversation_attachments or []
         self.desktop_context = desktop_context or {}
         self.desktop_context_consumed = False
@@ -286,6 +290,10 @@ class RequestWorker(QThread):
         with self._approval_lock:
             self._approval_decision = {"action": "deny", "note": "用户已中止执行"}
             self._approval_event.set()
+        # A caller-supplied model factory may reuse a client across sessions.
+        runs = getattr(self.parent(), "_runs", {})
+        if any(r.worker is not self and not r.cancelling and r.worker.model is self.model for r in runs.values()):
+            return
         for attr in ("root_client", "_client"):
             client = getattr(self.model, attr, None)
             close = getattr(client, "close", None)
@@ -302,6 +310,23 @@ class RequestWorker(QThread):
             self._approval_decision = dict(decision or {})
             self._approval_event.set()
             return True
+
+    def _wait_for_approval(self, value):
+        key = self.conversation["id"]
+        with self._approval_lock:
+            self._approval_event.clear()
+            self._approval_decision = None
+            self._pending_call_id = str(value.get("call_id") or "")
+        self.approvalRequested.emit(key, {**value, "conversation_id": key})
+        while not self.cancel_event.is_set() and not self.isInterruptionRequested():
+            if self._approval_event.wait(timeout=0.1):
+                break
+        self.approvalRequested.emit(key, None)
+        with self._approval_lock:
+            self._pending_call_id = None
+            if self.isInterruptionRequested() or self.cancel_event.is_set():
+                return None
+            return {**(self._approval_decision or {"action": "deny"}), "call_id": value.get("call_id")}
 
     def flush_memory_before_compact(self, messages):
         from langchain_core.messages import AIMessage, HumanMessage
@@ -445,10 +470,26 @@ class RequestWorker(QThread):
                 summary, review_error = None, ""
                 try:
                     summary = summarize_review(store.finish_run(run_id))
-                except Exception as error:
-                    review_error = str(error)
+                except Exception as review_exception:
+                    review_error = str(review_exception)
                 self.reviewCompleted.emit(project, run_id, summary, store.snapshot_truncated, review_error)
         self.completed.emit(item["id"], self.message_id, text, error)
+
+    @staticmethod
+    def _has_pending_checkpoint(agent, config, *, human_id=None):
+        from langchain_core.messages import HumanMessage
+
+        try:
+            state = agent.get_state(config)
+            if not getattr(state, "next", None):
+                return False
+            values = getattr(state, "values", None)
+            if human_id is None or not isinstance(values, dict) or "messages" not in values:
+                return True
+            latest = next((m for m in reversed(values["messages"]) if isinstance(m, HumanMessage)), None)
+            return latest is not None and latest.id == human_id
+        except Exception:
+            return False
 
     def _request(self, run_id):
         from langchain_core.messages import HumanMessage
@@ -559,14 +600,17 @@ class RequestWorker(QThread):
                 "chat_expression_frequency": self.chat_expression_frequency,
             })
             with open_agent(item["mode"], **agent_kwargs) as (agent, config):
-                # Stable IDs replace a failed attempt in the checkpoint on retry.
-                stream_input = {"messages": [
-                    HumanMessage(content=content, id=f"ui-{self.message_id}"),
-                ]}
-                if item["mode"] == "code" and self.code_rubric_enabled and self.code_mode in {"implement", "debug"}:
-                    stream_input["rubric"] = CODE_DEFAULT_RUBRIC
+                human_id = f"ui-{self.message_id}"
+                if self.is_retry and self._has_pending_checkpoint(agent, config, human_id=human_id):
+                    stream_input = None
+                else:
+                    stream_input = {"messages": [HumanMessage(content=content, id=human_id)]}
+                    if item["mode"] == "code" and self.code_rubric_enabled and self.code_mode in {"implement", "debug"}:
+                        stream_input["rubric"] = CODE_DEFAULT_RUBRIC
                 tool_json_retries = 0
                 max_tool_json_retries = 2
+                connection_retries = 0
+                max_connection_retries = 2
                 while not self.isInterruptionRequested():
                     interrupted = None
                     saw_any_event = False
@@ -597,54 +641,50 @@ class RequestWorker(QThread):
                             if interrupted:
                                 break
                     except Exception as stream_exc:
-                        if (is_tool_call_json_error(stream_exc)
-                                and tool_json_retries < max_tool_json_retries
-                                and not self.isInterruptionRequested()
-                                and not self.cancel_event.is_set()):
+                        if self.isInterruptionRequested() or self.cancel_event.is_set():
+                            raise
+                        if is_tool_call_json_error(stream_exc):
+                            if tool_json_retries >= max_tool_json_retries:
+                                raise
                             tool_json_retries += 1
                             logger.warning(
                                 "Retrying after malformed tool-call JSON APIError (%d/%d): %s",
                                 tool_json_retries, max_tool_json_retries, type(stream_exc).__name__,
                             )
-                            has_pending = False
-                            try:
-                                get_state = getattr(agent, "get_state", None)
-                                if callable(get_state):
-                                    has_pending = bool(getattr(get_state(config), "next", None))
-                            except Exception:
-                                has_pending = False
-                            stream_input = None if (saw_any_event or has_pending) else stream_input
-                            self.cancel_event.wait(0.35)
-                            if self.isInterruptionRequested() or self.cancel_event.is_set():
-                                error = "请求已取消。"
-                                break
-                            continue
-                        raise
+                            has_pending = self._has_pending_checkpoint(agent, config)
+                            if saw_any_event or has_pending:
+                                stream_input = None
+                            delay = 0.35
+                        elif connection_retries < max_connection_retries and is_transient_connection_error(stream_exc):
+                            has_pending = self._has_pending_checkpoint(agent, config)
+                            if not (saw_any_event or has_pending):
+                                raise  # The SDK already retried a cold request.
+                            connection_retries += 1
+                            logger.warning(
+                                "Retrying interrupted turn after transient connection error (%d/%d): %s",
+                                connection_retries, max_connection_retries, type(stream_exc).__name__,
+                            )
+                            stream_input = None
+                            if trace.turn_id is not None and trace.turn_id not in trace.completed_turns:
+                                # Discard only the unfinished reply/parser, keeping reasoning and tool steps.
+                                trace._turn(None)
+                                progress(force=True)
+                            delay = 0.6 * (2 ** (connection_retries - 1))
+                        else:
+                            raise
+                        self.cancel_event.wait(delay)
+                        if self.isInterruptionRequested() or self.cancel_event.is_set():
+                            error = "请求已取消。"
+                            break
+                        continue
                     if interrupted is None:
                         interrupted = self._state_command_interrupt(agent, config)
                     if interrupted is None:
                         break
-                    value = interrupted
-                    with self._approval_lock:
-                        self._approval_event.clear()
-                        self._approval_decision = None
-                        self._pending_call_id = str(value.get("call_id") or "")
-                    payload = {**value, "conversation_id": item["id"]}
-                    self.approvalRequested.emit(item["id"], payload)
-                    while (
-                        not self._approval_event.wait(timeout=0.1)
-                        and not self.isInterruptionRequested()
-                        and not self.cancel_event.is_set()
-                    ):
-                        pass
-                    self.approvalRequested.emit(item["id"], None)
-                    if self.isInterruptionRequested() or self.cancel_event.is_set():
+                    decision = self._wait_for_approval(interrupted)
+                    if decision is None:
                         error = "请求已取消。"
                         break
-                    with self._approval_lock:
-                        decision = dict(self._approval_decision or {"action": "deny"})
-                        self._pending_call_id = None
-                    decision["call_id"] = value.get("call_id")
                     stream_input = Command(resume=decision)
             self.desktop_context_consumed = bool(self.desktop_context)
             if self.isInterruptionRequested():
@@ -727,6 +767,84 @@ class RequestWorker(QThread):
             self.reviewProgressed.emit(self.conversation["project_id"], run_id, store.snapshot_truncated)
 
 
+class TerminalWorker(RequestWorker):
+    """One explicit command, with the normal review lifecycle but no model or chat turn."""
+
+    def __init__(self, conversation, command, workspace, parent, review_store):
+        super().__init__(
+            conversation, command, None, parent.root, parent, message_id=0, attachments=[],
+            workspace_dir=workspace, permission_state=parent._permission_state(conversation["id"]),
+            review_store=review_store, usage_store=parent.usage_store,
+        )
+        self.terminal_id = uuid4().hex
+
+    def _request(self, run_id):
+        from langgraph.checkpoint.memory import MemorySaver
+        from langgraph.graph import END, START, StateGraph
+
+        key = self.conversation["id"]
+        if self.cancel_event.is_set():
+            return "", "命令已取消。"
+        try:
+            tool = shell_tool(
+                self.workspace_dir, permission_state=self.permission_state, cancel_event=self.cancel_event,
+                on_command_event=lambda event: self.commandEvent.emit(key, event),
+            )
+
+            def execute(_state):
+                tool.invoke({"command": self.message, "reason": "手动终端命令"})
+                return {"done": True}
+
+            # shell_tool uses interrupt(); resume the same node only after explicit approval.
+            builder = StateGraph(dict)
+            builder.add_node("execute", execute)
+            builder.add_edge(START, "execute")
+            builder.add_edge("execute", END)
+            graph = builder.compile(checkpointer=MemorySaver())
+            config = {"configurable": {"thread_id": self.terminal_id}}
+            result = graph.invoke({}, config)
+            approval = self._find_command_interrupt(result)
+            if approval:
+                decision = self._wait_for_approval({**approval, "cwd": str(self.workspace_dir)})
+                if decision is None:
+                    return "", "命令已取消。"
+                # A permission mode change while waiting must never turn a denial into a run.
+                if decision["action"] == "deny":
+                    self.commandEvent.emit(key, {
+                        "call_id": approval["call_id"], "status": "denied", "note": decision.get("note"),
+                    })
+                    return "", ""
+                result = graph.invoke(Command(resume=decision), config)
+            if not result.get("done"):
+                return "", "未能完成命令审批。"
+        except Exception as error:
+            return "", f"命令执行失败：{sanitize_error_detail(error)}"
+        return "", ""
+
+
+@dataclass
+class SessionRun:
+    conversation_id: str
+    mode: str
+    project_id: str | None
+    message_id: int
+    bundled_message_ids: list[int]
+    bundled_user_texts: list[str]
+    worker: RequestWorker
+    compose: bool = False
+    live: dict | None = None
+    pending_approval: dict | None = None
+    review_summary: dict | None = None
+    superseded_error_id: int | None = None
+    superseded_review: dict | None = None
+    superseded_thinking: dict | None = None
+    last_stream_push: float = 0.0
+    stream_dirty: bool = False
+    cancelling: bool = False
+    queued_followups: list[dict] = field(default_factory=list)
+    succeeded: bool | None = None  # None until completed; finished alone is not success.
+
+
 class ConversationBridge(QObject):
     changed = Signal(str)
     accepted = Signal(str, str)
@@ -768,22 +886,26 @@ class ConversationBridge(QObject):
         self.reading_mode = ""
         self.writing_track = "academic"
         self.novel_mode = "draft"
-        self.worker = None
+        self._runs: dict[str, SessionRun] = {}
+        self._legacy_worker = None
+        self._legacy_busy_id = None
+        self._legacy_busy_message_id = None
+        self._legacy_live = None
+        self._legacy_pending_approval = None
+        self._chat_bursts: dict[str, dict] = {}
+        self._voice_conversation_id: str | None = None
         self._permission_states: dict[str, SessionPermissionState] = {}
         self._background_managers: dict[str, BackgroundProcessManager] = {}
         self._pending_code_permission: tuple[str, bool] | None = None
         self._terminal_logs: dict[str, list[dict]] = {}
         self.code_mode = "implement"
         self.code_web_search = False
-        self._code_mode_explicit = False
-        self._code_web_search_explicit = False
+        self._workflow_scope = {}
+        self._workflow_drafts = {}
         self._code_context_refs: dict[str, list[dict]] = {}
-        self.pending_approval: dict | None = None
         self._shutting_down = False
         self.usage_store = TokenUsageStore(self.root)
         self._context_cache = OrderedDict()
-        self.busy_id = None
-        self.busy_message_id = None
         self.notice = ""
         self.clipboard_provider = lambda: QApplication.clipboard().mimeData()
         self.clipboard_writer = self._write_clipboard
@@ -791,19 +913,16 @@ class ConversationBridge(QObject):
         self.file_picker = None
         self.folder_picker = None
         self.save_file_picker = None
-        self.context_window_factory = lambda: DEFAULT_CONTEXT_WINDOW
+        self.context_window_factory = lambda mode=None: DEFAULT_CONTEXT_WINDOW
         self.review_bridge = None
         self.memory_bridge = None
         self.usage_bridge = None
         self.voice_controller = None
         self.thinkingTranslated.connect(self._apply_translated_thinking, Qt.ConnectionType.QueuedConnection)
-        self.review_summary = None
-        self.live = None
         self.stream_timer = QTimer(self)
         self.stream_timer.setSingleShot(True)
         self.stream_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.stream_timer.timeout.connect(self.flush_stream)
-        self.last_stream_push = 0.0
 
     @property
     def active_project(self) -> str | None:
@@ -823,9 +942,122 @@ class ConversationBridge(QObject):
             logger.warning("Translation queue did not stop cleanly")
         return bool(memory_stopped and translate_stopped)
 
-    def _is_stale_worker(self) -> bool:
+    def _focused_run(self):
+        return self._runs.get(self.busy_id)
+
+    @property
+    def has_active_runs(self) -> bool:
+        return bool(self._runs) or bool(self._legacy_busy_id)
+
+    @property
+    def busy_ids(self) -> list[str]:
+        keys = [*self._runs, *self._chat_bursts]
+        if self._legacy_busy_id and self._legacy_busy_id not in keys:
+            keys.append(self._legacy_busy_id)
+        return keys
+
+    def is_conversation_busy(self, key):
+        return bool(key and (key in self._runs or key in self._chat_bursts or key == self._legacy_busy_id))
+
+    def _project_busy_by(self, project_id, exclude_conversation_id=None):
+        if not project_id:
+            return None
+        for key, run in self._runs.items():
+            if key != exclude_conversation_id and run.project_id == project_id:
+                return key
+        key = self._legacy_busy_id
+        if key and key != exclude_conversation_id:
+            try:
+                if self.store.get(key)["project_id"] == project_id:
+                    return key
+            except ValueError:
+                pass
+        return None
+
+    def is_project_busy(self, project_id, exclude_conversation_id=None):
+        return self._project_busy_by(project_id, exclude_conversation_id) is not None
+
+    def _request_blocked(self, key, project_id):
+        other = self._project_busy_by(project_id, key)
+        if other:
+            title = self.store.get(other)["title"]
+            self.notice = (f"该项目已有另一会话「{title}」正在执行，为避免同时修改同一项目文件，"
+                           "请等待完成或切换其他项目/聊天会话。")
+            self.publish()
+            return True
+        return self._busy_operation(key)
+
+    @property
+    def busy_id(self):
+        key = self.active.get(self.mode)
+        return self._legacy_busy_id or (key if key in self._runs else next(iter(self._runs), None))
+
+    @busy_id.setter
+    def busy_id(self, value):
+        self._legacy_busy_id = value
+
+    @property
+    def busy_message_id(self):
+        run = self._focused_run()
+        return run.message_id if run else self._legacy_busy_message_id
+
+    @busy_message_id.setter
+    def busy_message_id(self, value):
+        run = self._focused_run()
+        if run:
+            run.message_id = value
+        else:
+            self._legacy_busy_message_id = value
+
+    @property
+    def worker(self):
+        run = self._focused_run()
+        return run.worker if run else self._legacy_worker
+
+    @worker.setter
+    def worker(self, value):
+        run = self._focused_run()
+        if run is None:
+            self._legacy_worker = value
+        elif value is not None:
+            run.worker = value
+        elif not run.worker.isRunning():
+            self.finished(run.conversation_id)
+
+    @property
+    def live(self):
+        run = self._focused_run()
+        return run.live if run else self._legacy_live
+
+    @live.setter
+    def live(self, value):
+        run = self._focused_run()
+        if run is not None:
+            run.live = value
+        else:
+            self._legacy_live = value
+
+    @property
+    def pending_approval(self):
+        run = self._focused_run()
+        return run.pending_approval if run else self._legacy_pending_approval
+
+    @pending_approval.setter
+    def pending_approval(self, value):
+        run = self._focused_run()
+        if run is not None:
+            run.pending_approval = value
+        else:
+            self._legacy_pending_approval = value
+
+    def _is_stale_worker(self, key=None) -> bool:
         sender = self.sender()
-        return sender is not None and sender is not self.worker
+        if sender is None:  # Direct Python callers, including the legacy bridge API.
+            return False
+        if key is not None:
+            run = self._runs.get(key)
+            return run is None or run.worker is not sender
+        return not any(run.worker is sender for run in self._runs.values())
 
     def _checkpoint_signature(self, mode, key, project):
         if not key and not project:
@@ -1293,6 +1525,8 @@ class ConversationBridge(QObject):
         if self.active[self.mode] not in {item["id"] for item in candidates}:
             self.active[self.mode] = candidates[0]["id"] if candidates else None
         key = self.active[self.mode]
+        if self.mode in PROJECT_MODES:
+            self._restore_workflow(key, candidates)
         attachments = self.store.attachments(key) if key else []
         attachments_by_message = defaultdict(list)
         for attachment in attachments:
@@ -1352,30 +1586,37 @@ class ConversationBridge(QObject):
                 )
             except (TypeError, ValueError):
                 pass
-        pending = self.pending_approval if (
-            self.mode == "code" and self.pending_approval
-            and self.pending_approval.get("conversation_id") == key
-        ) else None
-        pending_elsewhere = None
-        if self.pending_approval and pending is None:
-            pending_elsewhere = {
-                "call_id": self.pending_approval.get("call_id"),
-                "conversation_id": self.pending_approval.get("conversation_id"),
-                "command": self.pending_approval.get("command", ""),
-                "cwd": self.pending_approval.get("cwd", ""),
-                "risk": self.pending_approval.get("risk"),
-            }
-            pending_key = pending_elsewhere.get("conversation_id")
-            try:
-                pending_item = self.store.get(pending_key)
-            except (TypeError, ValueError):
-                pending_item = {}
-            pending_elsewhere.update({
-                "mode": pending_item.get("mode"),
-                "project_id": pending_item.get("project_id"),
-                "conversation_title": pending_item.get("title"),
+        current = self._runs.get(key)
+        live = current.live if current else self._legacy_live
+        active_runs, approvals = [], []
+        for cid, run in self._runs.items():
+            title = self.store.get(cid)["title"]
+            active_runs.append({
+                "conversation_id": cid, "mode": run.mode, "title": title, "project_id": run.project_id,
+                "message_id": run.message_id, "compacting": run.compose,
+                "has_pending_approval": bool(run.pending_approval), "cancelling": run.cancelling,
+                "queued_count": len(run.queued_followups),
             })
-        code_ref_key = key or "__draft__"
+            if run.pending_approval:
+                approvals.append({
+                    **run.pending_approval, "conversation_id": cid, "conversation_title": title,
+                    "mode": run.mode, "project_id": run.project_id,
+                })
+        if self._legacy_pending_approval:
+            try:
+                item = self.store.get(self._legacy_pending_approval.get("conversation_id"))
+            except ValueError:
+                item = {}
+            approvals.append({
+                **self._legacy_pending_approval, "mode": item.get("mode"),
+                "project_id": item.get("project_id"), "conversation_title": item.get("title"),
+            })
+        pending = current.pending_approval if current else self._legacy_pending_approval
+        if self.mode != "code" or (pending and pending.get("conversation_id") != key):
+            pending = None
+        pending_elsewhere = next((a for a in approvals if a.get("conversation_id") != key), None)
+        compacting = bool(getattr(self.worker, "compose", False))
+        code_ref_key = self._code_ref_key()
         return {
             "mode": self.mode, "active": key, "conversations": items,
             "projects": projects, "active_project": self.active_project,
@@ -1385,6 +1626,11 @@ class ConversationBridge(QObject):
             "messages": messages,
             "attachments": attachments_by_message[None],
             "busy": self.busy_id, "notice": self.notice, "model": model or "配置模型",
+            "busy_ids": self.busy_ids, "current_busy": self.is_conversation_busy(key),
+            "current_cancelling": bool(current and current.cancelling),
+            "current_queued_count": len(current.queued_followups) if current else 0,
+            "project_busy_by": self._project_busy_by(project_id, key),
+            "active_runs": active_runs, "pending_approvals": approvals,
             "context": context,
             "workspace": workspace_info,
             "pending_review": self.review_bridge.pending_count(self.active_project)
@@ -1404,13 +1650,17 @@ class ConversationBridge(QObject):
             "active_request": {
                 "conversation_id": self.busy_id,
                 "message_id": self.busy_message_id,
-                "compacting": bool(self.worker and self.worker.compose),
+                "compacting": compacting,
                 "has_pending_approval": bool(self.pending_approval),
             } if self.busy_id else None,
             "terminal_logs": list(self._terminal_logs.get(key, []))
             if self.mode == "code" and key else [],
-            "compacting": bool(self.worker and self.worker.compose),
-            "live": self.live if self.live and self.live["conversation_id"] == key else None,
+            "terminal_run_id": current.worker.terminal_id
+            if current and isinstance(current.worker, TerminalWorker) else None,
+            "terminal_shell": "Windows PowerShell" if os.name == "nt" else "/bin/sh",
+            "terminal_timeout": DEFAULT_TIMEOUT,
+            "compacting": current.compose if current else compacting and (not key or key == self._legacy_busy_id),
+            "live": live if live and live.get("conversation_id") == key else None,
             "reading_mode": self.reading_mode,
             "writing_track": self.writing_track,
             "novel_mode": self.novel_mode,
@@ -1506,23 +1756,78 @@ class ConversationBridge(QObject):
         )
 
     def _code_ref_key(self):
-        return self.active.get("code") or "__draft__"
+        return self.active.get("code") or f"draft:{self.active_projects['code'] or ''}"
+
+    def _save_workflow(self):
+        if self.mode not in PROJECT_MODES:
+            return
+        values = ({"mode": self.code_mode, "web_search": self.code_web_search}
+                  if self.mode == "code" else
+                  {"track": self.writing_track, "reading": self.reading_mode, "novel": self.novel_mode})
+        key = self.active[self.mode]
+        if key:
+            self.store.save_workflow(key, values)
+        else:
+            self._workflow_drafts[self.mode, self.active_project] = values
+
+    def _restore_workflow(self, key, candidates):
+        scope = (self.active_project, key)
+        if self._workflow_scope.get(self.mode) == scope:
+            return
+        self._workflow_scope[self.mode] = scope
+        if key:
+            raw = next(item["workflow_json"] for item in candidates if item["id"] == key)
+            try:
+                values = json.loads(raw or "{}")
+            except ValueError:
+                values = {}
+            if not isinstance(values, dict):
+                values = {}
+        else:
+            values = self._workflow_drafts.get((self.mode, self.active_project), {})
+        if self.mode == "code":
+            self.apply_code_preferences()
+            if values.get("mode") in CODE_MODES:
+                self.code_mode = values["mode"]
+            if isinstance(values.get("web_search"), bool):
+                self.code_web_search = values["web_search"]
+        else:
+            self.writing_track = "novel" if values.get("track") == "novel" else "academic"
+            reading, novel = str(values.get("reading", "")), str(values.get("novel", ""))
+            self.reading_mode = reading if reading in READING_MODES else ""
+            self.novel_mode = novel if novel in NOVEL_MODES else "draft"
+
+    def _adopt_project_draft(self, mode, project, key):
+        values = self._workflow_drafts.pop((mode, project), None)
+        if values:
+            self.store.save_workflow(key, values)
+        if mode == "code":
+            refs = self._code_context_refs.pop(f"draft:{project or ''}", None)
+            if refs:
+                self._code_context_refs[key] = refs
 
     @Slot(str)
     def setCodeMode(self, mode):
         if mode not in CODE_MODES:
             return
         self.code_mode = mode
-        self._code_mode_explicit = True
+        self._save_workflow()
+        run = self._runs.get(self.active.get("code"))
+        if (self.mode == "code" and mode in READONLY_CODE_MODES and run
+                and isinstance(run.worker, TerminalWorker) and not run.cancelling):
+            self.cancelConversation(run.conversation_id)
+            return
         self.publish()
 
     @Slot(bool)
     def setCodeWebSearch(self, enabled):
         self.code_web_search = bool(enabled)
-        self._code_web_search_explicit = True
+        self._save_workflow()
         self.publish()
 
     def apply_code_preferences(self):
+        self.code_mode = "implement"
+        self.code_web_search = False
         preferences = self.preferences_bridge or self.preferences
         if preferences is None:
             return
@@ -1530,10 +1835,8 @@ class ConversationBridge(QObject):
             values = preferences.current()
         except Exception:
             return
-        if not self._code_mode_explicit:
-            self.code_mode = values.get("code_default_mode", self.code_mode)
-        if not self._code_web_search_explicit:
-            self.code_web_search = bool(values.get("code_default_web_search", self.code_web_search))
+        self.code_mode = values.get("code_default_mode", self.code_mode)
+        self.code_web_search = bool(values.get("code_default_web_search", self.code_web_search))
 
     @Slot(str, result=str)
     def searchCodeContext(self, query):
@@ -1594,31 +1897,119 @@ class ConversationBridge(QObject):
         self._code_context_refs.pop(self._code_ref_key(), None)
         self.publish()
 
+    def _terminal_workspace(self, key, expected_path):
+        if (self._shutting_down or self.mode != "code" or not key or self.active["code"] != key
+                or not self.active_project or self.show_archived):
+            raise ValueError("请先打开当前代码项目的可用会话。")
+        if self.code_mode not in CODE_MODES or self.code_mode in READONLY_CODE_MODES:
+            raise ValueError("只读模式下不能执行命令，请切换到开发或排错。")
+        item = self.store.get(key)
+        project = self.store.get_project(self.active_project)
+        if (item["mode"] != "code" or item["project_id"] != project["id"] or project["mode"] != "code"
+                or item["archived"] or project["archived"]):
+            raise ValueError("当前会话与代码项目不匹配或已归档。")
+        workspace = self._code_workspace(project["id"])
+        if not workspace or str(workspace) != expected_path or not workspace.is_dir():
+            raise ValueError("工作区已变更或不可用，请重新打开项目。")
+        root = resolve_path(workspace)
+        if root == root.parent or (project["workspace_path"] and root != Path(project["workspace_path"])):
+            raise ValueError("项目工作区路径已变更，请重新绑定。")
+        return item, root
+
+    @Slot(str, str, str, result=str)
+    def runTerminalCommand(self, key, expected_path, command):
+        try:
+            item, workspace = self._terminal_workspace(key, expected_path)
+            if self.is_conversation_busy(key) or self.is_project_busy(item["project_id"]):
+                raise ValueError("项目已有任务在执行，请等待完成。")
+            if not command.strip() or any(char in command for char in "\x00\r\n"):
+                raise ValueError("请输入一条非空的单行命令。")
+            review_store = self.review_bridge.store(item["project_id"]) if self.review_bridge else None
+            worker = TerminalWorker(item, command, workspace, self, review_store)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as error:
+            return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
+        self._runs[key] = SessionRun(key, "code", item["project_id"], 0, [], [], worker)
+        self._connect_execution(worker)
+        worker.completed.connect(self._terminal_completed)
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._runs.pop(key, None)
+            worker.deleteLater()
+            return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
+        self.notice = ""
+        self.publish()
+        return json.dumps({"ok": True, "run_id": worker.terminal_id})
+
+    @Slot(str, str)
+    def stopTerminalCommand(self, key, run_id):
+        run = self._runs.get(key)
+        if (self.mode == "code" and key == self.active["code"] and run
+                and isinstance(run.worker, TerminalWorker) and run.worker.terminal_id == run_id):
+            self.cancelConversation(key)
+
+    def _connect_execution(self, worker):
+        if worker.review_store is not None:
+            worker.reviewStarted.connect(self._review_started)
+            worker.reviewProgressed.connect(self._review_progressed)
+            worker.reviewCompleted.connect(self.review_completed)
+        worker.approvalRequested.connect(self._worker_approval_requested, Qt.ConnectionType.QueuedConnection)
+        worker.commandEvent.connect(self._worker_command_event, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(self.finished)
+
+    @Slot(str, int, str, str)
+    def _terminal_completed(self, key, _message_id, _text, error):
+        run = self._runs.get(key)
+        if self._shutting_down or not run or not isinstance(run.worker, TerminalWorker) or self._is_stale_worker(key):
+            return
+        run.succeeded = not error
+        if not error:
+            return
+        # Preparation failures and cancelled interrupts have no final shell event.
+        self._worker_command_event(key, {
+            "call_id": run.worker.terminal_id,
+            "status": "cancelled" if run.cancelling else "failed", "output": redact_sensitive_text(error),
+        })
+
     @Slot(str, object)
     def _worker_approval_requested(self, key, payload):
-        if self._shutting_down or self._is_stale_worker():
+        if self._shutting_down or self._is_stale_worker(key):
+            return
+        run = self._runs.get(key)
+        if not run or run.cancelling or run.succeeded is not None:
             return
         if payload is None:
-            if self.pending_approval and self.pending_approval.get("conversation_id") == key:
-                self.pending_approval = None
-            self.approvalRequested.emit("")
+            run.pending_approval = None
+            if key == self.active.get(self.mode):
+                self.approvalRequested.emit("")
         else:
-            self.pending_approval = {
-                field: value for field, value in dict(payload).items() if field != "kind"
-            }
-            self.approvalRequested.emit(json.dumps(self.pending_approval, ensure_ascii=False))
+            run.pending_approval = {k: v for k, v in payload.items() if k != "kind"}
+            run.pending_approval["conversation_id"] = key
+            self.approvalRequested.emit(json.dumps(run.pending_approval, ensure_ascii=False))
         self.publish()
 
     @Slot(str, object)
     def _worker_command_event(self, key, event):
-        if self._shutting_down or self._is_stale_worker():
+        if self._shutting_down or self._is_stale_worker(key):
             return
         if not isinstance(event, dict) or not event.get("call_id"):
             return
         logs = self._terminal_logs.setdefault(key, [])
         call_id = str(event["call_id"])
-        log = next((entry for entry in logs if entry["id"] == call_id), None)
         timestamp = event.get("timestamp", time.time())
+        run = self._runs.get(key)
+        manual = run and isinstance(run.worker, TerminalWorker)
+        if manual:
+            # One manual run owns exactly one row, even if a resume allocates a new tool call ID.
+            log = next((entry for entry in reversed(logs) if entry.get("terminal_id") == run.worker.terminal_id), None)
+            if log and log["finished_at"] is not None:
+                return
+            event = {**event, "command": log["command"] if log else redact_sensitive_text(run.worker.message),
+                     "cwd": str(run.worker.workspace_dir)}
+            if event.get("status") == "denied":
+                event["output"] = redact_sensitive_text(event.get("reason") or event.get("note") or "命令已拒绝。")
+        else:
+            log = next((entry for entry in logs if entry["id"] == call_id), None)
         if log is None:
             log = {
                 "id": call_id, "command": str(event.get("command", "")),
@@ -1628,6 +2019,8 @@ class ConversationBridge(QObject):
                 "started_at": timestamp, "finished_at": None,
                 "risk_level": (event.get("risk") or {}).get("level", "medium"),
             }
+            if manual:
+                log["terminal_id"] = run.worker.terminal_id
             logs.append(log)
         else:
             log.update({
@@ -1646,39 +2039,91 @@ class ConversationBridge(QObject):
         self.terminalUpdated.emit(json.dumps(
             {"conversation_id": key, "logs": list(logs)}, ensure_ascii=False
         ))
-        self.publish()
+        if not manual:
+            self.publish()
 
     @Slot(str, str, str, str)
     def resolveApproval(self, call_id, action, prefix="", note=""):
         if action not in {"allow_once", "allow_prefix", "deny"}:
             return
-        if self.worker is None or not self.pending_approval:
+        run = next((r for r in self._runs.values()
+                    if r.pending_approval and r.pending_approval.get("call_id") == call_id), None)
+        if not run and (self._legacy_pending_approval or {}).get("call_id") != call_id:
             return
-        if self.pending_approval.get("call_id") != call_id:
-            return
-        if not self.worker.submit_approval(
+        worker = run.worker if run else self._legacy_worker
+        if isinstance(worker, TerminalWorker):
+            if self.mode != "code" or run.conversation_id != self.active["code"]:
+                return
+            if action != "deny":
+                try:
+                    self._terminal_workspace(run.conversation_id, str(worker.workspace_dir))
+                except (ValueError, OSError, RuntimeError):
+                    self.cancelConversation(run.conversation_id)
+                    return
+        if not worker or not worker.submit_approval(
             call_id, {"call_id": call_id, "action": action, "prefix": prefix, "note": note}
         ):
             return
-        self.pending_approval = None
-        self.approvalRequested.emit("")
+        if run:
+            run.pending_approval = None
+        else:
+            self._legacy_pending_approval = None
+        if not run or run.conversation_id == self.active.get(self.mode):
+            self.approvalRequested.emit("")
         self.publish()
 
     @Slot()
     def cancelRequest(self):
-        if self.voice_controller is not None:
+        key = self.active.get(self.mode)
+        if not self.is_conversation_busy(key):
+            key = self.busy_id or next(iter(self._chat_bursts), None)
+        if key:
+            self.cancelConversation(key)
+        elif self._legacy_worker is not None:
+            self._legacy_worker.cancel()
+
+    def _stop_voice(self, run):
+        if self._voice_conversation_id != run.conversation_id:
+            return
+        self._voice_conversation_id = None
+        if isinstance(self.voice_controller, VoiceController):
+            self.voice_controller.stop(source_id=f"turn:{run.conversation_id}:{run.message_id}")
+        elif self.voice_controller is not None:
             self.voice_controller.stop()
-        if self.worker is not None:
-            self.worker.cancel()
-        self.pending_approval = None
+
+    @Slot(str)
+    def cancelConversation(self, key: str):
+        burst = self._take_chat_burst(key)
+        if burst:
+            self._fail_items(key, burst["items"])
+        run = self._runs.get(key)
+        if run:
+            if run.cancelling:
+                return
+            run.cancelling = True
+            run.stream_dirty = False
+            self._stop_voice(run)
+            self._fail_items(key, run.queued_followups)
+            if run.pending_approval:
+                run.pending_approval = None
+                if key == self.active.get(self.mode):
+                    self.approvalRequested.emit("")
+            run.worker.cancel()
+        elif key and key == self._legacy_busy_id:
+            if self._legacy_worker:
+                self._legacy_worker.cancel()
+            self._legacy_pending_approval = None
+        elif not burst:
+            return
         if not self._shutting_down:
-            self.approvalRequested.emit("")
-            self.notice = "正在中止当前执行…"
+            if not run or not isinstance(run.worker, TerminalWorker):
+                self.notice = "已取消发送。" if burst else "正在中止当前执行…"
             self.publish()
 
     @Slot()
     def focusPendingApproval(self):
-        pending = self.pending_approval
+        pending = next((r.pending_approval for r in self._runs.values() if r.pending_approval),
+                       self._legacy_pending_approval)
         if not pending:
             return
         key = pending.get("conversation_id")
@@ -1694,9 +2139,11 @@ class ConversationBridge(QObject):
         self.publish()
 
     @Slot()
-    def clearTerminalLogs(self):
+    @Slot(str)
+    def clearTerminalLogs(self, expected_key=None):
         key = self.active.get("code")
-        if not key:
+        if (self.mode != "code" or not key or (expected_key is not None and key != expected_key)
+                or self.is_conversation_busy(key)):
             return
         self._terminal_logs.pop(key, None)
         self.terminalUpdated.emit(json.dumps(
@@ -1723,6 +2170,7 @@ class ConversationBridge(QObject):
         if mode not in READING_MODES:
             return
         self.reading_mode = mode
+        self._save_workflow()
         self.readingUpdated.emit(self.snapshot())
         self.publish()
 
@@ -1731,6 +2179,7 @@ class ConversationBridge(QObject):
         if track not in WRITING_TRACKS:
             return
         self.writing_track = track
+        self._save_workflow()
         self.publish()
 
     @Slot(str)
@@ -1739,14 +2188,15 @@ class ConversationBridge(QObject):
             return
         self.novel_mode = mode
         self.writing_track = "novel"
+        self._save_workflow()
         self.publish()
 
     @Slot(str)
     def switchMode(self, mode):
         if mode in self.active:
             self.mode = mode
-            if mode == "code":
-                self.apply_code_preferences()
+            if mode == "chat" and self.active[mode] in self._runs:
+                self._begin_voice(self._runs[self.active[mode]])
             self.notice = ""
             self.publish()
 
@@ -1761,7 +2211,7 @@ class ConversationBridge(QObject):
         self.show_archived = False
         key = self.store.get_or_create_desktop_companion()
         self.active["chat"] = key
-        if self.busy_id != key:
+        if not self.is_conversation_busy(key):
             existing = self.store.messages(key)
             incoming = turns or [{"role": "assistant", "content": text}]
             normalized = [
@@ -1795,9 +2245,9 @@ class ConversationBridge(QObject):
     def newConversation(self):
         if self.mode in PROJECT_MODES:
             self.show_archived = False
-        if self.mode == "code":
-            self.apply_code_preferences()
         key = self.store.create(self.mode, project_id=self.active_project if self.mode in PROJECT_MODES else None)
+        if self.mode in PROJECT_MODES and not self.active[self.mode]:
+            self._adopt_project_draft(self.mode, self.active_project, key)
         self.active[self.mode] = key
         if self.mode in PROJECT_MODES:
             self.active_project = self.store.get(key)["project_id"]
@@ -1821,9 +2271,8 @@ class ConversationBridge(QObject):
     def newProjectConversation(self, project_id):
         try:
             mode = self.store.get_project(project_id).get("mode") or "writing"
-            if mode == "code":
-                self.apply_code_preferences()
             key = self.store.create(mode, project_id=project_id)
+            self._adopt_project_draft(mode, project_id, key)
             self.mode, self.active_project = mode, project_id
             self.active[mode] = key
             self.show_archived = False
@@ -1834,7 +2283,7 @@ class ConversationBridge(QObject):
 
     @Slot(str)
     def deleteProject(self, project_id):
-        if self.busy_id and self.store.get(self.busy_id)["project_id"] == project_id:
+        if self.is_project_busy(project_id):
             self.notice = "该项目有正在执行的请求，完成后再删除。"
             self.publish()
             return
@@ -1852,12 +2301,14 @@ class ConversationBridge(QObject):
             self.notice = str(error)
         self.publish()
 
-    def _open_project(self, project):
+    def _open_project(self, project, *, novel=False):
         self.mode, self.show_archived = project.get("mode") or "writing", False
         self.active_project = project["id"]
         items = self.store.list_project_conversations(project["id"])
         self.active[self.mode] = items[0]["id"] if items else self.store.create(
             self.mode, project_id=project["id"])
+        if novel and not items and self.mode == "writing":
+            self.store.save_workflow(self.active[self.mode], {"track": "novel"})
         self.notice = ""
         self.publish()
 
@@ -1875,7 +2326,7 @@ class ConversationBridge(QObject):
 
     @Slot(result=str)
     def openProjectFolder(self):
-        if self.busy_id:
+        if self.is_project_busy(self.active_project):
             return json.dumps({"ok": False, "error": "当前请求尚未完成，请稍后再试。"}, ensure_ascii=False)
         if not self.folder_picker:
             return json.dumps({"ok": False, "error": "当前环境不支持选择本地文件夹。"}, ensure_ascii=False)
@@ -1888,7 +2339,7 @@ class ConversationBridge(QObject):
             resolved = self.store.validate_workspace_dir(chosen)
             project = self.store.create_project(
                 workspace_path=resolved, mode=self.mode if self.mode in PROJECT_MODES else "writing")
-            self._open_project(project)
+            self._open_project(project, novel=self.mode == "writing" and self.writing_track == "novel")
             return json.dumps({"ok": True, "project_id": project["id"], "workspace_path": str(resolved)}, ensure_ascii=False)
         except (ValueError, OSError) as error:
             self.notice = str(error)
@@ -1897,7 +2348,7 @@ class ConversationBridge(QObject):
 
     @Slot(result=str)
     def bindProjectFolder(self):
-        if self.busy_id:
+        if self.is_project_busy(self.active_project):
             return json.dumps({"ok": False, "error": "当前请求尚未完成，请稍后再试。"}, ensure_ascii=False)
         if not self.folder_picker:
             return json.dumps({"ok": False, "error": "当前环境不支持选择本地文件夹。"}, ensure_ascii=False)
@@ -1928,7 +2379,7 @@ class ConversationBridge(QObject):
             return json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False)
 
     def _create_project_folder(self, parent_dir, folder_name, template_id):
-        if self.busy_id:
+        if self.is_project_busy(self.active_project):
             return {"ok": False, "error": "当前请求尚未完成，请稍后再试。"}
         name = str(folder_name or "").strip()
         if not name or any(sep in name for sep in ("/", "\\", ":")) or name in {".", ".."}:
@@ -1950,7 +2401,8 @@ class ConversationBridge(QObject):
             result = apply_academic_template(target, template_id, title=name)
             project = self.store.create_project(
                 name=name, workspace_path=target, mode=self.mode if self.mode in PROJECT_MODES else "writing")
-            self._open_project(project)
+            self._open_project(project, novel=template_id == "novel" or (
+                template_id == "none" and self.mode == "writing" and self.writing_track == "novel"))
             return {"ok": True, "project_id": project["id"], "workspace_path": str(target), "template": result}
         except (ValueError, OSError) as error:
             return {"ok": False, "error": str(error)}
@@ -1961,7 +2413,8 @@ class ConversationBridge(QObject):
 
     @Slot(result=str)
     def listAcademicTemplates(self):
-        return json.dumps(list_academic_templates(), ensure_ascii=False)
+        novel = self.mode == "writing" and self.writing_track == "novel"
+        return json.dumps(list_academic_templates(novel=novel), ensure_ascii=False)
 
     @Slot(str, str, str, result=str)
     def createProjectFolderWithTemplate(self, parent_dir, folder_name, template_id="basic"):
@@ -1988,6 +2441,8 @@ class ConversationBridge(QObject):
                 self.mode,
                 project_id=self.active_project if self.mode in PROJECT_MODES else None,
             )
+            if self.mode in PROJECT_MODES:
+                self._adopt_project_draft(self.mode, self.active_project, key)
             self.active[self.mode] = key
             if self.mode in PROJECT_MODES:
                 self.active_project = self.store.get(key)["project_id"]
@@ -2150,13 +2605,15 @@ class ConversationBridge(QObject):
             return
         self.mode = item["mode"]
         self.active[self.mode] = key
+        if self.mode == "chat" and key in self._runs:
+            self._begin_voice(self._runs[key])
         if item["mode"] in PROJECT_MODES:
             self.active_project = item["project_id"]
         self.notice = ""
         self.publish()
 
     def _busy_operation(self, key: str, *, publish: bool = True) -> bool:
-        if self.busy_id == key:
+        if self.is_conversation_busy(key):
             self.notice = "当前会话正在生成回复，完成后再试。"
             if publish:
                 self.publish()
@@ -2283,104 +2740,207 @@ class ConversationBridge(QObject):
                     item["project_name"] = "未关联项目"
         return json.dumps({"ok": True, "mode": mode, "items": items}, ensure_ascii=False)
 
+    def _fail_items(self, key, items):
+        for item in items:
+            self.store.set_message_status(key, item["message_id"], "failed")
+        items.clear()
+
+    def _dispatch_chat(self, key, items, model=None):
+        ids = [item["message_id"] for item in items]
+        texts = [item["text"] for item in items]
+        prompt = texts[0] if len(texts) == 1 else (
+            "（用户连续发来了以下几条消息，请自然地一并回应）\n" +
+            "\n".join(f"[{i}] {text}" for i, text in enumerate(texts, 1))
+        )
+        try:
+            if model is None:
+                model = self.model_factory("chat")
+            self.start_request(key, ids[-1], prompt, model,
+                               bundled_message_ids=ids, bundled_user_texts=texts)
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+            self._fail_items(key, items)
+            self.notice = str(error)
+            self.publish()
+
+    def _take_chat_burst(self, key):
+        burst = self._chat_bursts.pop(key, None)
+        if burst:
+            burst["timer"].stop()
+            burst["timer"].deleteLater()
+        return burst
+
+    def _flush_chat_burst(self, key):
+        burst = self._take_chat_burst(key)
+        if burst:
+            self._dispatch_chat(key, burst["items"], burst["model"])
+
+    def _has_draft_attachments(self, key):
+        return bool(key and any(a["message_id"] is None for a in self.store.attachments(key)))
+
+    @Slot(str, int)
+    def sendWithBurst(self, text: str, delay_ms: int):
+        if self._shutting_down:
+            return
+        text = text.strip()
+        key = self.active.get(self.mode)
+        if (self.mode != "chat" or delay_ms <= 0 or not text or len(text) > 120
+                or text in {"/compose", "/compact"} or key in self._runs
+                or (key and key == self._legacy_busy_id) or self._has_draft_attachments(key)):
+            self.send(text)
+            return
+        burst = self._chat_bursts.get(key)
+        if not burst:
+            try:
+                model = self.model_factory("chat")
+            except ValueError as error:
+                self.notice = str(error)
+                self.publish()
+                return
+            if not key:
+                key = self._ensure_active_conversation()
+                self.show_archived = False
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setTimerType(Qt.TimerType.PreciseTimer)
+            timer.timeout.connect(lambda: self._flush_chat_burst(key))
+            burst = {"timer": timer, "items": [], "started_at": time.monotonic(), "model": model}
+            self._chat_bursts[key] = burst
+        burst["items"].append({"message_id": self.store.submit(key, text), "text": text})
+        elapsed = int((time.monotonic() - burst["started_at"]) * 1000)
+        delay = min(max(delay_ms, 100), 2500)
+        burst["timer"].start(max(0, min(2800 - elapsed, delay)))
+        self.notice = ""
+        self.accepted.emit("chat", key)
+        self.publish()
+
+    @Slot(str, bool)
+    def notifyTyping(self, key: str, is_typing: bool):
+        burst = self._chat_bursts.get(key)
+        if is_typing and burst and burst["timer"].isActive():
+            timer = burst["timer"]
+            elapsed = int((time.monotonic() - burst["started_at"]) * 1000)
+            timer.start(max(0, min(3200 - elapsed, timer.remainingTime() + 900)))
+
     @Slot(str)
     def send(self, text):
+        if self._shutting_down:
+            return
         text = text.strip()
         key = self.active[self.mode]
-        pending = [a for a in self.store.attachments(key) if a["message_id"] is None] if key else []
-        if self.busy_id or (not text and not pending):
-            if self.busy_id and text in {"/compose", "/compact"}:
-                self.notice = "当前请求尚未完成，请完成后再压缩上下文。"
-                self.publish()
+        if not text and not self._has_draft_attachments(key):
             return
         if len(text) > 100000:
             self.notice = "单条消息请控制在 100000 字符以内。"
             self.publish()
             return
-        if self.mode == "code":
-            if text == "/compact":
-                text = "/compose"
-            else:
-                match = re.fullmatch(r"/(plan|review|test|fix)(?:\s+(.*))?", text, re.DOTALL)
-                if match:
-                    action, rest = match.group(1), (match.group(2) or "").strip()
-                    self._code_mode_explicit = True
-                    if action == "plan":
-                        self.code_mode = "plan"
-                        if not rest:
-                            self.notice = "已切换到规划模式（只读）。"
-                            self.publish()
-                            return
-                    elif action == "review":
-                        self.code_mode = "review"
-                        refs = self._code_context_refs.setdefault(self._code_ref_key(), [])
-                        if not any(ref["kind"] == "git_diff" for ref in refs):
-                            refs.append({
-                                "id": "auto-git", "kind": "git_diff", "path": "",
-                                "label": "git:diff",
-                            })
-                        rest = rest or "请审阅当前工作区的代码变更，指出潜在缺陷、边界问题和风险。"
-                    elif action == "test":
-                        self.code_mode = "implement"
-                        rest = rest or "请运行本项目相关测试并定位修复任何失败项。"
-                    else:
-                        self.code_mode = "debug"
-                        logs = self._terminal_logs.get(key or "", [])
-                        refs = self._code_context_refs.setdefault(self._code_ref_key(), [])
-                        if logs and not any(ref["kind"] == "terminal" for ref in refs):
-                            refs.append({
-                                "id": "auto-term", "kind": "terminal", "path": "",
-                                "label": "terminal",
-                            })
-                        rest = rest or "请结合最近的报错/终端输出定位根因并给出最小修复。"
-                    text = rest
-                    self.publish()
-        if text == "/compose":
-            if key is None:
-                self.notice = "当前没有可压缩的会话。"
+        if text == "/compact":
+            text = "/compose"
+        compose = text == "/compose"
+        run = self._runs.get(key)
+        if self.mode == "chat" and not compose:
+            # An immediate send ends the pre-flight wait without overtaking earlier bubbles.
+            if key in self._chat_bursts:
+                burst = self._take_chat_burst(key)
+                burst["items"].append({"message_id": self.store.submit(key, text), "text": text})
+                self.accepted.emit("chat", key)
+                self._dispatch_chat(key, burst["items"], burst["model"])
+                return
+            if run and not run.compose and not run.cancelling and run.succeeded is not False:
+                run.queued_followups.append({"message_id": self.store.submit(key, text), "text": text})
+                self.notice = ""
+                self.accepted.emit("chat", key)
                 self.publish()
                 return
-            try:
-                model = self.model_factory(self.mode)
-            except ValueError as error:
-                self.notice = str(error)
-                self.publish()
-                return
-            self.accepted.emit(self.mode, key)
-            self.start_request(key, 0, "", model, compose=True)
+        conversation = self.store.get(key) if key else None
+        project = conversation["project_id"] if conversation else (
+            self.active_project if self.mode in PROJECT_MODES else None
+        )
+        if self._request_blocked(key, project):
             return
+        if self.mode == "code":
+            match = re.fullmatch(r"/(plan|review|test|fix)(?:\s+(.*))?", text, re.DOTALL)
+            if match:
+                action, rest = match.group(1), (match.group(2) or "").strip()
+                if action == "plan":
+                    self.code_mode = "plan"
+                    if not rest:
+                        self._save_workflow()
+                        self.notice = "已切换到规划模式（只读）。"
+                        self.publish()
+                        return
+                elif action == "review":
+                    self.code_mode = "review"
+                    refs = self._code_context_refs.setdefault(self._code_ref_key(), [])
+                    if not any(ref["kind"] == "git_diff" for ref in refs):
+                        refs.append({
+                            "id": "auto-git", "kind": "git_diff", "path": "",
+                            "label": "git:diff",
+                        })
+                    rest = rest or "请审阅当前工作区的代码变更，指出潜在缺陷、边界问题和风险。"
+                elif action == "test":
+                    self.code_mode = "implement"
+                    rest = rest or "请运行本项目相关测试并定位修复任何失败项。"
+                else:
+                    self.code_mode = "debug"
+                    logs = self._terminal_logs.get(key or "", [])
+                    refs = self._code_context_refs.setdefault(self._code_ref_key(), [])
+                    if logs and not any(ref["kind"] == "terminal" for ref in refs):
+                        refs.append({
+                            "id": "auto-term", "kind": "terminal", "path": "",
+                            "label": "terminal",
+                        })
+                    rest = rest or "请结合最近的报错/终端输出定位根因并给出最小修复。"
+                text = rest
+                self._save_workflow()
+                self.publish()
+        if compose and not key:
+            self.notice = "当前没有可压缩的会话。"
+            self.publish()
+            return
+        mode = conversation["mode"] if conversation else self.mode
         try:
-            model = self.model_factory(self.mode)
+            model = self.model_factory(mode)
         except ValueError as error:
             self.notice = str(error)
             self.publish()
             return
-        if key is None:
-            key = self.store.create(self.mode, project_id=self.active_project if self.mode in PROJECT_MODES else None)
-            self.active[self.mode] = key
-            if self.mode in PROJECT_MODES:
-                self.active_project = self.store.get(key)["project_id"]
+        if not key:
+            key = self._ensure_active_conversation()
             self.show_archived = False
-        message_id = self.store.submit(key, text)
-        self.accepted.emit(self.mode, key)
-        self.start_request(key, message_id, text, model)
+        if compose:
+            self.accepted.emit(mode, key)
+            self.start_request(key, 0, "", model, compose=True)
+        else:
+            message_id = self.store.submit(key, text)
+            self.accepted.emit(mode, key)
+            self.start_request(key, message_id, text, model)
 
     @Slot(int)
     def retry(self, message_id):
         key = self.active[self.mode]
-        if self.busy_id or not key:
+        if self._shutting_down or not key:
             return
-        message = next((m for m in self.store.messages(key) if m["id"] == message_id), None)
-        if not message or message["role"] != "user" or message["status"] != "failed":
+        conversation = self.store.get(key)
+        if self._request_blocked(key, conversation.get("project_id")):
             return
+        messages = self.store.messages(key)
+        index = next((i for i, m in enumerate(messages) if m["id"] == message_id), None)
+        if index is None:
+            return
+        message = messages[index]
+        if message["role"] != "user" or message["status"] != "failed":
+            return
+        following = messages[index + 1] if index + 1 < len(messages) else None
+        superseded_error = following if following and following["role"] == "error" else None
         try:
-            model = self.model_factory(self.mode)
+            model = self.model_factory(conversation["mode"])
         except ValueError as error:
             self.notice = str(error)
             self.publish()
             return
         self.store.set_message_status(key, message_id, "sending")
-        self.start_request(key, message_id, message["content"], model)
+        self.start_request(key, message_id, message["content"], model,
+                           is_retry=True, superseded_error=superseded_error)
 
     def _code_harness_preferences(self):
         preferences = self.preferences_bridge or self.preferences
@@ -2393,48 +2953,62 @@ class ConversationBridge(QObject):
             "code_rubric_enabled": bool(values.get("code_rubric_enabled", False)),
         }
 
-    def start_request(self, key, message_id, text, model, *, compose=False):
+    def _context_window_for(self, mode):
+        factory = self.context_window_factory
+        try:
+            inspect.signature(factory).bind(mode)
+        except (TypeError, ValueError):
+            return factory()
+        return factory(mode)
+
+    def start_request(self, key, message_id, text, model, *, compose=False,
+                      bundled_message_ids=None, bundled_user_texts=None, is_retry=False, superseded_error=None):
         conversation = self.store.get(key)
+        mode = conversation["mode"]
+        project = conversation.get("project_id") if mode in PROJECT_MODES else None
+        if self._request_blocked(key, project):
+            return
+        ids = list(bundled_message_ids or [message_id])
+        texts = list(bundled_user_texts or [text])
         code_context_refs = []
-        if conversation["mode"] == "code":
-            ref_key = key if self._code_context_refs.get(key) is not None else "__draft__"
-            code_context_refs = list(self._code_context_refs.pop(ref_key, []))
+        if mode == "code":
+            code_context_refs = list(self._code_context_refs.pop(key, []))
         all_attachments = self.store.attachments(key)
-        attachments = [a for a in all_attachments if a["message_id"] == message_id]
+        attachments = [a for a in all_attachments if a["message_id"] in ids]
         conversation_attachments = [
             a for a in all_attachments
             if a.get("message_id") is not None and Path(a.get("name", "")).suffix.lower() == ".pdf"
         ]
         documents = []
         review_store = None
-        if conversation["mode"] in PROJECT_MODES and self.review_bridge and not compose:
+        if mode in PROJECT_MODES and self.review_bridge and not compose:
             try:
-                project = conversation.get("project_id") or conversation["id"]
-                if conversation["mode"] == "writing":
-                    documents = self.review_bridge.prepare_attachments(project, attachments)
-                review_store = self.review_bridge.store(project)
+                project_key = project or key
+                if mode == "writing":
+                    documents = self.review_bridge.prepare_attachments(project_key, attachments)
+                review_store = self.review_bridge.store(project_key)
             except (OSError, ValueError, sqlite3.Error) as error:
-                label = "编程" if conversation["mode"] == "code" else "写作"
-                self.result(key, message_id, "", f"{label}文件准备失败：{error}")
+                label = "编程" if mode == "code" else "写作"
+                self.store.set_message_status(key, message_id, "failed")
+                if superseded_error:
+                    self.notice = f"{label}文件准备失败：{error}"
+                else:
+                    self.store.append(key, "error", f"{label}文件准备失败：{error}")
+                self.publish()
                 return
-        self.review_summary = None
-        self.busy_id = key
-        self.busy_message_id = message_id
-        self.stream_timer.stop()
-        self.last_stream_push = 0.0
-        self.live = None if compose else {
-            "conversation_id": key, "message_id": message_id, "mode": conversation["mode"],
+        live = None if compose else {
+            "conversation_id": key, "message_id": message_id, "mode": mode,
             "reasoning": "", "steps": [], "content": "", "duration_ms": 0,
         }
         self.notice = "正在压缩上下文…" if compose else ""
-        self.worker = RequestWorker(
+        worker = RequestWorker(
             conversation, text, model, self.root, self,
-            message_id=message_id, attachments=attachments,
+            message_id=message_id, attachments=attachments, is_retry=is_retry,
             conversation_attachments=conversation_attachments,
-            context_window=self.context_window_factory(),
+            context_window=self._context_window_for(mode),
             compose=compose,
             documents=documents,
-            workspace_dir=self.store.workspace_dir(key) if conversation["mode"] in PROJECT_MODES else None,
+            workspace_dir=self.store.workspace_dir(key) if mode in PROJECT_MODES else None,
             review_store=review_store,
             search_settings=self.search_settings,
             literature_settings=self.literature_settings,
@@ -2443,21 +3017,17 @@ class ConversationBridge(QObject):
                 if self.api_profiles is not None and hasattr(self.api_profiles, "image_model_settings")
                 else None
             ),
-            project_name=(self.store.get_project(conversation["project_id"])["name"]
-                          if conversation.get("project_id") else ""),
+            project_name=self.store.get_project(project)["name"] if project else "",
             memory_queue=self.memory_queue,
             reading_mode=self.reading_mode,
             writing_track=self.writing_track,
             novel_mode=self.novel_mode,
             desktop_context=self._desktop_contexts.get(key),
-            permission_state=self._permission_state(key) if conversation["mode"] == "code" else None,
-            background_manager=self._background_manager(key) if conversation["mode"] == "code" else None,
+            permission_state=self._permission_state(key) if mode == "code" else None,
+            background_manager=self._background_manager(key) if mode == "code" else None,
             code_mode=self.code_mode,
             code_web_search=self.code_web_search,
-            **{
-                key: values
-                for key, values in self._code_harness_preferences().items()
-            },
+            **self._code_harness_preferences(),
             chat_expression_frequency=(
                 (self.preferences_bridge or self.preferences).current().get("chat_expression_frequency", "balanced")
                 if (self.preferences_bridge or self.preferences) is not None
@@ -2467,116 +3037,200 @@ class ConversationBridge(QObject):
             terminal_logs=list(self._terminal_logs.get(key, [])),
             usage_store=self.usage_store,
         )
-        if review_store is not None:
-            self.worker.reviewStarted.connect(self.review_bridge.request_started)
-            self.worker.reviewProgressed.connect(self.review_bridge.request_progressed)
-            self.worker.reviewCompleted.connect(self.review_completed)
-        self.worker.completed.connect(self.result)
-        self.worker.approvalRequested.connect(
-            self._worker_approval_requested, Qt.ConnectionType.QueuedConnection,
-        )
-        self.worker.commandEvent.connect(
-            self._worker_command_event, Qt.ConnectionType.QueuedConnection,
-        )
-        self.worker.progressed.connect(self.progress)
-        self.worker.composeCompleted.connect(self.compose_result)
-        self.worker.readingUpdated.connect(self.readingUpdated, Qt.ConnectionType.QueuedConnection)
-        self.worker.novelUpdated.connect(self.novelUpdated, Qt.ConnectionType.QueuedConnection)
-        self.worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
-        self.worker.finished.connect(self.finished)
-        if self.mode == "chat":
+        run = SessionRun(key, mode, project, message_id, ids, texts, worker, compose=compose, live=live)
+        if is_retry and superseded_error:
+            run.superseded_error_id = superseded_error["id"]
+            run.superseded_review = superseded_error.get("review")
+            run.superseded_thinking = superseded_error.get("thinking")
+        self._runs[key] = run
+        # QObject slots keep all store and registry mutations on the bridge thread.
+        self._connect_execution(worker)
+        worker.completed.connect(self.result)
+        worker.progressed.connect(self.progress)
+        worker.composeCompleted.connect(self.compose_result)
+        worker.readingUpdated.connect(self.readingUpdated, Qt.ConnectionType.QueuedConnection)
+        worker.novelUpdated.connect(self.novelUpdated, Qt.ConnectionType.QueuedConnection)
+        worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
+        if mode == "chat":
             self.mood.emit("thinking")
-            if not compose and self.voice_controller is not None:
-                self.voice_controller.begin_chat_stream(f"turn:{key}:{message_id}", user_text=text)
+            if self._voice_conversation_id is None or self.active.get("chat") == key:
+                self._begin_voice(run)
         self.publish()
-        self.worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._runs.pop(key, None)
+            self._stop_voice(run)
+            self._fail_unfinished(run)
+            worker.deleteLater()
+            self.notice = str(error)
+            self.publish()
+
+    def _begin_voice(self, run):
+        if (self.voice_controller is None or run.compose or run.cancelling or run.live is None
+                or self._voice_conversation_id == run.conversation_id):
+            return
+        self._voice_conversation_id = run.conversation_id
+        self.voice_controller.begin_chat_stream(
+            f"turn:{run.conversation_id}:{run.message_id}", user_text="\n".join(run.bundled_user_texts),
+        )
+
+    def _show_chat_mood(self, key):
+        return key == self.active.get("chat") or not any(
+            r.mode == "chat" and r.conversation_id != key and r.succeeded is None for r in self._runs.values()
+        )
 
     @Slot(str, int, object, bool)
     def progress(self, key, message_id, value, immediate):
-        if self._shutting_down or self._is_stale_worker():
+        if self._shutting_down or self._is_stale_worker(key):
             return
-        if not self.live or (key, message_id) != (self.busy_id, self.busy_message_id):
+        run = self._runs.get(key)
+        if not run or run.message_id != message_id or run.live is None or run.cancelling:
             return
-        self.live = {
-            **value, "conversation_id": key, "message_id": message_id,
-            "mode": self.live["mode"],
-        }
-        if self.live["mode"] == "chat" and self.voice_controller is not None:
+        run.live = {**value, "conversation_id": key, "message_id": message_id, "mode": run.mode}
+        run.stream_dirty = True
+        if self.voice_controller is not None and key == self._voice_conversation_id:
             self.voice_controller.feed_chat_stream(
-                f"turn:{key}:{message_id}", str(self.live.get("content") or ""),
+                f"turn:{key}:{message_id}", str(run.live.get("content") or ""),
             )
-        remaining = 0.07 - (time.monotonic() - self.last_stream_push)
+        remaining = run.last_stream_push + 0.07 - time.monotonic()
         if immediate or remaining <= 0:
-            self.flush_stream()
-        elif not self.stream_timer.isActive():
-            # A trailing-edge timer also flushes when the provider pauses mid-stream.
+            self.flush_stream(key)
+        elif not self.stream_timer.isActive() or self.stream_timer.remainingTime() > remaining * 1000:
             self.stream_timer.start(max(1, round(remaining * 1000)))
 
     @Slot()
-    def flush_stream(self):
+    def flush_stream(self, force_key=None):
         if self._shutting_down:
             return
-        self.stream_timer.stop()
-        if self.live:
-            self.last_stream_push = time.monotonic()
-            self.streamUpdated.emit(json.dumps(self.live, ensure_ascii=False))
+        now = time.monotonic()
+        delay = None
+        for key, run in list(self._runs.items()):
+            if not run.stream_dirty or not run.live:
+                continue
+            remaining = run.last_stream_push + 0.07 - now
+            if remaining > 0 and key != force_key:
+                delay = remaining if delay is None else min(delay, remaining)
+                continue
+            run.last_stream_push = now
+            run.stream_dirty = False
+            self.streamUpdated.emit(json.dumps(run.live, ensure_ascii=False))
+        if delay is None:
+            self.stream_timer.stop()
+        else:
+            self.stream_timer.start(max(1, round(delay * 1000)))
 
     @Slot(str, str)
     def compose_result(self, key, notice):
-        if self._shutting_down or self._is_stale_worker():
+        if self._shutting_down or self._is_stale_worker(key):
             return
+        run = self._runs.get(key)
+        if not run or not run.compose:
+            return
+        run.succeeded = not run.cancelling
         self._invalidate_context_cache(key=key)
         if self.usage_bridge:
             self.usage_bridge.updated.emit()
         self.notice = notice
-        if self.store.get(key)["mode"] == "chat":
+        if run.mode == "chat" and self._show_chat_mood(key):
             self.mood.emit("idle")
         self.publish()
 
+    def _review_run(self, project):
+        run = next((r for r in self._runs.values() if r.project_id == project), None)
+        if run and not self._shutting_down and not self._is_stale_worker(run.conversation_id):
+            return run
+        return None
+
+    @Slot(str, str, bool)
+    def _review_started(self, project, run_id, truncated):
+        if self._review_run(project):
+            self.review_bridge.request_started(project, run_id, truncated)
+
+    @Slot(str, str, bool)
+    def _review_progressed(self, project, run_id, truncated):
+        if self._review_run(project):
+            self.review_bridge.request_progressed(project, run_id, truncated)
+
     @Slot(str, str, object, bool, str)
     def review_completed(self, project, run_id, summary, truncated, error):
-        if self._shutting_down or self._is_stale_worker():
+        run = self._review_run(project)
+        if not run:
             return
-        self.review_summary = summary
-        self.review_bridge.request_finished(project, run_id, summary, truncated, error)
+        run.review_summary = summary
+        if self.review_bridge:
+            self.review_bridge.request_finished(project, run_id, summary, truncated, error)
+
+    @staticmethod
+    def _merge_retry_thinking(previous, current):
+        current = current or {}
+        steps = {}
+        for idx, step in enumerate(previous.get("steps", []) + current.get("steps", [])):
+            step_key = step.get("id") or f"__step_{idx}"
+            steps[step_key] = step
+        before = (previous.get("reasoning") or "").strip()
+        after = (current.get("reasoning") or "").strip()
+        # A fresh model attempt may replay the opening reasoning verbatim.
+        reasoning = after if (before and after.startswith(before)) else "\n\n".join(filter(None, (before, after)))
+        return bounded_thinking({
+            "steps": list(steps.values()), "reasoning": reasoning,
+            "duration_ms": (previous.get("duration_ms") or 0) + (current.get("duration_ms") or 0),
+        })
 
     @Slot(str, int, str, str)
     def result(self, key, message_id, text, error):
-        if self._shutting_down or self._is_stale_worker():
+        if self._shutting_down or self._is_stale_worker(key):
+            return
+        run = self._runs.get(key)
+        if run:
+            if run.message_id != message_id or run.succeeded is not None or run.compose:
+                return
+            if run.cancelling:
+                error = error or "请求已取消。"
+            run.succeeded = not error
+            if error:
+                self._fail_items(key, run.queued_followups)
+        elif self._runs:
             return
         self._invalidate_context_cache(key=key)
         if self.usage_bridge:
             self.usage_bridge.updated.emit()
-        self.store.set_message_status(key, message_id, "failed" if error else "sent")
-        thinking = self.live if self.live and (
-            self.live["conversation_id"], self.live["message_id"]
-        ) == (key, message_id) else None
+        ids = run.bundled_message_ids if run else [message_id]
+        for item_id in ids:
+            self.store.set_message_status(key, item_id, "failed" if error else "sent")
+        thinking = run.live if run else self._legacy_live
+        if thinking and (thinking.get("conversation_id"), thinking.get("message_id")) != (key, message_id):
+            thinking = None
         item = self.store.get(key)
         mode = item["mode"]
-        user = self.store.db.execute(
-            "SELECT content FROM messages WHERE conversation_id=? AND id=? AND role='user'",
-            (key, message_id),
-        ).fetchone()
-        user_content = user["content"] if user is not None else ""
-        review = self.review_summary
+        if run:
+            user_text = "\n".join(run.bundled_user_texts)
+        else:
+            user = self.store.db.execute(
+                "SELECT content FROM messages WHERE conversation_id=? AND id=? AND role='user'",
+                (key, message_id),
+            ).fetchone()
+            user_text = user["content"] if user is not None else ""
+        review = run.review_summary if run else None
+        superseded_error_id = run.superseded_error_id if run else None
+        if superseded_error_id is not None:
+            if not (isinstance(review, dict) and review.get("files")) and (run.superseded_review or {}).get("files"):
+                review = run.superseded_review
+            if run.superseded_thinking:
+                thinking = self._merge_retry_thinking(run.superseded_thinking, thinking)
         if error and not (isinstance(review, dict) and review.get("files")):
             review = None
-        assistant_id = self.store.append(
-            key, "error" if error else "assistant", error or text,
-            thinking=thinking, review=review,
-        )
+        assistant_id = self.store.append(key, "error" if error else "assistant", error or text,
+                                         thinking=thinking, review=review, superseded_error_id=superseded_error_id)
         if not error:
-            if (
-                self.worker is not None
-                and self.worker.desktop_context_consumed
-                and self._desktop_contexts.get(key) is self.worker.desktop_context
-            ):
+            current_worker = run.worker if run else self.worker
+            if (current_worker is not None and getattr(current_worker, "desktop_context_consumed", False)
+                    and self._desktop_contexts.get(key) is current_worker.desktop_context):
                 self._desktop_contexts.pop(key, None)
             if thinking and needs_chinese_translation(thinking.get("reasoning", "")):
                 try:
-                    self.translate_queue.submit(
-                        self._translate_thinking, dict(item), assistant_id, bounded_thinking(thinking),
-                    )
+                    self.translate_queue.submit(self._translate_thinking, dict(item), assistant_id,
+                                                bounded_thinking(thinking))
                 except Exception:
                     logger.debug("Thinking translation submission skipped", exc_info=True)
             try:
@@ -2584,45 +3238,70 @@ class ConversationBridge(QObject):
                 if mode == "writing":
                     project = item.get("project_id") or key
                     files_root = self.store.workspace_dir(key) or self.root / "writing" / project / "files"
-                    changed_paths = [change["path"] for change in (self.review_summary or {}).get("files", [])
+                    changed_paths = [change["path"] for change in (review or {}).get("files", [])
                                      if change.get("path") and change.get("status") != "rejected"]
-                if user is not None and mode != "code":
-                    self.memory_queue.submit(
-                        self.extract_memory_turn, dict(item), message_id, user["content"], text,
-                        files_root, changed_paths,
-                    )
+                if message_id and mode != "code":
+                    self.memory_queue.submit(self.extract_memory_turn, dict(item), message_id,
+                                             user_text, text, files_root, changed_paths)
             except Exception:
                 logger.exception("Memory job submission skipped")
-        self.stream_timer.stop()
-        self.live = None
+        if run is not None:
+            run.stream_dirty = False
+            run.live = None
+        else:
+            self.live = None
         if mode == "chat":
-            inferred_mood = infer_chat_mood(user_content, text, error=bool(error))
-            self.mood.emit(inferred_mood)
-            if self.voice_controller is not None:
+            if self._show_chat_mood(key):
+                self.mood.emit(infer_chat_mood(user_text, text, error=bool(error)))
+            if run and key == self._voice_conversation_id:
                 if error:
-                    self.voice_controller.stop()
+                    self._stop_voice(run)
                 else:
-                    self.voice_controller.finish_chat_stream(
-                        f"turn:{key}:{message_id}",
-                        text,
-                        mood=infer_voice_mood(user_content, text),
-                        final_source_id=str(assistant_id),
-                    )
+                    self._voice_conversation_id = None
+                    if self.voice_controller is not None:
+                        self.voice_controller.finish_chat_stream(
+                            f"turn:{key}:{message_id}", text,
+                            mood=infer_voice_mood(user_text, text), final_source_id=str(assistant_id),
+                        )
         self.publish()
 
+    def _fail_unfinished(self, run):
+        if run.succeeded is None and not run.compose:
+            for message_id in run.bundled_message_ids:
+                self.store.set_message_status(run.conversation_id, message_id, "failed")
+        self._fail_items(run.conversation_id, run.queued_followups)
+
     @Slot()
-    def finished(self):
-        if self._shutting_down or self._is_stale_worker():
+    def finished(self, key=None):
+        if self._shutting_down:
             return
-        self.stream_timer.stop()
-        self.live = None
-        self.busy_id = None
-        self.busy_message_id = None
-        self.review_summary = None
-        if self.worker is not None:
-            self.worker.deleteLater()
-            self.worker = None
+        sender = self.sender()
+        if sender is not None:
+            key = next((cid for cid, r in self._runs.items() if r.worker is sender), None)
+            if key is None:
+                return
+        elif key is None:
+            key = self.busy_id
+        run = self._runs.pop(key, None)
+        if run is None:
+            if key != self._legacy_busy_id:
+                return
+            self._legacy_live = self._legacy_busy_id = self._legacy_busy_message_id = None
+            self._legacy_pending_approval = None
+            if self._legacy_worker is not None:
+                self._legacy_worker.deleteLater()
+                self._legacy_worker = None
+        else:
+            run.worker.deleteLater()
+            self._stop_voice(run)
+            if not run.succeeded or run.cancelling:
+                self._fail_unfinished(run)
+            elif run.queued_followups:
+                items, run.queued_followups = run.queued_followups, []
+                self._dispatch_chat(key, items)
+                return
         self.publish()
+
 
 class ConversationWindow(QMainWindow):
     def __init__(self, *, root: Path = DATA_ROOT, model_factory=None, settings_path=None, settings_environ=None, desktop=None):
@@ -2674,8 +3353,8 @@ class ConversationWindow(QMainWindow):
                 settings=kwargs.pop("settings", None) or self.settings.profiles.model_settings(mode),
                 **kwargs,
             )
-        self.bridge.context_window_factory = lambda: (
-            self.settings.profiles.model_context(self.bridge.mode) or DEFAULT_CONTEXT_WINDOW
+        self.bridge.context_window_factory = lambda mode=None: (
+            self.settings.profiles.model_context(mode or self.bridge.mode) or DEFAULT_CONTEXT_WINDOW
         )
         self.settings.saved.connect(self.bridge.publish)
         self.channel.registerObject("bridge", self.bridge)
@@ -2764,17 +3443,17 @@ class ConversationWindow(QMainWindow):
         if (
             self.isVisible()
             or getattr(self, "_shutdown_done", False)
-            or getattr(self.bridge, "busy_id", None)
+            or getattr(self.bridge, "has_active_runs", False)
+            or bool(getattr(self.bridge, "busy_id", None))
         ):
             return
         try:
             page = self.view.page()
             if isValid(page):
+                # The default profile is shared with Live2D. Clearing its HTTP cache
+                # here aborts later requests for uncached expressions and motions.
                 if page.lifecycleState() == QWebEnginePage.LifecycleState.Active:
                     page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
-                profile = page.profile()
-                if profile is not None:
-                    profile.clearHttpCache()
         except RuntimeError:
             pass
         gc.collect()
@@ -2802,6 +3481,21 @@ class ConversationWindow(QMainWindow):
         self._shutdown_done = True
         self._freeze_timer.stop()
         self.bridge._shutting_down = True
+        for key in list(self.bridge._chat_bursts):
+            self.bridge.cancelConversation(key)
+        workers = [r.worker for r in self.bridge._runs.values()]
+        for run in self.bridge._runs.values():
+            run.cancelling = True
+            self.bridge._fail_unfinished(run)
+        if self.bridge._legacy_worker is not None and self.bridge._legacy_worker not in workers:
+            workers.append(self.bridge._legacy_worker)
+        for worker in workers:
+            worker.cancel()
+        self.bridge._runs.clear()
+        self.bridge._legacy_worker = self.bridge._legacy_busy_id = None
+        self.bridge._legacy_pending_approval = self.bridge._legacy_live = None
+        self.bridge._legacy_busy_message_id = None
+        self.bridge._voice_conversation_id = None
         self.bridge.shutdown_background_processes()
         self.bridge.stream_timer.stop()
         review = getattr(self, "review", None)
@@ -2833,39 +3527,18 @@ class ConversationWindow(QMainWindow):
         voice_controller = getattr(self, "voice_controller", None)
         if voice_controller is not None:
             voice_controller.shutdown()
-        worker = self.bridge.worker
-        deferred_store_close = False
-        if worker is not None:
-            self.bridge.cancelRequest()
-            worker.wait(5000)
-            worker_alive = worker.isRunning()
-            if worker_alive:
-                logger.warning("RequestWorker did not terminate within 5s")
-                deferred_store_close = True
-            signals = (
-                worker.completed, worker.composeCompleted, worker.progressed,
-                worker.reviewStarted, worker.reviewProgressed, worker.reviewCompleted,
-                worker.approvalRequested, worker.commandEvent, worker.readingUpdated,
-                worker.novelUpdated, worker.memoryUpdated, worker.finished,
-            )
-            for signal in signals:
-                try:
-                    signal.disconnect()
-                except (RuntimeError, TypeError):
-                    pass
-            if worker_alive:
-                store = self.bridge.store
-
-                def deferred_cleanup():
-                    try:
-                        store.close()
-                    except (RuntimeError, sqlite3.Error):
-                        pass
-                    worker.deleteLater()
-                worker.finished.connect(deferred_cleanup)
-            else:
+        for worker in workers:
+            # Disconnect only receivers owned by this window, including signal relays.
+            worker.disconnect(self.bridge)
+            if worker.wait(5000) or not worker.isRunning():
                 worker.deleteLater()
-            self.bridge.worker = None
+            else:
+                # The worker owns its review store, not the bridge's UI SQLite connection.
+                logger.warning("RequestWorker did not terminate within 5s")
+                worker.setParent(app)
+                worker.finished.connect(worker.deleteLater)
+                if not worker.isRunning():
+                    worker.deleteLater()
         QCoreApplication.processEvents()
         if not self.bridge.stop_memory():
             logger.warning("ConversationBridge background queues did not stop cleanly before shutdown")
@@ -2896,8 +3569,7 @@ class ConversationWindow(QMainWindow):
             view.deleteLater()
         except RuntimeError:
             pass
-        if not deferred_store_close:
-            self.bridge.store.close()
+        self.bridge.store.close()
         self.preferences.desktop = None
         self._palette_changed = None
         for name in (

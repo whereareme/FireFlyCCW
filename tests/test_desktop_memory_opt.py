@@ -116,7 +116,9 @@ def test_conversation_window_freezes_when_hidden_and_wakes_on_show(tmp_path):
 
         # Hidden idle window freezes cleanly and wakes immediately on reveal.
         window.bridge.busy_id = None
-        window._freeze_if_hidden()
+        with patch.object(QWebEngineProfile, "clearHttpCache") as clear_cache:
+            window._freeze_if_hidden()
+            clear_cache.assert_not_called()  # Live2D still loads menu assets on this profile.
         assert window.view.page().lifecycleState() == QWebEnginePage.LifecycleState.Frozen
 
         window.reveal()

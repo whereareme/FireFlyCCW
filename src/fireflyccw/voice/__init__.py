@@ -1,4 +1,4 @@
-"""Local GPT-SoVITS voice synthesis, portable voice packs, and Live2D lip-sync integration."""
+"""Offline and HTTP speech synthesis, portable voice packs, and Live2D lip sync."""
 
 from fireflyccw.voice.bridge import VoiceBridge
 from fireflyccw.voice.cloud import CloudTTSClient, CloudTTSError

@@ -3,7 +3,7 @@
 const state = window.fireAgentLive2DState = {
   ready: false, error: "", frames: 0, lastMood: "idle", expressionApplied: false,
   mouth: 0, lastFocus: null, lastTapHit: null, availableMoods: [], webgl: false,
-  mirrored: false,
+  mirrored: false, contextLost: false, paused: false,
 };
 const moods = {
   idle: ["expression00.exp3", "表情组", "回正"],
@@ -26,12 +26,40 @@ state.availableMoods = Object.keys(moods);
 state.lastTapHit = null;
 let model, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
 let defaultEyeBlink = null, activeExpression = null, moodSeq = 0, renderPaused = false, mirrored = false;
+let canvasEl = null, onContextLost = null, onContextRestored = null;
 const PERSISTENT_MOODS = new Set(["idle", "thinking", "cat", "sunglasses"]);
 const FULL_MOTION_MOODS = new Set(["ignite", "smile", "watch", "cute"]);
 const CLOSED_EYE_MOODS = new Set(["sad", "angry", "disdain", "cry", "sweat"]);
 const LIP_SYNC_EPSILON = 0.001;
 const MAX_ACTION_DURATION_MS = 12000;
 const FALLBACK_DURATIONS = { ignite: 3500, smile: 11000, watch: 12000, cute: 11000 };
+
+async function preloadMenuAssets() {
+  const manager = model.internalModel.motionManager;
+  const expressions = manager?.expressionManager;
+  const pending = [];
+  const names = new Set();
+  for (const [expression, group, motion] of Object.values(moods)) {
+    if (!names.has(expression)) {
+      names.add(expression);
+      const id = expressions?.getExpressionIndex?.(expression);
+      if (id >= 0 && expressions.loadExpression) pending.push(expressions.loadExpression(id));
+    }
+    const index = config.motionGroups[group]?.indexOf(motion);
+    // Accessories such as cat ears have an expression but no motion file.
+    if (manager?.definitions?.[group]?.[index]?.File) {
+      pending.push(manager.loadMotion(group, index));
+    }
+  }
+  const results = await Promise.allSettled(pending);
+  if (results.some(result => !result.value)) {
+    // Pixi 0.4 also caches failed requests separately from the loaded assets.
+    // Let the next click retry them without discarding successfully loaded data.
+    const release = PIXI.live2d.Live2DFactory?.releaseTasks;
+    release?.call(manager);
+    if (expressions) release?.call(expressions);
+  }
+}
 
 function resetCoreParametersToDefault() {
   const coreModel = model?.internalModel?.coreModel;
@@ -103,6 +131,11 @@ window.fireAgentLive2D = {
     if (typeof clearTimeout === "function") clearTimeout(resetTimer);
     if (typeof clearInterval === "function") clearInterval(idleTimer);
     resizeObserver?.disconnect?.();
+    if (canvasEl && typeof canvasEl.removeEventListener === "function") {
+      if (onContextLost) canvasEl.removeEventListener("webglcontextlost", onContextLost);
+      if (onContextRestored) canvasEl.removeEventListener("webglcontextrestored", onContextRestored);
+    }
+    canvasEl = onContextLost = onContextRestored = null;
     app?.ticker?.stop?.();
     app?.stop?.();
     if (model?.internalModel && defaultEyeBlink !== null) {
@@ -115,17 +148,33 @@ window.fireAgentLive2D = {
     renderPaused = false;
     mouthTarget = 0;
     state.mouth = 0;
+    state.paused = false;
+    state.contextLost = false;
     state.ready = false;
+  },
+  health() {
+    return {
+      ready: Boolean(state.ready),
+      disposed: Boolean(disposed),
+      contextLost: Boolean(state.contextLost),
+      error: String(state.error || ""),
+      frames: Number(state.frames) || 0,
+      lastMood: String(state.lastMood || ""),
+      paused: Boolean(renderPaused),
+      hidden: Boolean(typeof document !== "undefined" && document.hidden),
+      tickerStarted: app?.ticker ? app.ticker.started !== false : true,
+    };
   },
   setPaused(paused) {
     const next = Boolean(paused);
     if (renderPaused === next) return renderPaused;
     renderPaused = next;
+    state.paused = renderPaused;
     if (renderPaused) {
       app?.ticker?.stop?.();
       app?.stop?.();
       stopIdleTimer();
-    } else if (!disposed && state.ready && !document.hidden) {
+    } else if (!disposed && state.ready && !document.hidden && !state.contextLost) {
       app?.ticker?.start?.();
       app?.start?.();
       startIdleTimer();
@@ -133,24 +182,50 @@ window.fireAgentLive2D = {
     return renderPaused;
   },
   setMood(name) {
-    if (!model || !moods[name]) return false;
+    if (!model || !moods[name] || disposed) return false;
     clearTimeout(resetTimer);
     const seq = ++moodSeq;
-    if (!disposed && state.ready && !renderPaused && !document.hidden
+    if (renderPaused) {
+      renderPaused = false;
+      state.paused = false;
+    }
+    // Always wake the render loop on an explicit mood/action command, even if Chromium
+    // left document.hidden stuck true after display sleep, lock screen, or fullscreen occlusion.
+    if (!disposed && state.ready && !state.contextLost
       && app?.ticker && app.ticker.started === false) {
       app.ticker.start?.();
       app.start?.();
+      startIdleTimer();
     }
     state.lastMood = name;
     const [expression, group, motion] = moods[name];
-    const alreadyActive = activeExpression === expression;
-    state.expressionApplied = alreadyActive;
     const motionManager = model.internalModel?.motionManager;
+    const exprManager = motionManager?.expressionManager;
+    let exprIndex = -1;
+    if (exprManager) {
+      if (typeof exprManager.getExpressionIndex === "function") {
+        exprIndex = exprManager.getExpressionIndex(expression);
+      }
+      if (exprIndex >= 0 && Array.isArray(exprManager.expressions) && exprManager.expressions[exprIndex] === null) {
+        exprManager.expressions[exprIndex] = undefined;
+      }
+      if ("reserveExpressionIndex" in exprManager) {
+        exprManager.reserveExpressionIndex = -1;
+      }
+    }
+    const managerHasSameExpr = exprIndex >= 0
+      && Boolean(exprManager?.expressions?.[exprIndex])
+      && exprManager.expressions[exprIndex] === exprManager.currentExpression;
+    const alreadyActive = activeExpression === expression || managerHasSameExpr;
+    state.expressionApplied = alreadyActive;
     motionManager?.stopAllMotions?.();
     motionManager?.state?.reset?.();
     const index = (config.motionGroups[group] || []).indexOf(motion);
     const motionKey = `${group}:${motion}`;
     const hasMotion = index >= 0 && Boolean(config.motionDurations?.[motionKey] || config.motionSounds?.[motionKey]);
+    if (hasMotion && motionManager?.motionGroups?.[group] && motionManager.motionGroups[group][index] === null) {
+      motionManager.motionGroups[group][index] = undefined;
+    }
     if (model.internalModel && defaultEyeBlink !== null) {
       model.internalModel.eyeBlink = CLOSED_EYE_MOODS.has(name) ? null : defaultEyeBlink;
     }
@@ -160,26 +235,31 @@ window.fireAgentLive2D = {
       model.internalModel?.coreModel?.setParameterValueById?.("ParamEyeBallY", 0);
     }
     if (!hasMotion) resetCoreParametersToDefault();
+    const applyExprOutcome = result => {
+      if (result !== false) {
+        activeExpression = expression;
+        state.expressionApplied = true;
+        return;
+      }
+      const sameInManager = exprIndex >= 0
+        && Boolean(exprManager?.expressions?.[exprIndex])
+        && exprManager.expressions[exprIndex] === exprManager.currentExpression;
+      if (alreadyActive || sameInManager) {
+        exprManager?.restoreExpression?.();
+        activeExpression = expression;
+        state.expressionApplied = true;
+      } else {
+        state.expressionApplied = false;
+      }
+    };
     const exprResult = model.expression(expression);
     if (exprResult && typeof exprResult.then === "function") {
       exprResult.then(result => {
         if (disposed || seq !== moodSeq) return;
-        if (result !== false) activeExpression = expression;
-        if (result === false && alreadyActive) {
-          motionManager?.expressionManager?.restoreExpression?.();
-          state.expressionApplied = true;
-        } else {
-          state.expressionApplied = result !== false || alreadyActive;
-        }
+        applyExprOutcome(result);
       }).catch(fail);
     } else {
-      if (exprResult !== false) activeExpression = expression;
-      if (exprResult === false && alreadyActive) {
-        motionManager?.expressionManager?.restoreExpression?.();
-        state.expressionApplied = true;
-      } else {
-        state.expressionApplied = exprResult !== false || alreadyActive;
-      }
+      applyExprOutcome(exprResult);
     }
     if (hasMotion) {
       const startMotion = () => Promise.resolve(model.motion(group, index, 3)).then(started => {
@@ -285,12 +365,37 @@ async function start() {
   }
   PIXI.live2d.config.sound = false;
   const stage = document.querySelector("#stage");
+  canvasEl = document.querySelector("canvas");
+  if (canvasEl && typeof canvasEl.addEventListener === "function") {
+    onContextLost = event => {
+      event?.preventDefault?.();
+      state.contextLost = true;
+      app?.ticker?.stop?.();
+      app?.stop?.();
+      stopIdleTimer();
+    };
+    onContextRestored = () => {
+      state.contextLost = false;
+      if (!disposed && state.ready && !renderPaused) {
+        app?.ticker?.start?.();
+        app?.start?.();
+        startIdleTimer();
+        window.fireAgentLive2D.setMood(state.lastMood || "idle");
+      }
+    };
+    canvasEl.addEventListener("webglcontextlost", onContextLost, false);
+    canvasEl.addEventListener("webglcontextrestored", onContextRestored, false);
+  }
   app = new PIXI.Application({
-    view: document.querySelector("canvas"), resizeTo: stage,
+    view: canvasEl, resizeTo: stage,
     backgroundAlpha: 0, antialias: true, autoStart: true,
   });
   app.ticker.maxFPS = 30;
-  model = await PIXI.live2d.Live2DModel.from(config.modelUrl, { autoInteract: false });
+  // Drive model updates on app.ticker (autoUpdate: false) so PIXI.Ticker.shared cannot desync
+  // or accumulate huge deltaTime spikes while paused/hidden.
+  model = await PIXI.live2d.Live2DModel.from(config.modelUrl, { autoInteract: false, autoUpdate: false });
+  await preloadMenuAssets();
+  if (disposed) return;
   model.interactive = false;
   defaultEyeBlink = model?.internalModel?.eyeBlink ?? null;
   app.stage.addChild(model);
@@ -311,7 +416,12 @@ async function start() {
     }
     model.internalModel.coreModel.setParameterValueById("ParamMouthOpenY", state.mouth);
   });
-  app.ticker.add(() => { state.frames += 1; });
+  app.ticker.add(() => {
+    const rawDelta = Number(app?.ticker?.deltaMS);
+    const dt = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(rawDelta, 100) : 16.67;
+    model?.update?.(dt);
+    state.frames += 1;
+  });
   state.webgl = Boolean(app.renderer.gl);
   state.modelName = config.modelName;
   state.ready = true;
@@ -325,7 +435,7 @@ document.addEventListener?.("visibilitychange", () => {
     app?.ticker?.stop?.();
     app?.stop?.();
     stopIdleTimer();
-  } else if (!disposed && state.ready && !renderPaused) {
+  } else if (!disposed && state.ready && !renderPaused && !state.contextLost) {
     app?.ticker?.start?.();
     app?.start?.();
     startIdleTimer();

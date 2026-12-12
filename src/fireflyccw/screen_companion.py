@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Callable
 
@@ -230,6 +231,72 @@ def _memory_query_terms(query: str) -> tuple[str, ...]:
     return tuple(terms)
 
 
+def _companion_memory_rows(db: sqlite3.Connection):
+    # The read-only path may run before the chat graph has migrated an old database.
+    from fireflyccw.memory.chat_network import STATE_TTL
+    from fireflyccw.memory.companion_memory import COMPANION_CONVERSATION_ID
+
+    columns = {row[1] for row in db.execute("PRAGMA table_info(memory_nodes)")}
+    filters = {
+        "review_state": "review_state='accepted'",
+        "sensitivity": "sensitivity='normal'",
+        "valid_from": "julianday(valid_from) <= julianday('now')",
+        "valid_to": "(valid_to IS NULL OR julianday(valid_to) > julianday('now'))",
+    }
+    policy = "".join(f" AND {clause}" for name, clause in filters.items() if name in columns)
+    if "valid_from" in columns:
+        # Match the graph's migration for old state rows lacking an explicit expiry.
+        expiry = "valid_to IS NOT NULL OR " if "valid_to" in columns else ""
+        policy += f" AND (node_type!='state' OR {expiry}julianday(valid_from)+:ttl > julianday('now'))"
+    origin = "memory_origin" if "memory_origin" in columns else "'legacy'"
+    confirmed = "confirmed_at" if "confirmed_at" in columns else "NULL"
+    sources = {row[1] for row in db.execute("PRAGMA table_info(memory_sources)")}
+    source = "extraction_source" if "extraction_source" in columns else "'legacy'"
+    if "id" in columns and {"target_kind", "target_id", "conversation_id", "quote_excerpt"} <= sources:
+        # Older desktop sources have only a conversation ID and a local quote prefix.
+        source = f"""CASE WHEN {source} IN ('legacy','') THEN (
+            SELECT CASE WHEN s.quote_excerpt LIKE '[桌面习惯聚合]%' THEN 'companion_observation'
+                        ELSE 'companion_reply' END
+            FROM memory_sources s WHERE s.target_kind='node' AND s.target_id=n.id
+                AND s.conversation_id=:desktop LIMIT 1
+        ) ELSE {source} END"""
+    db.row_factory = sqlite3.Row
+    return db.execute(f"""
+        SELECT label, summary, epistemic_type, node_type, pinned, strength, activation,
+               {origin} AS origin, {confirmed} AS confirmed_at, {source} AS provenance
+        FROM memory_nodes n
+        WHERE status='active'
+            AND node_type IN ('core_profile','relationship','state','commitment','event','entity')
+            {policy}
+        ORDER BY pinned DESC,
+            CASE node_type
+                WHEN 'core_profile' THEN 0
+                WHEN 'relationship' THEN 1
+                WHEN 'commitment' THEN 2
+                WHEN 'state' THEN 3
+                WHEN 'event' THEN 4
+                ELSE 5
+            END,
+            strength DESC, activation DESC, updated_at DESC
+        LIMIT 24
+    """, {"desktop": COMPANION_CONVERSATION_ID, "ttl": STATE_TTL.days}).fetchall()
+
+
+def _companion_memory_source(row: sqlite3.Row) -> str:
+    if row["confirmed_at"] or row["origin"] == "user_confirmed":
+        return "用户已确认"
+    if row["provenance"] == "companion_observation":
+        return "桌宠观察，未经用户确认"
+    explicit = row["epistemic_type"] == "explicit"
+    if row["provenance"] == "companion_reply":
+        return "桌宠对话，明确表达" if explicit else "桌宠对话，模型推测"
+    if row["origin"] == "legacy":
+        return "历史记录" if explicit else "历史推断"
+    if row["origin"] == "manual":
+        return "手动保存"
+    return "用户明确表达" if explicit else "模型推测，勿作确认称呼"
+
+
 def load_companion_memory_context(
     data_root: Path | None,
     max_chars: int = 600,
@@ -244,24 +311,9 @@ def load_companion_memory_context(
             return ""
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
         try:
-            rows = db.execute("""
-                SELECT label, summary, epistemic_type, node_type, pinned, strength, activation
-                FROM memory_nodes
-                WHERE status='active'
-                    AND node_type IN ('core_profile','relationship','state','commitment','event','entity')
-                    AND valid_to IS NULL
-                ORDER BY pinned DESC,
-                    CASE node_type
-                        WHEN 'core_profile' THEN 0
-                        WHEN 'relationship' THEN 1
-                        WHEN 'commitment' THEN 2
-                        WHEN 'state' THEN 3
-                        WHEN 'event' THEN 4
-                        ELSE 5
-                    END,
-                    strength DESC, activation DESC, updated_at DESC
-                LIMIT 24
-            """).fetchall()
+            from fireflyccw.memory.companion_memory import contains_sensitive_text
+
+            rows = _companion_memory_rows(db)
             terms = _memory_query_terms(query)
             if terms:
                 type_rank = {
@@ -274,7 +326,7 @@ def load_companion_memory_context(
                 }
 
                 def _sort_key(row):
-                    label, summary, _kind, node_type, pinned, strength, activation = row
+                    label, summary, _kind, node_type, pinned, strength, activation = row[:7]
                     haystack = f"{label or ''} {summary or ''}".casefold()
                     hits = sum(1 for term in terms if term in haystack)
                     is_core = node_type in ("core_profile", "relationship")
@@ -288,13 +340,14 @@ def load_companion_memory_context(
                     )
 
                 rows = sorted(rows, key=_sort_key)
-            lines = [
-                f"{'已确认' if kind == 'explicit' else '推测，勿作确认称呼'}：{label}：{summary}"
-                for label, summary, kind, *_rest in rows
-            ]
             result = []
             used = 0
-            for line in lines:
+            for row in rows:
+                label, summary = row["label"], row["summary"]
+                if contains_sensitive_text(f"{label} {summary}"):
+                    continue
+                source = _companion_memory_source(row)
+                line = " ".join(f"{source}：{label}：{summary}".split())
                 extra = len(line) + (1 if result else 0)
                 if used + extra > max_chars:
                     break
@@ -1394,6 +1447,7 @@ class _CompanionWorker(QThread):
         self.recent_turns = list(recent_turns or [])
         self.data_root = data_root
         self.reply_session = reply_session
+        self.reply_message_id = uuid.uuid4().hex if reply_session is not None else None
         self.screen_image = screen_image
         self.previous_fingerprint = previous_fingerprint
         self.previous_window_sig = previous_window_sig
@@ -1812,6 +1866,8 @@ class ScreenCompanionController(QObject):
                 return
             try:
                 kind, payload = task
+                if self.memory_mode == "off" or (kind == "habit" and self.memory_mode != "replies_and_habits"):
+                    continue
                 if kind == "reply":
                     from fireflyccw.memory.companion_memory import (
                         contains_sensitive_text,
@@ -1819,8 +1875,12 @@ class ScreenCompanionController(QObject):
                         record_companion_reply_memory,
                     )
 
+                    foreground = payload.get("foreground")
                     if (
                         not str(payload["user_text"] or "").strip()
+                        or (foreground and is_memory_sensitive_context(
+                            foreground.title, foreground.process_name, payload["extra_keywords"]
+                        ))
                         or is_memory_sensitive_context(
                             payload["window_title"],
                             payload["process_name"],
@@ -1841,6 +1901,7 @@ class ScreenCompanionController(QObject):
                         process_name=payload["process_name"],
                         extra_keywords=payload["extra_keywords"],
                         memory_mode=payload["memory_mode"],
+                        message_id=payload.get("message_id"),
                         model=model,
                     )
                     if result.get("nodes", 0) > 0 or result.get("edges", 0) > 0:
@@ -1855,6 +1916,7 @@ class ScreenCompanionController(QObject):
                         process_name=payload["process_name"],
                         extra_keywords=payload["extra_keywords"],
                         memory_mode=payload["memory_mode"],
+                        now=payload.get("observed_at"),
                     )
                     if result.get("nodes", 0) > 0:
                         self.memoryUpdated.emit("chat")
@@ -2376,6 +2438,8 @@ class ScreenCompanionController(QObject):
                 {
                     "user_text": user_echo,
                     "assistant_text": result["message"],
+                    "message_id": getattr(worker, "reply_message_id", None),
+                    "foreground": worker.fg if isinstance(worker, _CompanionWorker) else None,
                     "topic": self.session.topic,
                     "window_title": self.session.window_title,
                     "process_name": self.session.process_name,
@@ -2592,6 +2656,7 @@ class ScreenCompanionController(QObject):
                 "habit",
                 {
                     "topic": result.get("topic") or "",
+                    "observed_at": time.time(),
                     "window_title": fg.title,
                     "process_name": fg.process_name,
                     "extra_keywords": self.ignore_keywords,

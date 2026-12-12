@@ -1,6 +1,8 @@
 ﻿"""Regression tests for malformed tool-call recovery and Windows shell output."""
 
 import os
+import socket
+import ssl
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,12 +12,25 @@ from unittest.mock import patch
 
 import httpx
 from langchain_core.messages import AIMessage, HumanMessage
-from openai import APIError
+from langchain_openai.chat_models.base import (
+    OpenAIConnectionError,
+    OpenAIResponsesServerError,
+    OpenAIStreamServerError,
+    OpenAITimeoutError,
+)
+from langgraph.errors import GraphRecursionError
+from openai import APIConnectionError, APIError
 
 from fireflyccw.coding.shell import _decode_shell_output, run_shell_process
 from fireflyccw.conversation.window import RequestWorker
-from fireflyccw.runtime import PROMPTS
-from fireflyccw.settings import connection_error, is_tool_call_json_error
+from fireflyccw.runtime import PROMPTS, _DEEP_REASONING_MODEL, make_model
+from fireflyccw.settings import (
+    _iter_error_chain,
+    connection_error,
+    is_tool_call_json_error,
+    is_transient_connection_error,
+    sanitize_error_detail,
+)
 
 
 TOOL_JSON_ERROR = "工具调用参数不是有效 JSON"
@@ -26,6 +41,127 @@ def api_error(message, *, body=None, status=None):
     error = APIError(message, httpx.Request("POST", "https://example.invalid/v1"), body=body)
     error.status_code = status
     return error
+
+
+def wrapped_connection_error(cause=None):
+    error = OpenAIConnectionError(request=httpx.Request("POST", "https://example.invalid/v1"))
+    error.__cause__ = cause
+    return error
+
+
+class ConnectionChainTests(unittest.TestCase):
+    def test_specific_causes_override_generic_connection_wrapper(self):
+        for cause, diagnostic in (
+            (httpx.ReadTimeout(""), "等待模型响应超时"),
+            (httpx.ConnectTimeout(""), "连接超时"),
+            (httpx.PoolTimeout(""), "连接超时"),
+            (TimeoutError(), "等待模型响应超时"),
+            (ssl.SSLError("PRIVATE"), "安全连接验证失败"),
+            (socket.gaierror(), "域名解析失败"),
+            (httpx.ConnectError("getaddrinfo failed"), "域名解析失败"),
+            (ConnectionRefusedError(), "拒绝连接"),
+            (httpx.ConnectError("connection refused"), "拒绝连接"),
+        ):
+            with self.subTest(cause=cause):
+                error = wrapped_connection_error(cause)
+                self.assertIn(diagnostic, connection_error(error))
+                self.assertNotIn("PRIVATE", connection_error(error))
+                self.assertFalse(is_transient_connection_error(error))
+
+    def test_stream_drops_and_bare_wrappers_are_transient(self):
+        request = httpx.Request("POST", "https://example.invalid/v1")
+        stream = OpenAIStreamServerError("PRIVATE", request, body=None)
+        stream.__cause__ = api_error("PRIVATE")
+        for cause in (
+            wrapped_connection_error(), APIConnectionError(request=request), stream,
+            OpenAIResponsesServerError("PRIVATE"), httpx.RemoteProtocolError("PRIVATE"),
+            httpx.ReadError(""), httpx.WriteError(""), ConnectionResetError(),
+            BrokenPipeError(), ConnectionAbortedError(),
+            *(RuntimeError(text) for text in (
+                "peer closed connection", "incomplete chunked read", "server disconnected",
+                "RemoteProtocolError", "unexpected EOF", "reset by peer", "socket closed",
+                "connection closed",
+            )),
+        ):
+            for error in (cause, wrapped_connection_error(cause)):
+                with self.subTest(cause=cause, error=error):
+                    self.assertTrue(is_transient_connection_error(error))
+                    message = connection_error(error)
+                    self.assertIn("上游连接中断", message)
+                    self.assertNotIn("PRIVATE", message)
+
+    def test_successful_http_headers_do_not_mask_a_later_stream_failure(self):
+        error = wrapped_connection_error(httpx.ReadError("PRIVATE"))
+        error.response = httpx.Response(200)
+        self.assertIn("上游连接中断", connection_error(error))
+        self.assertTrue(is_transient_connection_error(error))
+
+    def test_timeout_wrapper_retains_connect_phase(self):
+        error = OpenAITimeoutError(httpx.Request("POST", "https://example.invalid/v1"))
+        self.assertIn("等待模型响应超时", connection_error(error))
+        error.__cause__ = httpx.ConnectTimeout("")
+        self.assertIn("连接超时", connection_error(error))
+
+    def test_permanent_causes_and_generic_api_errors_are_not_retried(self):
+        self.assertFalse(is_transient_connection_error(api_error("socket closed")))
+        self.assertFalse(is_transient_connection_error(RuntimeError("unrelated")))
+        self.assertFalse(is_transient_connection_error(wrapped_connection_error(ValueError("socket closed"))))
+        for cause in (
+            GraphRecursionError("PRIVATE"),
+            *(api_error("PRIVATE", status=status) for status in (400, 401, 403, 404, 405, 422, 429)),
+        ):
+            with self.subTest(cause=cause):
+                error = wrapped_connection_error(cause)
+                self.assertFalse(is_transient_connection_error(error))
+                self.assertEqual(connection_error(error), connection_error(cause))
+
+    def test_context_and_cause_are_visited_once_even_with_cycles(self):
+        cause = httpx.RemoteProtocolError("server disconnected")
+        error = wrapped_connection_error(cause)
+        error.__context__ = socket.gaierror()
+        cause.__cause__ = error
+        self.assertEqual(list(_iter_error_chain(error)), [error, cause, error.__context__])
+        self.assertIn("域名解析失败", connection_error(error))
+        self.assertFalse(is_transient_connection_error(error))
+
+    def test_detail_falls_back_through_sdk_wrappers_without_leaking_secrets(self):
+        inner = APIConnectionError(request=httpx.Request("POST", "https://example.invalid/v1"))
+        outer = wrapped_connection_error(inner)
+        inner.__cause__ = RuntimeError("")
+        inner.__cause__.__context__ = httpx.ReadError(
+            "read failed Bearer PRIVATE sk-PRIVATE api_key=PRIVATE https://PRIVATE.invalid/v1"
+        )
+        detail = sanitize_error_detail(outer)
+        self.assertIn("read failed", detail)
+        self.assertNotIn("PRIVATE", detail)
+        self.assertNotIn("read failed", connection_error(outer))
+        for text in ("<body>PRIVATE</body>", "Traceback (most recent call last): PRIVATE"):
+            inner.__cause__ = RuntimeError(text)
+            self.assertNotIn("PRIVATE", sanitize_error_detail(outer))
+
+
+class ReasoningModelTests(unittest.TestCase):
+    def test_new_model_families_match_only_at_boundaries(self):
+        for name in ("gpt-5", "proxy/GPT-6.3", "astra", "v2-sol", "codex-mini", "DeepSeek-R1", "QwQ-32B"):
+            self.assertRegex(name, _DEEP_REASONING_MODEL)
+        for name in ("gpt-50", "notgpt-6", "astral", "solution", "mycodex", "r10", "qwqish"):
+            self.assertNotRegex(name, _DEEP_REASONING_MODEL)
+
+    def test_astra_code_budget_and_openai_timeouts(self):
+        settings = {"FIREFLY_MODEL": "gpt-6.3-astra", "OPENAI_API_KEY": "sk-offline-only"}
+        code = make_model("code", settings=settings)
+        self.assertEqual(code.max_tokens, 32768)
+        self.assertEqual(code.request_timeout.read, 600.0)
+        self.assertEqual(code.stream_chunk_timeout, 600.0)
+        self.assertEqual(code.max_retries, 2)
+        self.assertEqual(make_model("chat", settings=settings).request_timeout.read, 600.0)
+        small = make_model("code", settings={**settings, "FIREFLY_CONTEXT_WINDOW": "4096"})
+        self.assertEqual(small.max_tokens, 1024)
+        probe = make_model("chat", settings=settings, timeout=30, max_retries=0, max_tokens=64)
+        self.assertEqual(probe.request_timeout, 30)
+        self.assertEqual(probe.stream_chunk_timeout, 30)
+        self.assertEqual(probe.max_retries, 0)
+        self.assertEqual(probe.max_tokens, 64)
 
 
 class ErrorClassificationTests(unittest.TestCase):

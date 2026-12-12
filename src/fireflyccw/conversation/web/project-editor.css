@@ -1,0 +1,187 @@
+.explorer-file-row { display: flex; align-items: center; min-width: 0; }
+.explorer-file-row .explorer-item { flex: 1; min-width: 0; }
+.explorer-edit, .preview-edit, .editor-bar button {
+  flex: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: var(--xs);
+  color: var(--ink-secondary);
+}
+.explorer-edit { color: var(--muted); }
+.preview-edit { margin: 6px 0 10px; color: var(--accent); background: var(--accent-soft); }
+:is(.explorer-edit, .preview-edit, .editor-bar button):hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--surface-hover);
+}
+#project-editor:not([hidden]) ~ * { display: none; }
+#project-editor, #editor-panes, .editor-buffer {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+#project-editor { flex-direction: column; }
+.editor-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 9px 10px;
+}
+.editor-bar button:disabled { opacity: .5; }
+#editor-back, #editor-position { margin-right: auto; }
+#editor-save, #editor-save:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+  padding-inline: 14px;
+}
+#editor-assist:enabled { color: var(--accent); background: var(--accent-soft); }
+#editor-path {
+  padding: 0 16px 10px;
+  font-size: var(--small);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor-buffer { border-block: 1px solid var(--line); background: var(--surface); }
+#editor-text {
+  flex: 1;
+  min-width: 0;
+  max-height: none;
+  padding: 14px 16px;
+  line-height: 1.9;
+  font-size: var(--body);
+  overflow: auto;
+  tab-size: 4;
+}
+#editor-text:focus-visible { outline-offset: -1px; outline-width: 1px; }
+#editor-lines, body[data-app-mode="code"] #editor-text {
+  padding: 12px 10px;
+  font: 13px/21px Consolas, "Cascadia Mono", monospace;
+}
+#editor-lines {
+  margin: 0;
+  overflow: hidden;
+  user-select: none;
+  text-align: right;
+  background: var(--surface-subtle);
+  border-right: 1px solid var(--line);
+  color: var(--muted);
+  padding-bottom: 40px;
+}
+#editor-status, #editor-position { font-size: 11px; color: var(--muted); }
+#editor-status { margin: 9px 16px 0; overflow-wrap: anywhere; }
+#editor-status.error { color: var(--danger); }
+.editor-actions { padding-left: 16px; }
+
+/* Focus mode uses the whole content column without changing the saved sidebar width. */
+.workspace-body:has(#workspace-explorer:not([hidden]) #project-editor.is-expanded:not([hidden]))
+  > :is(.chat-column, .writing-sidebar-resizer) { display: none; }
+.writing-right-sidebar:has(#workspace-explorer:not([hidden]) #project-editor.is-expanded:not([hidden])) {
+  width: 100%;
+  max-width: none;
+  flex: 1;
+  min-width: 0;
+}
+#project-editor > header { padding: 6px 9px; gap: 2px; }
+#project-editor > header button { padding: 5px 7px; }
+#editor-expand[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+#editor-tabs {
+  display: flex;
+  flex: none;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+.editor-tab {
+  flex: none;
+  display: flex;
+  align-items: center;
+  max-width: 180px;
+  border-right: 1px solid var(--line);
+  border-top: 2px solid transparent;
+  color: var(--muted);
+}
+.editor-tab.is-current {
+  border-top-color: var(--accent);
+  color: var(--ink);
+  background: var(--bg-elevated);
+}
+.editor-tab button { font-size: var(--xs); color: inherit; }
+.editor-tab button:first-child {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  padding: 8px 6px 8px 12px;
+}
+.editor-tab button:last-child { padding: 2px 5px; margin-right: 5px; border-radius: 5px; font-size: 15px; }
+.editor-tab button:hover { color: var(--ink); background: var(--surface-hover); }
+.editor-tab.is-dirty::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 -6px 0 10px;
+  border-radius: 50%;
+  background: var(--gold);
+}
+#editor-compare-dialog {
+  width: min(1140px, calc(100vw - 48px));
+  height: min(850px, calc(100vh - 56px));
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: var(--ink);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-popover);
+}
+#editor-compare-dialog[open] { display: flex; flex-direction: column; }
+#editor-compare-dialog::backdrop { background: var(--backdrop); }
+#editor-compare-dialog .editor-bar { padding: 12px 18px; gap: 8px; }
+#compare-title, #compare-status { margin: 0 auto 0 0; flex: 1; min-width: 0; }
+#compare-title { font-size: var(--body); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#compare-status { font-size: var(--xs); color: var(--muted); }
+#compare-apply:enabled { color: var(--accent-ink); background: var(--accent); }
+#compare-keep { background: var(--gold-soft); color: var(--gold); }
+.compare-heading, .compare-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.compare-heading { align-items: center; border-top: 1px solid var(--line); font-size: var(--small); }
+.compare-heading > * { margin: 8px 18px; min-width: 0; }
+#compare-body {
+  flex: 1;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
+  user-select: text;
+}
+.compare-row pre {
+  margin: 0;
+  padding: 8px 18px;
+  font: inherit;
+  font-size: var(--small);
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  tab-size: 4;
+}
+body[data-app-mode="code"] .compare-row pre { font: 13px/21px Consolas, monospace; }
+.compare-row pre:first-child { border-right: 1px solid var(--line); }
+.compare-row:is(.replace, .delete) pre:first-child { background: var(--danger-soft); }
+.compare-row:is(.replace, .insert) pre:nth-child(2) { background: var(--success-soft); }
+.compare-row.is-current { box-shadow: inset 3px 0 var(--accent); }
+.compare-row button {
+  grid-column: 1 / -1;
+  justify-self: center;
+  margin: 4px;
+  padding: 4px 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+  font-size: var(--xs);
+}

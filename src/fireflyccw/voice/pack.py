@@ -25,10 +25,10 @@ PACK_README_TEMPLATE = """{name} ({version})
 
 二、快速上手（3 步）
 1. 将本语音包完整解压到任意不含特殊符号的本地目录。
-2. 打开 FireFlyCCW 桌面端 → 左下角「设置」→「语音合成」→ 选择「本地 GPT-SoVITS」：
-   - 第 1 步：在「流萤语音包」点击「选择语音包…」，选中本文件夹；
-   - 第 2 步：在「GPT-SoVITS 整合包」点击「选择整合包目录…」，选中解压好的 GPT-SoVITS 根目录（含 runtime/python.exe 与 api.py / api_v2.py）；
-   - 第 3 步：点击「启动服务」或右上角「测试语音」，首次加载模型约需 10~20 秒，加载完成后即可听见流萤开口说话。
+2. 打开 FireFlyCCW 桌面端 → 左下角「设置」→「语音合成」→ 选择「本地模型」：
+   - 第 1 步：在「模型整合包」点击「添加整合包…」，选中解压好的 GPT-SoVITS 根目录；
+   - 第 2 步：在「语音包」点击「添加语音包…」，选中本文件夹；
+   - 第 3 步：点击右上角的试听按钮，首次加载模型约需 10~20 秒，加载完成后即可听见流萤开口说话。
 3. 打开「随 FireFlyCCW 自动启停」开关后，以后启动桌宠会自动在后台拉起语音引擎，关闭桌宠自动释放显存。
 
 三、免责声明与版权提示
@@ -76,13 +76,28 @@ def _resolve_pack_file(pack_root: Path, relative: Any, *, label: str, required: 
     return str(candidate)
 
 
-def load_voice_pack(folder_or_manifest: str | Path) -> dict[str, Any]:
+def load_voice_pack(folder_or_manifest: str | Path, *, model: dict | None = None) -> dict[str, Any]:
     """Load a portable voice pack and return a VoiceSettings-compatible payload + summary."""
-    pack_root, manifest_path = _find_manifest(folder_or_manifest)
+    root = Path(folder_or_manifest).expanduser().resolve()
     try:
-        raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"无法解析 {VOICE_PACK_FILENAME}：{exc}") from None
+        pack_root, manifest_path = _find_manifest(root)
+    except ValueError:
+        if not root.is_dir():
+            raise
+        pack_root = root
+        if (root / "default.wav").is_file() and (root / "default.txt").is_file():
+            raw = {"default_ref": {"audio": "default.wav", "text": (root / "default.txt").read_text(encoding="utf-8-sig").strip()}}
+        elif model and model["kind"] == "kokoro" and (root / "voices.bin").is_file():
+            raw = {"engine": "kokoro", "files": {"voices": "voices.bin"}}
+        elif model and model["kind"] == "python" and not model["use_reference"] and any(root.iterdir()):
+            raw = {"engine": model["engine"]}
+        else:
+            raise ValueError("请选择含 voice-pack.json 的语音包，或包含 default.wav 和 default.txt 的参考音目录。") from None
+    else:
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"无法解析 {VOICE_PACK_FILENAME}：{exc}") from None
 
     if not isinstance(raw, dict):
         raise ValueError(f"{VOICE_PACK_FILENAME} 内容格式无效。")
@@ -90,6 +105,16 @@ def load_voice_pack(folder_or_manifest: str | Path) -> dict[str, Any]:
     name = str(raw.get("name") or pack_root.name).strip() or pack_root.name
     version_label = str(raw.get("model_version") or raw.get("version") or "").strip()
 
+    engine = str(raw.get("engine") or "").strip()
+    if engine and model and engine != model["engine"]:
+        raise ValueError(f"该语音包适用于 {engine}，当前整合包使用 {model['engine']}。")
+    files = raw.get("files", {})
+    if not isinstance(files, dict):
+        raise ValueError("语音包 files 需要按名称列出相对路径。")
+    assets = {key: _resolve_pack_file(pack_root, value, label=key, required=True) for key, value in files.items()}
+    sid = raw.get("speaker_id")
+    if sid is not None and (type(sid) is not int or not 0 <= sid <= 999999):
+        raise ValueError("语音包 speaker_id 必须是非负整数。")
     models = raw.get("models") if isinstance(raw.get("models"), dict) else {}
     gpt_weights = _resolve_pack_file(
         pack_root,
@@ -109,7 +134,7 @@ def load_voice_pack(folder_or_manifest: str | Path) -> dict[str, Any]:
         pack_root,
         default_ref_obj.get("audio") or default_ref_obj.get("ref_audio_path"),
         label="默认参考音频",
-        required=True,
+        required=not model or model["use_reference"],
     )
     default_prompt_text = str(default_ref_obj.get("text") or default_ref_obj.get("prompt_text") or "").strip()
     default_prompt_lang = str(default_ref_obj.get("lang") or default_ref_obj.get("prompt_lang") or "zh").strip().lower()
@@ -157,7 +182,15 @@ def load_voice_pack(folder_or_manifest: str | Path) -> dict[str, Any]:
         if key in defaults:
             gs_payload[key] = defaults[key]
 
+    voice = {**gs_payload, "engine": engine, "files": assets}
+    if engine == "zipvoice":
+        for key in ("num_steps", "guidance_scale"):
+            if key in defaults:
+                voice[key] = defaults[key]
+    if sid is not None:
+        voice["sid"] = sid
     return {
+        "voice": voice,
         "payload": {"gptsovits": gs_payload},
         "summary": {
             "name": name,

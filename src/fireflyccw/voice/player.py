@@ -1,4 +1,4 @@
-"""Pipelined GPT-SoVITS TTS controller and QtMultimedia audio playback with Live2D lip sync."""
+"""Pipelined speech synthesis and QtMultimedia playback with Live2D lip sync."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
@@ -22,11 +23,18 @@ from fireflyccw.live2d.model import _match_chat_mood
 from fireflyccw.voice.cloud import CloudTTSClient, CloudTTSError
 from fireflyccw.voice.gptsovits import GPTSoVITSClient, GPTSoVITSError, WavAudio, compute_rms_level, parse_wav_pcm
 from fireflyccw.voice.launcher import GPTSoVITSProcessManager, inspect_gptsovits_dir
+from fireflyccw.voice.local import LocalTTS, model_key
 from fireflyccw.voice.pack import load_voice_pack
 from fireflyccw.voice.sanitizer import SentenceStreamSplitter, sanitize_for_tts, split_sentences
-from fireflyccw.voice.settings import DEFAULT_TEST_TEXT, VoiceSettings, resolve_emotion_reference
+from fireflyccw.voice.settings import DEFAULT_TEST_TEXT, VoiceSettings, resolve_emotion_reference, selected_model, uses_reference
 
 logger = logging.getLogger(__name__)
+
+_VOICE_LABELS = {
+    "local_model": "本地模型",
+    "cloud_fish": "Fish Audio",
+    "cloud_siliconflow": "硅基流动",
+}
 
 
 _PLAYFUL_SHY_CUES = (
@@ -87,8 +95,14 @@ class VoiceAudioCache:
                 "model": str(fish.get("model") or "s1"),
                 "speed": round(float(fish.get("speed") or 1.0), 3),
             }
+        elif provider == "local_model":
+            model = selected_model(config)
+            key_obj = {"provider": provider, "text": text, "model": model_key(model),
+                       "speed": model["speed"], "sid": model["sid"]}
+            if model["kind"] == "python":
+                key_obj["mood"] = mood
         elif provider == "cloud_siliconflow":
-            sf = config.get("cloud", {}).get("siliconflow", {})
+            sf = config["cloud"]["siliconflow"]
             key_obj = {
                 "provider": provider,
                 "text": text,
@@ -103,6 +117,9 @@ class VoiceAudioCache:
             ref = resolve_emotion_reference(config, mood=mood)
             key_obj = {
                 "text": text,
+                "provider": provider,
+                "base_url": gs.get("base_url"),
+                "weights": [gs.get("gpt_weights_path"), gs.get("sovits_weights_path")],
                 "ref_audio_path": ref["ref_audio_path"],
                 "prompt_text": ref["prompt_text"],
                 "prompt_lang": ref["prompt_lang"],
@@ -112,6 +129,8 @@ class VoiceAudioCache:
                 "top_p": round(float(gs.get("top_p") or 1.0), 3),
                 "temperature": round(float(gs.get("temperature") or 1.0), 3),
             }
+        if uses_reference(config):
+            key_obj["reference"] = resolve_emotion_reference(config, mood=mood)
         raw = json.dumps(key_obj, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
@@ -356,7 +375,7 @@ class QtAudioPlayer(QObject):
 
 
 class VoiceController(QObject):
-    """Coordinates streaming sentence splitting, GPT-SoVITS synthesis, and Live2D lip-synced playback."""
+    """Coordinates streaming sentence splitting, synthesis, and Live2D lip-synced playback."""
 
     lipSyncLevelChanged = Signal(float)
     stateChanged = Signal(str)
@@ -365,6 +384,7 @@ class VoiceController(QObject):
     testCompleted = Signal(str)
     weightsCompleted = Signal(str)
     voiceUploadCompleted = Signal(str)
+    previewProgress = Signal(str)
 
     _chunkReady = Signal(int, str, object, bool, str)
     _synthFailed = Signal(int, str, str, bool)
@@ -400,6 +420,7 @@ class VoiceController(QObject):
         self._pending_synth = 0
         self._stream_active = False
         self._stream_source_id = ""
+        self._cancelled_stream_id = ""
         self._stream_user_text = ""
         self._stream_splitter = SentenceStreamSplitter()
         self._ready_callbacks: dict[int, Callable[[], None]] = {}
@@ -434,10 +455,13 @@ class VoiceController(QObject):
         return bool(self.settings.data.get("enabled", False))
 
     def snapshot(self) -> dict[str, Any]:
-        snap = self.settings.snapshot()
+        return self._with_playback(self.settings.snapshot())
+
+    def _with_playback(self, snap: dict[str, Any]) -> dict[str, Any]:
         snap["playback"] = self.playback_state()
-        snap["engine"] = self.launcher.status(snap)
-        snap["gptsovits_dir_info"] = inspect_gptsovits_dir(snap["gptsovits"].get("gptsovits_dir", ""))
+        if snap["provider"] == "local_gptsovits":
+            snap["engine"] = self.launcher.status(snap)
+            snap["gptsovits_dir_info"] = inspect_gptsovits_dir(snap["gptsovits"].get("gptsovits_dir", ""))
         return snap
 
     def maybe_auto_start_engine(self) -> None:
@@ -451,8 +475,18 @@ class VoiceController(QObject):
             self.launcher.start(cfg)
 
     def import_voice_pack(self, folder_or_manifest: str) -> dict[str, Any]:
-        loaded = load_voice_pack(folder_or_manifest)
-        snap = self.save_settings(loaded["payload"])
+        data = self.settings.data
+        model = selected_model(data) if data["provider"].startswith("local_") else None
+        loaded = load_voice_pack(folder_or_manifest, model=model)
+        if model:
+            packs = data["voice_packs"].copy()
+            voice = loaded["voice"]
+            key = next((k for k, pack in packs.items() if pack.get("pack_dir") == voice["pack_dir"]), None)
+            key = key or uuid4().hex
+            packs[key] = voice
+            snap = self.save_settings({"voice_packs": packs, "voice_pack_id": key}, allow_registry=True)
+        else:
+            snap = self.save_settings(loaded["payload"])
         summary = loaded["summary"]
         emo_text = f"（含 {summary['emotion_count']} 组情绪参考音）" if summary["emotion_count"] else ""
         return {
@@ -473,22 +507,33 @@ class VoiceController(QObject):
     @staticmethod
     def _missing_config_error(config: dict[str, Any], *, mood: str = "") -> str:
         provider = str(config.get("provider") or "local_gptsovits")
+        if uses_reference(config):
+            ref = resolve_emotion_reference(config, mood=mood)
+            if not Path(ref["ref_audio_path"]).is_file() or not ref["prompt_text"]:
+                return "请选择包含参考音的语音包，或选择可用的参考音频并填写对应台词。"
+            if provider == "local_model" and selected_model(config).get("kind") == "zipvoice" and not ref["ref_audio_path"].lower().endswith(".wav"):
+                return "ZipVoice 需要 WAV 参考音，请选择流萤的 WAV 干声。"
+        if provider == "local_model":
+            model = selected_model(config)
+            if not model:
+                return "请先添加模型整合包。"
+            if not Path(model["path"]).exists():
+                return "找不到本地模型，请重新添加整合包。"
+            return ""
         if provider == "cloud_fish":
             fish = config.get("cloud", {}).get("fish_audio", {})
             if not str(fish.get("api_key") or "").strip():
                 return "请先在「设置 → 语音合成 → Fish Audio」中填写 API Key。"
-            if not str(fish.get("reference_id") or "").strip():
-                return "请先填写 Fish Audio 音色 ID（reference_id）。"
             return ""
         if provider == "cloud_siliconflow":
             sf = config.get("cloud", {}).get("siliconflow", {})
             if not str(sf.get("api_key") or "").strip():
                 return "请先在「设置 → 语音合成 → 硅基流动」中填写 API Key。"
-            if not str(sf.get("voice") or "").strip():
+            if not sf.get("use_reference") and not str(sf.get("voice") or "").strip():
                 return "请先填写硅基流动音色 ID 或上传参考音频生成音色 URI。"
             return ""
         if not resolve_emotion_reference(config, mood=mood).get("ref_audio_path"):
-            return "请先在第 1 步导入语音包（或填写默认参考音频路径）。"
+            return "请先导入语音包（或填写默认参考音频路径）。"
         return ""
 
     def start_and_test(self, overrides: dict[str, Any] | None = None, *, text: str = "", mood: str = "") -> dict[str, Any]:
@@ -513,12 +558,13 @@ class VoiceController(QObject):
             return self.test_speak(overrides, text=text, mood=mood)
 
         if not cfg["gptsovits"].get("gptsovits_dir"):
-            msg = "未检测到运行中的本地语音服务，请先在第 2 步选择 GPT-SoVITS 整合包目录。"
+            msg = "未检测到运行中的本地语音服务，请先选择 GPT-SoVITS 整合包目录。"
             self.testCompleted.emit(json.dumps({"ok": False, "message": msg}, ensure_ascii=False))
             return {"ok": False, "message": msg}
 
         def _after_start(ok: bool, message: str):
-            self._deferredTestReady.emit(ok, message, overrides, text, mood)
+            if self.settings.data["provider"] == "local_gptsovits":
+                self._deferredTestReady.emit(ok, message, overrides, text, mood)
 
         return self.launcher.start(cfg, on_ready=_after_start)
 
@@ -562,7 +608,7 @@ class VoiceController(QObject):
         payload: dict[str, Any] = {"ok": ok, "uri": uri, "message": message}
         if ok and uri:
             try:
-                snap = self.save_settings({"cloud": {"siliconflow": {"voice": uri}}})
+                snap = self.save_settings({"cloud": {"siliconflow": {"voice": uri, "use_reference": False}}})
                 payload["settings"] = snap
             except ValueError as exc:
                 payload = {"ok": False, "uri": uri, "message": f"音色 URI 已生成但保存失败：{exc}"}
@@ -592,10 +638,11 @@ class VoiceController(QObject):
     def _emit_state(self) -> None:
         self.stateChanged.emit(json.dumps(self.playback_state(), ensure_ascii=False))
 
-    def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        previous_gs = dict(self.settings.data.get("gptsovits", {}))
-        snap = self.settings.save(payload)
-        new_gs = self.settings.data.get("gptsovits", {})
+    def save_settings(self, payload: dict[str, Any], *, allow_registry: bool = False) -> dict[str, Any]:
+        previous = self.settings.effective_config()
+        previous_gs = previous["gptsovits"]
+        snap = self.settings.save(payload, allow_registry=allow_registry)
+        new_gs = snap["gptsovits"]
         if (
             previous_gs.get("base_url") != new_gs.get("base_url")
             or previous_gs.get("gpt_weights_path") != new_gs.get("gpt_weights_path")
@@ -603,11 +650,14 @@ class VoiceController(QObject):
         ):
             self.client.reset_weight_cache()
         self._apply_player_settings()
-        if not self.is_enabled():
+        provider = self.settings.data["provider"]
+        changed_engine = previous["provider"] != provider or previous["local_model_id"] != snap["local_model_id"]
+        changed_voice = selected_model(previous).get("pack_id") != selected_model(snap).get("pack_id")
+        if (previous["enabled"] and not self.is_enabled()) or changed_engine or changed_voice:
             self.stop()
-        snap["playback"] = self.playback_state()
-        snap["engine"] = self.launcher.status(snap)
-        snap["gptsovits_dir_info"] = inspect_gptsovits_dir(snap["gptsovits"].get("gptsovits_dir", ""))
+        if previous["provider"] == "local_gptsovits" and changed_engine:
+            self.launcher.stop()
+        self._with_playback(snap)
         self.settingsChanged.emit(json.dumps(snap, ensure_ascii=False))
         self._emit_state()
         return snap
@@ -617,7 +667,11 @@ class VoiceController(QObject):
         self.save_settings({"enabled": next_state})
         return next_state
 
-    def stop(self) -> None:
+    def stop(self, *, source_id: str = "") -> None:
+        if source_id and source_id != self._active_source_id:
+            return
+        if self._stream_active:
+            self._cancelled_stream_id = self._stream_source_id
         self._generation += 1
         self._cancel_event.set()
         self._cancel_event = threading.Event()
@@ -692,6 +746,7 @@ class VoiceController(QObject):
         if not VoiceSettings.is_provider_configured(config):
             return False
         self._start_generation(source_id, config=config)
+        self._cancelled_stream_id = ""
         self._stream_active = True
         self._stream_source_id = source_id
         self._stream_user_text = user_text
@@ -707,6 +762,7 @@ class VoiceController(QObject):
             return
         if not config.get("streaming_sentences", True):
             return
+        full_text = full_text.replace("[[msg]]", "\n")
         sentences = self._stream_splitter.feed(full_text)
         if not sentences:
             return
@@ -729,6 +785,9 @@ class VoiceController(QObject):
         mood: str = "",
         final_source_id: str = "",
     ) -> None:
+        if source_id == self._cancelled_stream_id or (self._active_source_id and self._active_source_id != source_id):
+            return
+        final_text = final_text.replace("[[msg]]", "\n")
         config = self.settings.effective_config()
         resolved_source = final_source_id or source_id
         if self._stream_active and self._stream_source_id == source_id:
@@ -798,6 +857,7 @@ class VoiceController(QObject):
                 self._emit_state()
             return False
 
+        text = text.replace("[[msg]]", "\n")
         if config.get("streaming_sentences", True) and not is_test:
             sentences = split_sentences(text)
         else:
@@ -881,13 +941,7 @@ class VoiceController(QObject):
             self.testCompleted.emit(json.dumps({"ok": False, "message": msg}, ensure_ascii=False))
             return {"ok": False, "message": msg}
         provider = str(config.get("provider") or "local_gptsovits")
-        wait_msg = (
-            "正在请求 Fish Audio 合成试听…"
-            if provider == "cloud_fish"
-            else "正在请求硅基流动合成试听…"
-            if provider == "cloud_siliconflow"
-            else "正在请求本地 GPT-SoVITS 合成试听…"
-        )
+        wait_msg = f"正在请求{_VOICE_LABELS.get(provider, '本地 GPT-SoVITS')}合成试听…"
         return {"ok": True, "message": wait_msg}
 
     def apply_weights_async(self, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -919,29 +973,47 @@ class VoiceController(QObject):
         return {"ok": True, "message": "正在切换 GPT-SoVITS 权重…"}
 
     def _worker_loop(self) -> None:
+        local = LocalTTS()
+        loaded_id = ""
+        http_clients = {
+            "cloud_fish": self.cloud_client.synthesize_fish,
+            "cloud_siliconflow": self.cloud_client.synthesize_siliconflow,
+        }
         while not self._shutdown:
-            job = self._job_queue.get()
+            try:
+                job = self._job_queue.get(timeout=1 if loaded_id else None)
+            except queue.Empty:
+                cfg = self.settings.data
+                if cfg["provider"] != "local_model" or cfg["local_model_id"] != loaded_id:
+                    local.close()
+                    loaded_id = ""
+                continue
             if job is None:
                 break
             if job.cancel_event.is_set() or job.generation != self._generation:
                 continue
             try:
                 provider = str(job.config.get("provider") or "local_gptsovits")
+                if loaded_id and (provider != "local_model" or job.config["local_model_id"] != loaded_id):
+                    local.close()
+                    loaded_id = ""
                 audio = None
                 if not job.is_test and self.cache is not None:
                     audio = self.cache.get(job.text, job.config, mood=job.mood)
-                if provider == "cloud_fish":
-                    label_key = "cloud_fish"
+                if provider == "local_model":
+                    label_key = provider
                     if audio is None:
-                        audio = self.cloud_client.synthesize_fish(
-                            job.text, job.config, cancel_event=job.cancel_event
-                        )
-                elif provider == "cloud_siliconflow":
-                    label_key = "cloud_siliconflow"
+                        loaded_id = job.config["local_model_id"]
+                        model = selected_model(job.config)
+                        if job.is_test:
+                            self.previewProgress.emit(f"正在使用「{model['name']}」合成试听…")
+                        ref = resolve_emotion_reference(job.config, job.mood) if uses_reference(job.config) else None
+                        audio = local.synthesize(job.text, model, ref, job.mood, job.cancel_event)
+                elif provider in http_clients:
+                    label_key = provider
                     if audio is None:
-                        audio = self.cloud_client.synthesize_siliconflow(
-                            job.text, job.config, cancel_event=job.cancel_event
-                        )
+                        ref = resolve_emotion_reference(job.config, job.mood) if uses_reference(job.config) else None
+                        audio = http_clients[provider](job.text, job.config, cancel_event=job.cancel_event, reference=ref)
                 else:
                     ref = resolve_emotion_reference(job.config, mood=job.mood)
                     label_key = ref["emotion_key"]
@@ -968,6 +1040,8 @@ class VoiceController(QObject):
                 logger.exception("Unexpected error in voice synthesis worker")
                 self._synthFailed.emit(job.generation, job.source_id, f"语音合成异常：{exc}", job.is_test)
 
+        local.close()
+
     @Slot(int, str, object, bool, str)
     def _on_chunk_ready(self, generation: int, source_id: str, audio: WavAudio, is_test: bool, emotion_key: str) -> None:
         if generation != self._generation or self._shutdown:
@@ -982,16 +1056,14 @@ class VoiceController(QObject):
             except Exception:
                 logger.exception("Voice on_ready callback failed")
         if is_test:
-            if emotion_key == "cloud_fish":
-                suffix = "（Fish Audio 云端）"
-            elif emotion_key == "cloud_siliconflow":
-                suffix = "（硅基流动云端）"
+            if emotion_key in _VOICE_LABELS:
+                suffix = f"（{_VOICE_LABELS[emotion_key]}）"
             elif emotion_key != "default":
                 suffix = f"（使用情绪参考：{emotion_key}）"
             else:
                 suffix = "（使用默认参考音频）"
             self.testCompleted.emit(
-                json.dumps({"ok": True, "message": f"连接成功，正在播放试听语音{suffix}。", "emotion_key": emotion_key}, ensure_ascii=False)
+                json.dumps({"ok": True, "message": f"正在播放试听语音{suffix}。", "emotion_key": emotion_key}, ensure_ascii=False)
             )
         self._emit_state()
 

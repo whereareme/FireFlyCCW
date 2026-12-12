@@ -1,0 +1,614 @@
+/* Desktop avatar settings: segmented panes, grouped cards, and compact drawers. */
+
+#avatar-settings {
+  min-width: 0;
+}
+
+#avatar-settings [hidden] {
+  display: none !important;
+}
+
+#avatar-settings .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+#avatar-settings .avatar-unavailable-banner {
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--gold) 34%, var(--line-strong));
+  border-radius: 10px;
+  background: var(--gold-soft);
+  color: var(--gold);
+  font-size: var(--xs);
+  line-height: 1.5;
+}
+
+/* Four-way navigation stays visible while the settings panel scrolls. */
+#avatar-settings .avatar-subtabs {
+  position: sticky;
+  top: -1px;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: -2px 0 10px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-subtle);
+}
+
+#avatar-settings .avatar-subtab {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease),
+    color 160ms var(--ease), box-shadow 160ms var(--ease);
+}
+
+#avatar-settings .avatar-subtab:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+#avatar-settings .avatar-subtab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#avatar-settings .avatar-subtab[aria-selected="true"] {
+  border-color: var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-card);
+}
+
+#avatar-settings .avatar-subtab[aria-selected="true"] strong {
+  color: var(--accent);
+}
+
+#avatar-settings .avatar-subtab-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+#avatar-settings .avatar-subtab-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--small);
+  font-weight: 600;
+}
+
+#avatar-settings .avatar-subtab-dot {
+  display: none;
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+#avatar-settings .avatar-subtab-dot.is-active,
+#avatar-settings .avatar-subtab-dot.is-locked,
+#avatar-settings .avatar-subtab.is-active .avatar-subtab-dot,
+#avatar-settings .avatar-subtab.is-locked .avatar-subtab-dot {
+  display: inline-block;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+#avatar-settings .avatar-subtab-dot.is-paused,
+#avatar-settings .avatar-subtab.is-paused .avatar-subtab-dot {
+  display: inline-block;
+  background: var(--gold);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gold) 20%, transparent);
+}
+
+#avatar-settings .avatar-subtab-dot.is-privacy,
+#avatar-settings .avatar-subtab.is-privacy .avatar-subtab-dot {
+  display: inline-block;
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+#avatar-settings .avatar-subtab-meta {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#avatar-settings .avatar-tab-pane {
+  min-width: 0;
+  animation: avatarPaneReveal 180ms var(--ease);
+}
+
+@keyframes avatarPaneReveal {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+#avatar-settings .avatar-pane-intro {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: var(--xs);
+  line-height: 1.55;
+}
+
+/* Shared card surface for every pane. */
+#avatar-settings .avatar-group-card {
+  min-width: 0;
+  margin: 0 0 12px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+#avatar-settings #avatar-controls.avatar-group-card {
+  padding: 0;
+  margin: 0 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+#avatar-settings #avatar-controls.avatar-group-card:disabled {
+  opacity: 0.48;
+}
+
+#avatar-settings .avatar-group-card .preference-row {
+  min-width: 0;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+#avatar-settings .avatar-group-card .preference-row:last-child {
+  border-bottom: 0;
+}
+
+#avatar-settings .avatar-group-card .preference-row > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+#avatar-settings .avatar-group-card .preference-row label,
+#avatar-settings .avatar-group-card .preference-label {
+  min-width: 0;
+}
+
+#avatar-settings .avatar-group-card .preference-row p {
+  overflow-wrap: anywhere;
+}
+
+#avatar-settings .avatar-group-card .preference-row > select,
+#avatar-settings .avatar-group-card .preference-row > .ff-select {
+  width: 184px;
+  flex: 0 0 184px;
+}
+
+#avatar-settings .avatar-random-range {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px 16px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+#avatar-settings .avatar-random-range[hidden] {
+  display: none !important;
+}
+
+#avatar-settings .avatar-random-range .random-range-control {
+  min-width: 0;
+}
+
+#avatar-settings .avatar-random-range label {
+  margin: 0;
+}
+
+#avatar-settings .avatar-random-range input {
+  width: 112px;
+  max-width: 100%;
+}
+
+#avatar-settings .avatar-random-range .field-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+/* Screen companion master bar. */
+#avatar-settings .avatar-hero-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+#avatar-settings .avatar-hero-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+#avatar-settings .avatar-hero-copy {
+  min-width: 0;
+}
+
+#avatar-settings .avatar-hero-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--ink);
+  font-size: var(--small);
+  font-weight: 600;
+}
+
+#avatar-settings .avatar-hero-sub {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: var(--xs);
+  line-height: 1.45;
+}
+
+#avatar-settings .avatar-hero-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#avatar-settings .avatar-pill,
+#avatar-settings .avatar-drawer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+#avatar-settings .avatar-pill[data-state="active"] {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+#avatar-settings .avatar-pill[data-state="off"] {
+  color: var(--muted);
+}
+
+/* Secondary settings drawers. Reset the broad provider-drawer form rules here. */
+#avatar-settings .avatar-drawer.provider-drawer {
+  min-width: 0;
+  margin-top: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: none;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-summary {
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 13px;
+}
+
+#avatar-settings .avatar-drawer[open] > .provider-drawer-summary {
+  border-radius: 13px 13px 0 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-summary h3 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-summary .provider-tag {
+  margin-left: auto;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body {
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body > .preference-row {
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row {
+  min-width: 0;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row:last-child,
+#avatar-settings .avatar-drawer .provider-drawer-body > :last-child {
+  border-bottom: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row p {
+  overflow-wrap: anywhere;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row label,
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row .preference-label {
+  display: block;
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row select,
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row .ff-select {
+  width: 184px;
+  flex: 0 0 184px;
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row .ff-select {
+  display: inline-flex;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .preference-row input[type="range"],
+#avatar-settings .avatar-drawer .provider-drawer-body .size-control input[type="range"] {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .avatar-random-range input {
+  width: 112px;
+  padding: 7px 9px;
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .screen-ignore-row input {
+  width: 220px;
+  padding: 7px 10px;
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .overlay-hotkey-row input {
+  width: 220px;
+  max-width: 100%;
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .ff-select-trigger {
+  min-height: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .avatar-random-range {
+  margin: 0;
+}
+
+#avatar-settings .avatar-drawer .provider-drawer-body .avatar-random-range label {
+  display: block;
+  margin: 0;
+}
+
+/* Live-watch status uses the same visual weight as the hero and cards. */
+#avatar-settings .live-watch-status-card {
+  min-width: 0;
+  margin: 0 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+/* style.css predates the redesigned panel and omits these switches. */
+#avatar-settings input[role="switch"] {
+  appearance: none;
+  position: relative;
+  width: 40px;
+  height: 22px;
+  flex: 0 0 40px;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 99px;
+  background: var(--surface-hover);
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease),
+    box-shadow 160ms var(--ease);
+}
+
+#avatar-settings input[role="switch"]::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  transition: transform var(--dur-mid) var(--ease-spring), background-color var(--dur-fast) var(--ease);
+}
+
+#avatar-settings input[role="switch"]:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+#avatar-settings input[role="switch"]:checked::before {
+  transform: translateX(18px);
+  background: var(--accent-ink);
+}
+
+#avatar-settings input[role="switch"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+#avatar-settings input[role="switch"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* Keep the existing range, input, and select language inside compact cards. */
+#avatar-settings .avatar-group-card .size-control,
+#avatar-settings .avatar-drawer .size-control {
+  min-width: 0;
+}
+
+#avatar-settings .screen-ignore-row input,
+#avatar-settings .overlay-hotkey-row input {
+  max-width: 100%;
+}
+
+#avatar-settings .live-watch-target-controls,
+#avatar-settings .overlay-hotkey-controls {
+  min-width: 0;
+}
+
+#avatar-settings .live-watch-target-controls .ff-select {
+  width: 220px;
+  flex: 0 1 220px;
+}
+
+[data-theme="light"] #avatar-settings .avatar-subtab[aria-selected="true"],
+[data-theme="light"] #avatar-settings .avatar-hero-row,
+[data-theme="light"] #avatar-settings .live-watch-status-card {
+  box-shadow: 0 2px 6px rgba(23, 29, 27, 0.07);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #avatar-settings .avatar-tab-pane,
+  #avatar-settings .avatar-drawer[open] > .provider-drawer-body {
+    animation: none;
+  }
+
+  #avatar-settings .avatar-subtab,
+  #avatar-settings input[role="switch"] {
+    transition: none;
+  }
+}
+
+@media (max-width: 640px) {
+  #avatar-settings .avatar-subtabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #avatar-settings .avatar-hero-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  #avatar-settings .avatar-hero-actions {
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  #avatar-settings .avatar-group-card .preference-row,
+  #avatar-settings .avatar-drawer .preference-row {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  #avatar-settings .avatar-group-card .preference-row > select,
+  #avatar-settings .avatar-group-card .preference-row > .ff-select,
+  #avatar-settings .avatar-drawer .provider-drawer-body .preference-row select,
+  #avatar-settings .avatar-drawer .provider-drawer-body .preference-row .ff-select,
+  #avatar-settings .live-watch-target-controls select,
+  #avatar-settings .screen-ignore-row input,
+  #avatar-settings .overlay-hotkey-controls input,
+  #avatar-settings .avatar-drawer .provider-drawer-body .screen-ignore-row input,
+  #avatar-settings .avatar-drawer .provider-drawer-body .overlay-hotkey-row input {
+    width: 100%;
+    max-width: none;
+    flex: 1 1 auto;
+  }
+
+  #avatar-settings .live-watch-target-controls .ff-select {
+    width: 100%;
+    flex: 1 1 auto;
+  }
+
+  #avatar-settings .avatar-group-card .size-control,
+  #avatar-settings .avatar-drawer .size-control {
+    align-items: stretch;
+    width: 100%;
+  }
+
+  #avatar-settings .avatar-random-range {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #avatar-settings .avatar-random-range .field-help {
+    grid-column: auto;
+  }
+
+  #avatar-settings .avatar-hero-actions,
+  #avatar-settings .live-watch-status-actions,
+  #avatar-settings .live-watch-target-controls,
+  #avatar-settings .overlay-hotkey-controls {
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  #avatar-settings .live-watch-status-actions button,
+  #avatar-settings .live-watch-target-controls button,
+  #avatar-settings .overlay-hotkey-controls button {
+    flex: 1 1 auto;
+  }
+}

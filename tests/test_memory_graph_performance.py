@@ -28,6 +28,9 @@ class MemoryGraphPerformanceTests(unittest.TestCase):
     def test_container_resize_wake_deduplication_and_observer_fallback(self):
         self.run_case("containerResize")
 
+    def test_shifted_canvas_hit_coordinates(self):
+        self.run_case("shiftedCanvasHitCoordinates")
+
     def test_drag_selection_pan_zoom_hover_and_recall(self):
         self.run_case("interaction")
 

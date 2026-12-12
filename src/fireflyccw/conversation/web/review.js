@@ -1330,6 +1330,9 @@ window.reviewUI = (() => {
     el("review-next").disabled = true;
     el("review-hunk-position").textContent = "预览";
     if (result.error) { sourceEl.append(node("p", result.error, "review-empty")); return; }
+    if (result.editable) {
+      sourceEl.append(button("编辑项目文件", () => window.workspaceUI.edit(path), "preview-edit"));
+    }
     if (result.kind === "image" && typeof result.data_url === "string" && /^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(result.data_url)) {
       const wrap = node("div", "", "review-image-preview");
       const img = document.createElement("img");
@@ -1374,7 +1377,7 @@ window.reviewUI = (() => {
       requestAnimationFrame(() => {
         const target = el("review-source")?.querySelector(".review-preview");
         if (target) {
-          target.scrollIntoView({behavior: "smooth", block: "start"});
+          (el("review-source").querySelector(".preview-edit") || target).scrollIntoView({behavior: "smooth", block: "start"});
           jumpHighlight(target);
         }
       });
@@ -1658,7 +1661,8 @@ window.reviewUI = (() => {
       input.value = input.value.trim() ? `${input.value.trim()}\n\n${message}` : message;
       input.dispatchEvent(new Event("input", {bubbles: true}));
       input.focus();
-      if (composer && !current?.busy && !chat?.busy) {
+      if (composer && !current?.busy && !chat?.project_busy_by
+          && !(chat?.current_busy ?? (chat?.busy && chat.busy === chat.active))) {
         composer.requestSubmit();
       }
     }

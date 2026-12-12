@@ -478,13 +478,39 @@ class ScreenCompanionUnitTests(unittest.TestCase):
         db.close()
         before = path.stat().st_mtime_ns
         context = load_companion_memory_context(self.root)
-        self.assertIn("开拓者", context)
+        self.assertIn("历史记录：称呼：开拓者", context)
+        self.assertNotIn("已确认", context)
         self.assertIn("海鲜火锅", context)
         self.assertEqual(before, path.stat().st_mtime_ns)
 
         focused = load_companion_memory_context(self.root, max_chars=90, query="周末吃火锅去哪")
         self.assertIn("开拓者", focused)
         self.assertIn("海鲜火锅", focused)
+
+    def test_memory_context_filters_before_ranking_and_distinguishes_sources(self):
+        from fireflyccw.memory.chat_network import ChatMemoryNetwork
+
+        with ChatMemoryNetwork(self.root) as network:
+            for i in range(24):
+                network.upsert_node("entity", f"候选{i}", review_state="candidate", pinned=True)
+            rejected = network.upsert_node("entity", "已拒绝", pinned=True)
+            network.db.execute("UPDATE memory_nodes SET review_state='rejected' WHERE id=?", (rejected["id"],))
+            network.db.commit()
+            for level in ("sensitive", "restricted"):
+                network.upsert_node("entity", level, sensitivity=level, pinned=True)
+            network.upsert_node("state", "过期状态", valid_from="2000-01-01", valid_to="2000-01-02")
+            network.upsert_node("entity", "尚未生效", valid_from="2099-01-01")
+            network.upsert_node("entity", "明确偏好", valid_to="2099-01-01", review_state="accepted")
+            network.upsert_node("entity", "旧文件", "记录了 notes.txt")
+            network.upsert_node("entity", "常听音乐", extraction_source="companion_observation",
+                                epistemic_type="inferred", review_state="accepted")
+            candidate = network.upsert_node("entity", "喜欢安静", extraction_source="companion_reply",
+                                            review_state="candidate", epistemic_type="inferred")
+            network.accept_node(candidate["id"])
+        context = load_companion_memory_context(self.root)
+        self.assertEqual(set(context.splitlines()), {
+            "用户明确表达：明确偏好：", "桌宠观察，未经用户确认：常听音乐：", "用户已确认：喜欢安静：",
+        })
 
     def test_screen_companion_aligns_with_chat_persona_core_and_redlines(self):
         from fireflyccw.character.firefly.voice_core import build_chat_persona_core, build_companion_persona_core
@@ -1459,6 +1485,9 @@ class ScreenCompanionUnitTests(unittest.TestCase):
             ).fetchone()
             self.assertIsNotNone(row)
             self.assertEqual(row["strength"], 0.42)
+            self.assertEqual(row["extraction_source"], "companion_reply")
+            self.assertTrue(network.list_sources(row["id"])[0]["message_id"])
+            self.assertEqual(load_companion_memory_context(self.root), "")
 
         before_calls = len(model.calls)
         ctrl.session = DesktopInteractionSession(
@@ -1772,6 +1801,7 @@ class ScreenCompanionWebEngineTests(unittest.TestCase):
         self.js("openSettings('avatar')")
         self.until(lambda: self.js("document.getElementById('settings-dialog').open && !document.getElementById('avatar-settings').hidden"))
         self.js("""
+            document.querySelector('[data-avatar-tab="companion"]').click();
             const enabled = document.getElementById('avatar-screen-enabled');
             enabled.checked = true;
             document.getElementById('avatar-screen-mode').value = 'interval';
@@ -1925,12 +1955,20 @@ class ScreenCompanionWebEngineTests(unittest.TestCase):
         self.window.show()
         self.until(lambda: self.js("Boolean(window.fireflyUIState)"))
 
-        def check_select(section: str, select_id: str, expected_count: int, pick_value: str):
+        def check_select(
+            section: str,
+            select_id: str,
+            expected_count: int,
+            pick_value: str,
+            avatar_tab: str | None = None,
+        ):
             self.js(f"openSettings('{section}')")
             self.until(lambda: self.js(
                 f"document.getElementById('settings-dialog').open && "
                 f"!document.getElementById('{section}-settings').hidden"
             ))
+            if section == "avatar" and avatar_tab:
+                self.js(f"document.querySelector('[data-avatar-tab=\"{avatar_tab}\"]').click()")
             self.js(f"""
                 const trigger = document.querySelector('.ff-select[data-select-id="{select_id}"] .ff-select-trigger');
                 trigger.scrollIntoView({{block: 'center'}});
@@ -1973,10 +2011,12 @@ class ScreenCompanionWebEngineTests(unittest.TestCase):
 
         check_select("general", "theme-select", 2, "light")
         self.until(lambda: self.window.preferences.current()["theme"] == "light")
-        check_select("avatar", "avatar-screen-mode", 3, "interval")
+        check_select("avatar", "avatar-screen-mode", 3, "interval", avatar_tab="companion")
         self.until(lambda: self.window.preferences.current()["screen_companion_mode"] == "interval")
-        check_select("avatar", "avatar-screen-style", 4, "lively")
+        check_select("avatar", "avatar-screen-style", 4, "lively", avatar_tab="companion")
         self.until(lambda: self.window.preferences.current()["screen_companion_style"] == "lively")
+        check_select("avatar", "avatar-live-watch-pace", 3, "lively", avatar_tab="live-watch")
+        self.until(lambda: self.window.preferences.current()["live_watch_pace"] == "lively")
 
 
 if __name__ == "__main__":

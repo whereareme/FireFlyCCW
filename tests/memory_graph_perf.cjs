@@ -135,7 +135,7 @@ function harness(data = fixture(1, 0), observeResize = false) {
 function centered(h) {
   h.state.graph.nodes.forEach(n => { n.x = 400; n.y = 292; n.vx = n.vy = 0; });
 }
-function event(x, y) { return {clientX: x, clientY: y, pointerId: 1, preventDefault() {}}; }
+function event(x, y, offsets = null) { return {clientX: x, clientY: y, pointerId: 1, preventDefault() {}, ...(offsets || {})}; }
 function edgeVisits(h) {
   const edges = h.state.graph.edges;
   let visits = 0, finds = 0;
@@ -223,6 +223,17 @@ const tests = {
     h.defer = true; h.api.openChat(); h.api.closeChat(); h.pending.shift()();
     assert.equal(h.queued, 0, "late data callback must not wake a closed graph");
     h.api.openChat(); h.pending.shift()(); h.settle();
+  },
+  shiftedCanvasHitCoordinates() {
+    const h = harness(); h.api.openChat(); h.settle();
+    const node = h.state.graph.nodes[0], c = h.canvas;
+    c.onpointermove(event(760, 560, {offsetX: node.x, offsetY: node.y}));
+    assert.equal(h.state.selected, null);
+    assert.ok(c.classes.has("hovering"), "hit testing must use canvas-local coordinates when the page scrolls");
+    c.onpointerdown(event(760, 560, {offsetX: node.x, offsetY: node.y}));
+    c.onpointerup(event(760, 560, {offsetX: node.x, offsetY: node.y}));
+    assert.equal(h.state.selected.id, node.id);
+    h.settle();
   },
   interaction() {
     const h = harness(); h.api.openChat(); h.settle();

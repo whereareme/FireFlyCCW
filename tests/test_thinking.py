@@ -15,7 +15,7 @@ from fireflyccw.conversation.store import ConversationStore
 from fireflyccw.runtime import FireflyChatOpenAI, make_model
 from fireflyccw.thinking import (
     MAX_REASONING, MAX_STEPS, ThinkParser, ThinkingStream, bounded_thinking,
-    message_parts, safe_detail, split_thinking, tool_result, tool_step,
+    message_parts, normalize_reasoning_text, provider_reasoning, safe_detail, split_thinking, tool_result, tool_step,
 )
 
 
@@ -142,6 +142,80 @@ class ProviderTests(unittest.TestCase):
 
 
 class ThinkingTests(unittest.TestCase):
+    def test_reasoning_heading_heuristic(self):
+        for sentence, heading in [("Done.", "**Next step**"), ("完成。", "**下一步**"),
+                                  ("Ready!", "**Draw**"), ("Why?", "**Inspect**")]:
+            expected = sentence + "\n\n" + heading
+            self.assertEqual(normalize_reasoning_text(sentence + heading), expected)
+            self.assertEqual(normalize_reasoning_text(expected), expected)
+        for text in [
+            "摘要一摘要二", "**foo** and **bar**", "**A** **B**", "**A**\n**B**",
+            "I used **SVG**to draw", "**Step 1**Doing work**Step 2**More work",
+            "Done.**lowercase**", "left****right", "****", "**A**\n****\n**B**", "**A****B",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(normalize_reasoning_text(text), text)
+
+    def test_reasoning_preserves_code_but_separates_surrounding_headings(self):
+        for code in ["`**A****B**`", "``x ` Done.**Next**``", "```md\n**A****B**\n```",
+                     "~~~text\nDone.**Next**\n~~~"]:
+            with self.subTest(code=code):
+                text = f"{code}\n**C****D**"
+                self.assertEqual(normalize_reasoning_text(text), f"{code}\n**C**\n\n**D**")
+
+    def test_reasoning_headings_in_summary_and_native_blocks(self):
+        summary = [{"type": "summary_text", "text": text} for text in ("**A**", "**B**")]
+        expected = "**A**\n\n**B**"
+        block = {"type": "reasoning", "summary": summary}
+        self.assertEqual(provider_reasoning({"reasoning": block}), expected)
+        self.assertEqual(provider_reasoning({"reasoning": summary}), expected)
+        self.assertEqual(message_parts(AIMessage(content=[block])), (expected, ""))
+        message = AIMessage(content=[
+            {"type": "thinking", "thinking": "**A**"},
+            {"type": "reasoning", "reasoning": "**B**"},
+            {"type": "text", "text": "**A****B**"},
+        ])
+        self.assertEqual(message_parts(message), (expected, "**A****B**"))
+
+    def test_stream_reasoning_heading_boundaries(self):
+        separated = "**A**\n\n**B**"
+        for chunks, expected in [
+            (("**A**", "**B**"), separated),
+            (("**A*", "***B**"), separated),
+            (list("**A****B**"), separated),
+            (list("Done.**Next**"), "Done.\n\n**Next**"),
+            (list("正在核对"), "正在核对"),
+            (("先想", "再答"), "先想再答"),
+            (("```md\n", "**A****B**", "\n```"), "```md\n**A****B**\n```"),
+            (("`", "**A****B**", "`"), "`**A****B**`"),
+        ]:
+            with self.subTest(chunks=chunks):
+                stream = ThinkingStream()
+                for chunk in chunks:
+                    message = AIMessageChunk(id="turn", content="", additional_kwargs={"reasoning_content": chunk})
+                    stream.consume("messages", (message, {"langgraph_node": "model"}))
+                raw = "".join(chunks)
+                self.assertEqual(stream.reasoning, expected)
+                self.assertEqual(stream.snapshot()["reasoning"], expected)
+                stream.consume("updates", {"model": {"messages": [
+                    AIMessage(id="turn", content=f"<think>{raw}</think>answer"),
+                ]}})
+                stream.finish()
+                self.assertEqual(stream.snapshot()["reasoning"], expected)
+                self.assertEqual(stream.content, "answer")
+
+    def test_legacy_reasoning_headings_stay_bounded(self):
+        headings = ["**Preparing pelican.html**", "**Planning pelican SVG scene**", "**Defining pelican bike motion**"]
+        raw, expected = "".join(headings), "\n\n".join(headings)
+        self.assertEqual(provider_reasoning({"reasoning_content": raw}), expected)
+        stream = ThinkingStream()
+        stream.reasoning = raw
+        self.assertEqual(stream.snapshot()["reasoning"], expected)
+        self.assertEqual(bounded_thinking({"reasoning": raw})["reasoning"], expected)
+        full = bounded_thinking({"reasoning": raw.ljust(MAX_REASONING, "x")})
+        self.assertTrue(full["reasoning"].startswith(expected))
+        self.assertEqual(len(full["reasoning"]), MAX_REASONING)
+
     def test_tags_at_every_boundary(self):
         text = "开头<think>先考虑\n再核对</think>结论<think>补充</think>。"
         for cut in range(len(text) + 1):
