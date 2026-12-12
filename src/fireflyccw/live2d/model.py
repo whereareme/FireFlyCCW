@@ -32,7 +32,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         (
             "点燃星海", "燃尽", "星海", "全力以赴", "绝不放弃", "迎战",
             "萨姆", "失熵", "并肩作战", "决战", "燃起来", "冲锋", "🔥", "[[sticker:ignite]]",
-            "[[sticker:sam_ignite]]", "[[sticker:sam_ready]]", "[[sticker:jk_cheer]]",
+            "[[sticker:sam_ignite]]", "[[sticker:sam_ready]]", "[[sticker:jk_cheer]]", "[[sticker:mg_wings]]",
         ),
         re.compile(r"\b(?:ignite|all out|never give up)\b"),
     ),
@@ -54,7 +54,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         "cry",
         (
             "流泪", "落泪", "哭出来", "痛哭", "眼泪", "哽咽",
-            "大哭", "哭了", "呜呜", "泪目", "破防", "😭", "🥹", "QAQ", "(つд⊂)", "[[sticker:cry]]",
+            "大哭", "哭了", "呜呜", "泪目", "破防", "😭", "🥹", "QAQ", "(つд⊂)", "[[sticker:cry]]", "[[sticker:mg_tear]]",
         ),
         re.compile(r"\b(?:crying|tears|sobbing|weep|weeping)\b"),
     ),
@@ -110,7 +110,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
         (
             "一起看", "星空", "夜空", "看星星", "看海", "晚风",
             "看日落", "看晚霞", "看月亮", "赏月", "吹晚风", "眺望", "发呆",
-            "看风景", "看烟花", "看电影", "追番", "看剧", "陪你看", "🌙", "🌌", "🌠", "🌟",
+            "看风景", "看烟花", "看电影", "追番", "看剧", "陪你看", "🌙", "🌌", "🌠", "🌟", "[[sticker:mg_hourglass]]",
         ),
         re.compile(r"\b(?:stargazing|sunset|night sky|watch together)\b"),
     ),
@@ -122,6 +122,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "好萌", "太萌", "萌萌", "卖萌", "比心", "夸夸", "🥰", "🍰", "💕", "🫶", "(*/ω＼*)", "(｡◕‿◕｡)",
             "[[sticker:cake]]", "[[sticker:love]]", "[[sticker:shy]]",
             "[[sticker:jk_letter]]", "[[sticker:jk_wink]]", "[[sticker:jk_shy]]", "[[sticker:jk_boba]]", "[[sticker:sam_cake]]",
+            "[[sticker:mg_wish]]", "[[sticker:mg_shy]]",
         ),
         re.compile(r"\b(?:cute|adorable|sweetie|cuddle|hug|love you|headpat)\b"),
     ),
@@ -132,7 +133,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "恭喜", "厉害", "好耶", "万岁", "真棒", "干得漂亮", "真漂亮", "完美", "顺利",
             "赢了", "通关", "惊喜", "激动", "兴奋", "愉快", "快乐", "好棒", "超棒",
             "太赞", "完成了", "解决了", "修好了", "😄", "😆", "🥳", "🎉", "🙌", "ヽ(✿ﾟ▽ﾟ)ノ", "ヾ(≧▽≦*)o",
-            "[[sticker:happy]]", "[[sticker:jk_sakura]]",
+            "[[sticker:happy]]", "[[sticker:jk_sakura]]", "[[sticker:mg_smile]]",
         ),
         re.compile(
             r"\b(?:happy|yay|awesome|congrats|congratulations|celebrate|success|"
@@ -147,7 +148,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "假设", "推测", "猜测", "估算", "权衡", "拆解", "梳理", "检查一下", "看一下",
             "查一下", "可能原因", "一方面", "另一方面", "步骤", "结论", "建议先", "为什么",
             "奇怪", "疑惑", "纳闷", "🤔", "[[sticker:thinking]]", "[[sticker:notebook]]",
-            "[[sticker:jk_study]]", "[[sticker:sam_question]]",
+            "[[sticker:jk_study]]", "[[sticker:sam_question]]", "[[sticker:mg_thinking]]",
         ),
         re.compile(
             r"\b(?:think|thinking|analyze|analysis|investigate|debug|reason|reasoning|"
@@ -163,7 +164,7 @@ _CHAT_MOOD_CUES: tuple[tuple[str, tuple[str, ...], re.Pattern[str] | None], ...]
             "谢谢", "感谢", "不客气", "别担心", "没事", "没关系", "休息", "喝口水",
             "保重", "照顾好自己", "祝你", "欢迎", "随时", "陪着你", "不用谢", "安啦",
             "挺好的", "不错", "😊", "🙂", "😌", "✨", "(´▽｀)", "[[sticker:tea]]", "[[sticker:wave]]", "[[sticker:sleepy]]",
-            "[[sticker:jk_bye]]", "[[sticker:sam_protect]]",
+            "[[sticker:jk_bye]]", "[[sticker:sam_protect]]", "[[sticker:mg_goodnight]]",
         ),
         re.compile(
             r"\b(?:good morning|good night|good afternoon|good evening|welcome|"

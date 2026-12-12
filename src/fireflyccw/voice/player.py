@@ -49,6 +49,7 @@ _PLAYFUL_SHY_CUES = (
     "不好意思",
     "小声",
     "[[sticker:shy]]",
+    "[[sticker:mg_shy]]",
 )
 
 

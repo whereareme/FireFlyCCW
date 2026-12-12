@@ -32,6 +32,16 @@ REGULAR_STICKER_IDS = (
     "notebook",
     "wave",
 )
+MOGUANG_STICKER_IDS = (
+    "mg_hourglass",
+    "mg_smile",
+    "mg_wish",
+    "mg_wings",
+    "mg_shy",
+    "mg_thinking",
+    "mg_tear",
+    "mg_goodnight",
+)
 JK_STICKER_IDS = (
     "jk_letter",
     "jk_sakura",
@@ -52,7 +62,7 @@ SAM_STICKER_IDS = (
     "sam_overheat",
     "sam_salute",
 )
-STICKER_IDS = REGULAR_STICKER_IDS + JK_STICKER_IDS + SAM_STICKER_IDS
+STICKER_IDS = REGULAR_STICKER_IDS + MOGUANG_STICKER_IDS + JK_STICKER_IDS + SAM_STICKER_IDS
 
 
 def test_emoji_picker_assets_stickers_and_security_contract():
@@ -138,6 +148,14 @@ def test_live2d_infer_chat_mood_recognizes_chat_emojis_kaomoji_and_stickers():
     assert infer_chat_mood("[[sticker:sam_cake]]", "") == "cute"
     assert infer_chat_mood("[[sticker:sam_overheat]]", "") == "sweat"
     assert infer_chat_mood("[[sticker:sam_protect]]", "") == "smile"
+    assert infer_chat_mood("[[sticker:mg_hourglass]]", "") == "watch"
+    assert infer_chat_mood("[[sticker:mg_smile]]", "") == "happy"
+    assert infer_chat_mood("[[sticker:mg_wish]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:mg_wings]]", "") == "ignite"
+    assert infer_chat_mood("[[sticker:mg_shy]]", "") == "cute"
+    assert infer_chat_mood("[[sticker:mg_thinking]]", "") == "thinking"
+    assert infer_chat_mood("[[sticker:mg_tear]]", "") == "cry"
+    assert infer_chat_mood("[[sticker:mg_goodnight]]", "") == "smile"
 
 
 def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: Path):
@@ -180,7 +198,9 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       const openedAfterClick = !popover.hidden;
       const stickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
 
-      // Switch to 春日手信 (JK) and 萨姆机甲 (SAM) tabs
+      // Switch to 流萤·末光, 春日手信 (JK), and 萨姆机甲 (SAM) tabs
+      document.querySelector('#emoji-tabs [data-emoji-tab="stickers_moguang"]')?.click();
+      const moguangStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
       document.querySelector('#emoji-tabs [data-emoji-tab="stickers_jk"]')?.click();
       const jkStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
       document.querySelector('#emoji-tabs [data-emoji-tab="stickers_sam"]')?.click();
@@ -207,7 +227,11 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       search.dispatchEvent(new Event('input', {bubbles: true}));
       const searchJkFound = Boolean(document.querySelector('#emoji-grid .emoji-item[data-sticker-id="jk_letter"]'));
 
-      // Test message sticker rendering (sticker-only, mixed text+sticker, JK/SAM forms, and unknown ID safety)
+      search.value = '末光';
+      search.dispatchEvent(new Event('input', {bubbles: true}));
+      const searchMoguangFound = Boolean(document.querySelector('#emoji-grid .emoji-item[data-sticker-id="mg_hourglass"]'));
+
+      // Test message sticker rendering (sticker-only, mixed text+sticker, Moguang/JK/SAM forms, and unknown ID safety)
       const host1 = document.createElement('div');
       const r1 = window.FireflyStickers.renderContent(host1, '[[sticker:ignite]]', {isAssistant: false});
       const host2 = document.createElement('div');
@@ -215,10 +239,10 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       const host3 = document.createElement('div');
       const r3 = window.FireflyStickers.renderContent(host3, '[[sticker:../evil]]', {isAssistant: true});
       const host4 = document.createElement('div');
-      const r4 = window.FireflyStickers.renderContent(host4, '[[sticker:jk_letter]] [[sticker:sam_ignite]]', {isAssistant: true});
+      const r4 = window.FireflyStickers.renderContent(host4, '[[sticker:mg_hourglass]] [[sticker:jk_letter]] [[sticker:sam_ignite]]', {isAssistant: true});
 
       const previewText = window.FireflyStickers.formatPreview('[[sticker:cake]] 好吃');
-      const previewJkSam = window.FireflyStickers.formatPreview('[[sticker:jk_letter]] [[sticker:sam_cake]]');
+      const previewJkSam = window.FireflyStickers.formatPreview('[[sticker:mg_hourglass]] [[sticker:jk_letter]] [[sticker:sam_cake]]');
 
       // Mode switching hides picker in code mode and restores in chat mode
       window.FireflyEmojiPicker.instance.setMode('code');
@@ -229,6 +253,7 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       return JSON.stringify({
         openedAfterClick,
         stickerCount,
+        moguangStickerCount,
         jkStickerCount,
         samStickerCount,
         totalStickers: window.FireflyStickers.list.length,
@@ -236,6 +261,7 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
         searchStickerFound,
         searchSamCakeFound,
         searchJkFound,
+        searchMoguangFound,
         searchEmojiFound,
         r1StickerOnly: r1.stickerOnly,
         r1ImgSrc: host1.querySelector('.chat-sticker-img')?.getAttribute('src') || '',
@@ -262,13 +288,15 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     data = json.loads(result_box["value"])
     assert data["openedAfterClick"] is True
     assert data["stickerCount"] == 16
+    assert data["moguangStickerCount"] == 8
     assert data["jkStickerCount"] == 8
     assert data["samStickerCount"] == 8
-    assert data["totalStickers"] == 32
+    assert data["totalStickers"] == 40
     assert data["valueAfterStickerInsert"] == "一起吃 [[sticker:cake]]"
     assert data["searchStickerFound"] is True
     assert data["searchSamCakeFound"] is True
     assert data["searchJkFound"] is True
+    assert data["searchMoguangFound"] is True
     assert data["searchEmojiFound"] is True
     assert data["r1StickerOnly"] is True
     assert data["r1ImgSrc"] == "assets/stickers/firefly_ignite.png"
@@ -277,13 +305,14 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     assert data["r2ImgCount"] == 1
     assert data["r3HasSticker"] is False
     assert data["r3ImgCount"] == 0
-    assert data["r4ImgCount"] == 2
+    assert data["r4ImgCount"] == 3
     assert data["r4Srcs"] == [
+        "assets/stickers/firefly_mg_hourglass.png",
         "assets/stickers/firefly_jk_letter.png",
         "assets/stickers/firefly_sam_ignite.png",
     ]
     assert data["previewText"] == "[流萤 · 吃蛋糕卷] 好吃"
-    assert data["previewJkSam"] == "[流萤(春日手信) · 春日手信] [萨姆 · 机甲捧蛋糕]"
+    assert data["previewJkSam"] == "[流萤(末光) · 轻捧沙漏] [流萤(春日手信) · 春日手信] [萨姆 · 机甲捧蛋糕]"
     assert data["hiddenInCode"] is True
     assert data["visibleInChat"] is True
 

@@ -40,6 +40,7 @@
 可用贴图只有以下编号：
 
 - 常服：happy、cake、cat、thinking、sweat、cry、sunglasses、ignite、love、sleepy、angry、shock、shy、tea、notebook、wave。
+- 流萤·末光：mg_hourglass、mg_smile、mg_wish、mg_wings、mg_shy、mg_thinking、mg_tear、mg_goodnight。
 - 春日手信 JK：jk_letter、jk_sakura、jk_wink、jk_study、jk_boba、jk_shy、jk_cheer、jk_bye。
 - 萨姆机甲：sam_ignite、sam_thumbsup、sam_ready、sam_protect、sam_question、sam_cake、sam_overheat、sam_salute。
 

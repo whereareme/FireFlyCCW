@@ -220,7 +220,71 @@
     },
   ];
 
-  const ALL_STICKERS = [...FIREFLY_STICKERS, ...FIREFLY_JK_STICKERS, ...FIREFLY_SAM_STICKERS];
+  const FIREFLY_MOGUANG_STICKERS = [
+    {
+      id: "mg_hourglass",
+      label: "轻捧沙漏",
+      group: "流萤·末光",
+      name: "流萤 末光 沙漏 时光 思念 陪伴 温柔 moguang afterflare hourglass time",
+      src: "assets/stickers/firefly_mg_hourglass.png",
+    },
+    {
+      id: "mg_smile",
+      label: "末光微笑",
+      group: "流萤·末光",
+      name: "流萤 末光 微笑 开心 治愈 温柔 闪耀 moguang afterflare smile happy",
+      src: "assets/stickers/firefly_mg_smile.png",
+    },
+    {
+      id: "mg_wish",
+      label: "星光许愿",
+      group: "流萤·末光",
+      name: "流萤 末光 许愿 祈祷 拜托 希望 星光 moguang afterflare wish pray please",
+      src: "assets/stickers/firefly_mg_wish.png",
+    },
+    {
+      id: "mg_wings",
+      label: "蝶翼绽放",
+      group: "流萤·末光",
+      name: "流萤 末光 蝶翼 展翼 加油 闪耀 冲呀 燃起来 moguang afterflare wings cheer shine",
+      src: "assets/stickers/firefly_mg_wings.png",
+    },
+    {
+      id: "mg_shy",
+      label: "蝶影害羞",
+      group: "流萤·末光",
+      name: "流萤 末光 害羞 脸红 捂脸 不好意思 贴贴 蝴蝶 moguang afterflare shy blush",
+      src: "assets/stickers/firefly_mg_shy.png",
+    },
+    {
+      id: "mg_thinking",
+      label: "凝视时光",
+      group: "流萤·末光",
+      name: "流萤 末光 思考 疑惑 问号 发呆 想想 moguang afterflare thinking curious wonder",
+      src: "assets/stickers/firefly_mg_thinking.png",
+    },
+    {
+      id: "mg_tear",
+      label: "泪光轻落",
+      group: "流萤·末光",
+      name: "流萤 末光 泪目 感动 委屈 不舍 难过 哭 moguang afterflare tear cry touched",
+      src: "assets/stickers/firefly_mg_tear.png",
+    },
+    {
+      id: "mg_goodnight",
+      label: "星河晚安",
+      group: "流萤·末光",
+      name: "流萤 末光 晚安 困 休息 星星 月亮 温柔 moguang afterflare goodnight sleepy moon",
+      src: "assets/stickers/firefly_mg_goodnight.png",
+    },
+  ];
+
+  const ALL_STICKERS = [
+    ...FIREFLY_STICKERS,
+    ...FIREFLY_MOGUANG_STICKERS,
+    ...FIREFLY_JK_STICKERS,
+    ...FIREFLY_SAM_STICKERS,
+  ];
   const STICKER_BY_ID = new Map(ALL_STICKERS.map(sticker => [sticker.id, sticker]));
   function toStickerItems(list) {
     return list.map(sticker => ({
@@ -234,12 +298,14 @@
     }));
   }
   const STICKER_ITEMS = toStickerItems(FIREFLY_STICKERS);
+  const MOGUANG_STICKER_ITEMS = toStickerItems(FIREFLY_MOGUANG_STICKERS);
   const JK_STICKER_ITEMS = toStickerItems(FIREFLY_JK_STICKERS);
   const SAM_STICKER_ITEMS = toStickerItems(FIREFLY_SAM_STICKERS);
 
   const CATEGORIES = [
     { id: "recent", label: "最近", layout: "emoji", items: [] },
     { id: "stickers", label: "流萤常服", layout: "sticker", items: STICKER_ITEMS },
+    { id: "stickers_moguang", label: "流萤·末光", layout: "sticker", items: MOGUANG_STICKER_ITEMS },
     { id: "stickers_jk", label: "春日手信", layout: "sticker", items: JK_STICKER_ITEMS },
     { id: "stickers_sam", label: "萨姆机甲", layout: "sticker", items: SAM_STICKER_ITEMS },
     {
@@ -445,6 +511,7 @@
   function stickerPrefix(sticker) {
     if (sticker?.group === "萨姆") return "萨姆";
     if (sticker?.group === "春日手信") return "流萤(春日手信)";
+    if (sticker?.group === "流萤·末光") return "流萤(末光)";
     return "流萤";
   }
 
