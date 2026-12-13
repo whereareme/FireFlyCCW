@@ -201,6 +201,26 @@ COLOR_PRESETS = {
 }
 COLOR_PRESET_NAMES = set(COLOR_PRESETS) | {"custom"}
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+FIREFLY_THEMES = {
+    "classic": {
+        "dark": {"accent": "#5ce5c2", "code": "#f0b27a"},
+        "light": {"accent": "#148468", "code": "#b84a27"},
+    },
+    "spring": {
+        "dark": {"accent": "#f2a2bc", "code": "#7ce4ca"},
+        "light": {"accent": "#c8557c", "code": "#1b8a6f"},
+    },
+    "afterflare": {
+        "dark": {"accent": "#6ee7f8", "code": "#f6d27a"},
+        "light": {"accent": "#1977b8", "code": "#b57d1f"},
+    },
+    "sam": {
+        "dark": {"accent": "#48f5b8", "code": "#ff9c4a"},
+        "light": {"accent": "#0c8c69", "code": "#c95b16"},
+    },
+}
+DEFAULT_FIREFLY_THEME = "classic"
+FIREFLY_THEME_NAMES = set(FIREFLY_THEMES)
 
 
 def _parse_font_size(value):
@@ -237,11 +257,24 @@ def _parse_color_preset(value):
     return value if isinstance(value, str) and value in COLOR_PRESET_NAMES else None
 
 
+def _parse_firefly_theme(value):
+    return value if isinstance(value, str) and value in FIREFLY_THEME_NAMES else None
+
+
 def _active_palette(prefs):
     theme = prefs.get("theme", "dark")
     preset = prefs.get("color_preset", "firefly")
-    base = COLOR_PRESETS.get(preset, COLOR_PRESETS["firefly"])[theme]
-    return {"accent": prefs.get("custom_accent") or base["accent"], "code": prefs.get("custom_code") or base["code"], "bg": prefs.get("custom_bg", "")}
+    firefly_theme = _parse_firefly_theme(prefs.get("firefly_theme")) or DEFAULT_FIREFLY_THEME
+    if preset == "firefly":
+        base = FIREFLY_THEMES[firefly_theme][theme]
+    else:
+        base = COLOR_PRESETS.get(preset, FIREFLY_THEMES[firefly_theme])[theme]
+    return {
+        "accent": prefs.get("custom_accent") or base["accent"],
+        "code": prefs.get("custom_code") or base["code"],
+        "bg": prefs.get("custom_bg", ""),
+        "firefly_theme": firefly_theme,
+    }
 
 
 def _parse_cache_limit(value):
@@ -419,6 +452,9 @@ class PreferencesBridge(QObject):
         theme = self.settings.value("theme", "dark")
         if theme not in {"dark", "light"}:
             theme = "dark"
+        firefly_theme = _parse_firefly_theme(
+            self.settings.value("firefly_theme", DEFAULT_FIREFLY_THEME)
+        ) or DEFAULT_FIREFLY_THEME
         font_size = _parse_font_size(self.settings.value("font_size", DEFAULT_FONT_SIZE))
         if font_size is None:
             font_size = DEFAULT_FONT_SIZE
@@ -532,6 +568,7 @@ class PreferencesBridge(QObject):
             **code_settings,
             "send_key": self.settings.value("send_key", "enter"),
             "theme": theme,
+            "firefly_theme": firefly_theme,
             "font_size": font_size,
             "desktop_available": self.desktop is not None,
             "avatar_width": avatar_width,
@@ -616,6 +653,10 @@ class PreferencesBridge(QObject):
             stored = _parse_color_preset(value)
             if stored is None:
                 return self.result(False, "配色预设无效。")
+        elif name == "firefly_theme":
+            stored = _parse_firefly_theme(value)
+            if stored is None:
+                return self.result(False, "流萤形态主题无效。")
         elif name == "code_default_mode":
             if not isinstance(value, str) or value not in CODE_DEFAULT_MODES:
                 return self.result(False, "编程默认模式无效。")
@@ -661,7 +702,7 @@ class PreferencesBridge(QObject):
                 pass
         current = self.current()
         snapshot = json.dumps(current, ensure_ascii=False)
-        if name == "color_preset":
+        if name in {"color_preset", "firefly_theme"}:
             self.paletteChanged.emit(json.dumps(_active_palette(current), ensure_ascii=False))
         self.changed.emit(snapshot)
         return self.result(
@@ -728,12 +769,18 @@ class PreferencesBridge(QObject):
             return self.result(False, "配色数据无效。")
         current = self.current()
         values = {key: payload.get(key, current[key]) for key in ("color_preset", "custom_accent", "custom_code", "custom_bg")}
+        firefly_theme = current["firefly_theme"]
+        if "firefly_theme" in payload:
+            firefly_theme = _parse_firefly_theme(payload["firefly_theme"])
+            if firefly_theme is None:
+                return self.result(False, "配色值无效。")
         preset = _parse_color_preset(values["color_preset"])
         colors = {key: _parse_color(values[key]) for key in ("custom_accent", "custom_code", "custom_bg")}
         if preset is None or any(value is None for value in colors.values()):
             return self.result(False, "配色值无效。")
-        old = {key: self.settings.value(key) for key in values}
-        for key, value in (("color_preset", preset), *colors.items()):
+        updates = {"firefly_theme": firefly_theme, "color_preset": preset, **colors}
+        old = {key: self.settings.value(key) for key in updates}
+        for key, value in updates.items():
             self.settings.setValue(key, value)
         self.settings.sync()
         if self.settings.status() != QSettings.Status.NoError:
@@ -742,6 +789,7 @@ class PreferencesBridge(QObject):
                     self.settings.remove(key)
                 else:
                     self.settings.setValue(key, value)
+            self.settings.sync()
             return self.result(False, "设置未能保存，请检查本地目录是否可写。")
         current = self.current()
         snapshot = json.dumps(current, ensure_ascii=False)

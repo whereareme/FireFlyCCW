@@ -1,5 +1,30 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const FIREFLY_THEME_META = {
+  classic: {title: "筑梦萤火", tag: "经典常服", desc: "匹诺康尼星夜与青金萤火微光", avatar: "assets/firefly_avatar.png", banner: "assets/themes/classic_card.png", brandSubtitle: "筑梦萤火", idleMessage: "微光常在", atmosphere: "「会找到的，属于我的梦…」", defaultBg: {dark: "#0b0f17", light: "#f9f7f2"}, defaultPalette: {dark: {accent: "#5ce5c2", code: "#f0b27a"}, light: {accent: "#148468", code: "#b84a27"}}, stickerCategory: "stickers"},
+  spring: {title: "春日手信", tag: "学院制服", desc: "樱风明信片、薄荷丝带与学院格纹", avatar: "assets/themes/spring_avatar.png", banner: "assets/themes/spring_card.png", brandSubtitle: "春日手信", idleMessage: "樱风寄信", atmosphere: "「把春天的风，折进这封寄给你的信里。」", defaultBg: {dark: "#12151b", light: "#f6faf4"}, defaultPalette: {dark: {accent: "#f2a2bc", code: "#7ce4ca"}, light: {accent: "#c8557c", code: "#1b8a6f"}}, stickerCategory: "stickers_jk"},
+  afterflare: {title: "流萤·末光", tag: "星砂虹翼", desc: "虹彩蝶翼、时光沙漏与极光星穹", avatar: "assets/themes/afterflare_avatar.png", banner: "assets/themes/afterflare_card.png", brandSubtitle: "流萤·末光", idleMessage: "星砂长明", atmosphere: "「纵使时光流尽，这一刻的微光也会为你停留。」", defaultBg: {dark: "#080d1a", light: "#f2f7fc"}, defaultPalette: {dark: {accent: "#6ee7f8", code: "#f6d27a"}, light: {accent: "#1977b8", code: "#b57d1f"}}, stickerCategory: "stickers_moguang"},
+  sam: {title: "萨姆", tag: "焦土铁骑", desc: "格拉默白钛装甲、焦土翠焰与战术 HUD", avatar: "assets/themes/sam_avatar.png", banner: "assets/themes/sam_card.png", brandSubtitle: "焦土铁骑", idleMessage: "铁骑待命", atmosphere: "「执行焦土作战——我将，点燃星海。」", defaultBg: {dark: "#090b0f", light: "#f1f4f8"}, defaultPalette: {dark: {accent: "#48f5b8", code: "#ff9c4a"}, light: {accent: "#0c8c69", code: "#c95b16"}}, stickerCategory: "stickers_sam"},
+};
+function normalizeFireflyTheme(value) { return Object.prototype.hasOwnProperty.call(FIREFLY_THEME_META, value) ? value : "classic"; }
+function currentFireflyTheme() { return normalizeFireflyTheme(document.documentElement.dataset.fireflyTheme || preferencesState?.firefly_theme); }
+function currentFireflyMeta() { return FIREFLY_THEME_META[currentFireflyTheme()]; }
+function applyFireflyTheme(themeId) {
+  const normalized = normalizeFireflyTheme(themeId);
+  const meta = FIREFLY_THEME_META[normalized];
+  document.documentElement.dataset.fireflyTheme = normalized;
+  document.querySelectorAll(".welcome-avatar, #messages .message-avatar").forEach(img => { img.src = meta.avatar; });
+  if ($("brand-subtitle")) $("brand-subtitle").textContent = meta.brandSubtitle;
+  document.querySelectorAll("[data-theme-choice]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.themeChoice === normalized)));
+  if (state) {
+    updateCompanionPresence(state);
+  } else if ((document.body.dataset.appMode || "chat") === "chat") {
+    if ($("welcome-atmosphere")) $("welcome-atmosphere").textContent = meta.atmosphere;
+    if ($("companion-message")) $("companion-message").textContent = meta.idleMessage;
+  }
+  window.dispatchEvent(new CustomEvent("firefly:theme-changed", {detail: {fireflyTheme: normalized}}));
+  return normalized;
+}
 const isProjectMode = mode => window.FireflyCode?.isProjectMode ? window.FireflyCode.isProjectMode(mode) : (mode === "writing" || mode === "code");
 const parseBridgePayload = (raw, fallback = null) => window.FireflyBridgeUtils
   ? window.FireflyBridgeUtils.parseBridgeJson(raw, fallback)
@@ -416,10 +441,10 @@ function updateCompanionPresence(next) {
   const texts = [
     [badge, code ? "伴码中" : writing ? "伴写中" : "陪伴中"],
     [message, compacting ? "整理记忆…" :
-      busy ? (code ? "推演代码中…" : writing ? "梳理文稿…" : "认真思索…") : code ? "星光伴码" : writing ? "暖灯候你" : "微光常在"],
+      busy ? (code ? "推演代码中…" : writing ? "梳理文稿…" : "认真思索…") : code ? "星光伴码" : writing ? "暖灯候你" : currentFireflyMeta().idleMessage],
     [$("greeting"), code ? window.FireflyCode.copy.greeting : novel ? "故事从哪里继续？" : writing ? "把想法，写成下一段。" : timeGreeting()],
     [$("subtitle"), code || writing ? projectHint : "从一个念头开始，流萤在这里。"],
-    [$("welcome-atmosphere"), code || writing ? (projectName ? `当前项目 · ${projectName}` : "可直接开始，也可以选择本地项目") : "「会找到的，属于我的梦…」"],
+    [$("welcome-atmosphere"), code || writing ? (projectName ? `当前项目 · ${projectName}` : "可直接开始，也可以选择本地项目") : currentFireflyMeta().atmosphere],
   ];
   for (const [element, text] of texts) {
     if (element.textContent !== text) element.textContent = text;
@@ -442,6 +467,7 @@ function syncCompanionClock() {
 }
 document.addEventListener("visibilitychange", syncCompanionClock);
 syncCompanionClock();
+applyFireflyTheme(document.documentElement.dataset.fireflyTheme || "classic");
 function assistantLabel(mode) {
   const project = isProjectMode(mode);
   const label = document.createElement("div");
@@ -453,7 +479,7 @@ function assistantLabel(mode) {
     avatar.append(document.querySelector(mode === "code" ? ".welcome-code-emblem svg" : ".welcome-emblem svg").cloneNode(true));
   } else {
     avatar.className = "message-avatar";
-    avatar.src = "assets/firefly_avatar.png";
+    avatar.src = currentFireflyMeta().avatar;
     avatar.alt = "";
     avatar.draggable = false;
   }
@@ -1943,6 +1969,7 @@ $("input").addEventListener("keydown", event => {
   }
 });
 $("collapse").onclick = () => {
+  closeFireflyThemePopover();
   document.body.classList.add("collapsed");
   document.querySelector(".sidebar").inert = true;
   $("expand").focus();
@@ -2054,6 +2081,7 @@ function applyPreferences(raw) {
     custom_accent: preferencesState.custom_accent,
     custom_code: preferencesState.custom_code,
     custom_bg: preferencesState.custom_bg,
+    firefly_theme: preferencesState.firefly_theme,
     font_size: preferencesState.font_size,
   });
   const themeChanged = snapshot !== appliedPreferencesSnapshot;
@@ -2061,6 +2089,7 @@ function applyPreferences(raw) {
   const theme = preferencesState.theme === "light" ? "light" : "dark";
   if (themeChanged) {
     document.documentElement.dataset.theme = theme;
+    applyFireflyTheme(preferencesState.firefly_theme);
     applyThemePalette(preferencesState);
     applyFontSize(preferencesState.font_size ?? 15);
   }
@@ -2185,12 +2214,12 @@ function applyPreferences(raw) {
     button.setAttribute("aria-pressed", String(button.dataset.colorPreset === colorPreset && !preferencesState.custom_accent && !preferencesState.custom_code));
   });
   for (const key of ["accent", "code"]) {
-    const value = preferencesState[`custom_${key}`] || palettePresets[colorPreset]?.[theme]?.[key] || palettePresets.firefly[theme][key];
+    const value = preferencesState[`custom_${key}`] || (colorPreset === "firefly" ? currentFireflyMeta().defaultPalette[theme][key] : palettePresets[colorPreset]?.[theme]?.[key]) || palettePresets.firefly[theme][key];
     if ($(`custom-${key}-color`)) $(`custom-${key}-color`).value = value;
     if ($(`custom-${key}-hex`)) $(`custom-${key}-hex`).textContent = value;
   }
   const bg = preferencesState.custom_bg || "";
-  if ($("custom-bg-color")) $("custom-bg-color").value = bg || (theme === "light" ? "#f9f7f2" : "#0b0f17");
+  if ($("custom-bg-color")) $("custom-bg-color").value = bg || (colorPreset === "firefly" ? currentFireflyMeta().defaultBg[theme] : (theme === "light" ? "#f9f7f2" : "#0b0f17"));
   if ($("custom-bg-hex")) $("custom-bg-hex").textContent = bg || "主题默认";
   if ($("clear-custom-bg")) $("clear-custom-bg").hidden = !bg;
   if ($("reset-theme-colors")) $("reset-theme-colors").hidden =
@@ -2728,6 +2757,7 @@ function focusSettingsTitle() {
   $("settings-title")?.focus({preventScroll: true});
 }
 function setSettingsPage(section) {
+  closeFireflyThemePopover();
   const titles = {general: "常规", models: "模型服务", search: "联网搜索", usage: "Token 统计", chat: "聊天模式", writing: "写作模式", code: "编程模式", avatar: "桌面角色", voice: "语音合成", storage: "数据与存储"};
   for (const [key, id] of Object.entries({general: "general-settings", models: "provider-home", search: "search-settings", usage: "usage-settings", chat: "chat-settings", writing: "writing-settings", code: "code-settings", avatar: "avatar-settings", voice: "voice-settings", storage: "storage-settings"})) {
     $(id).hidden = key !== section;
@@ -2784,8 +2814,67 @@ function selectSettingsSection(section) {
   }
 }
 if ($("theme-select")) $("theme-select").onchange = () => preferencesBridge.setValue("theme", $("theme-select").value, preferenceResult);
+function closeFireflyThemePopover() {
+  const popover = $("firefly-theme-popover");
+  const trigger = $("firefly-theme-trigger");
+  if (!popover) return;
+  popover.hidden = true;
+  trigger?.setAttribute("aria-expanded", "false");
+}
+function selectFireflyTheme(themeId) {
+  const normalized = applyFireflyTheme(themeId);
+  const next = {
+    ...preferencesState,
+    firefly_theme: normalized,
+    color_preset: "firefly",
+    custom_accent: "",
+    custom_code: "",
+  };
+  preferencesState = next;
+  applyThemePalette(next);
+  const theme = next.theme === "light" ? "light" : "dark";
+  for (const key of ["accent", "code"]) {
+    const value = FIREFLY_THEME_META[normalized].defaultPalette[theme][key];
+    if ($(`custom-${key}-color`)) $(`custom-${key}-color`).value = value;
+    if ($(`custom-${key}-hex`)) $(`custom-${key}-hex`).textContent = value;
+  }
+  if (!next.custom_bg && $("custom-bg-color")) {
+    $("custom-bg-color").value = FIREFLY_THEME_META[normalized].defaultBg[theme];
+  }
+  preferencesBridge?.setThemeColors?.(JSON.stringify({
+    firefly_theme: normalized,
+    color_preset: "firefly",
+    custom_accent: "",
+    custom_code: "",
+    custom_bg: next.custom_bg || "",
+  }), preferenceResult);
+  closeFireflyThemePopover();
+}
+document.querySelectorAll("[data-theme-choice]").forEach(button => {
+  button.onclick = () => selectFireflyTheme(button.dataset.themeChoice);
+});
+const fireflyThemeTrigger = $("firefly-theme-trigger");
+if (fireflyThemeTrigger) {
+  fireflyThemeTrigger.onclick = event => {
+    event.stopPropagation();
+    const popover = $("firefly-theme-popover");
+    if (!popover) return;
+    popover.hidden = !popover.hidden;
+    fireflyThemeTrigger.setAttribute("aria-expanded", String(!popover.hidden));
+  };
+  document.addEventListener("pointerdown", event => {
+    const popover = $("firefly-theme-popover");
+    if (popover && !popover.hidden && !popover.contains(event.target) && !fireflyThemeTrigger.contains(event.target)) {
+      closeFireflyThemePopover();
+    }
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeFireflyThemePopover();
+  });
+}
 function saveThemeColors(prefs) {
   preferencesBridge?.setThemeColors(JSON.stringify({
+    firefly_theme: prefs.firefly_theme || currentFireflyTheme(),
     color_preset: prefs.color_preset || "firefly",
     custom_accent: prefs.custom_accent || "",
     custom_code: prefs.custom_code || "",

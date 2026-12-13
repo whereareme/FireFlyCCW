@@ -1,11 +1,12 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-firefly-theme="classic">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' qrc:; script-src 'self' qrc:; style-src 'self'; img-src 'self' data:; connect-src 'none'">
   <title>FireFlyCCW</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="themes.css">
   <link rel="stylesheet" href="ui-widgets.css">
   <link rel="stylesheet" href="review.css">
   <link rel="stylesheet" href="memory.css">
@@ -44,14 +45,18 @@
   <script defer src="app.js"></script>
 </head>
 <body data-app-mode="chat">
+  <div class="welcome-stage-art" aria-hidden="true"></div>
   <aside class="sidebar">
     <header class="brand">
       <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4Z"/><path class="brand-wing" d="M8 8 5 5m11 3 3-3"/></svg>
+        <svg class="brand-glyph brand-glyph-classic" viewBox="0 0 24 24"><path d="m12 3 2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4Z"/><path class="brand-wing" d="M8 8 5 5m11 3 3-3"/></svg>
+        <svg class="brand-glyph brand-glyph-spring" viewBox="0 0 24 24"><path d="M12 7c-3.3-3.4-7.8-.4-5.4 3.1C8.8 13.3 12 15 12 15s3.2-1.7 5.4-4.9C19.8 6.6 15.3 3.6 12 7Z"/><path d="M4 14.5h16v5H4zM8 14.5v5m8-5v5M9 5.5c.7 1.2 1.7 1.8 3 1.8s2.3-.6 3-1.8"/></svg>
+        <svg class="brand-glyph brand-glyph-afterflare" viewBox="0 0 24 24"><path d="M8 4h8l-3 7 3 9H8l3-9-3-7Z"/><path d="m18.5 4 .8 1.8L21 6.5l-1.7.7-.8 1.8-.8-1.8-1.7-.7 1.7-.7.8-1.8ZM5 17l.7 1.5L7 19l-1.3.5L5 21l-.7-1.5L3 19l1.3-.5L5 17Z"/></svg>
+        <svg class="brand-glyph brand-glyph-sam" viewBox="0 0 24 24"><path d="M3 6 8 9l4-4 4 4 5-3-2 12-7-4-7 4L3 6Z"/><path d="M8 12h8M10 14h4"/></svg>
       </div>
       <div class="brand-copy">
         <div class="brand-name">FireFly<span>CCW</span></div>
-        <div class="brand-subtitle">流萤陪伴</div>
+        <div id="brand-subtitle" class="brand-subtitle">筑梦萤火</div>
       </div>
       <button id="collapse" class="icon-button" title="收起侧栏" aria-label="收起侧栏">
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
@@ -88,6 +93,11 @@
         <svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.7"/><circle cx="15" cy="17" r="2.7"/></svg>
         <span>设置</span>
       </button>
+      <div class="theme-switcher-wrap">
+        <button id="firefly-theme-trigger" class="icon-button" type="button" title="切换流萤形态主题" aria-label="切换流萤形态主题" aria-haspopup="dialog" aria-expanded="false" aria-controls="firefly-theme-popover">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5c-2.6-3-7.2-.8-5.8 2.6C7 10.7 12 13 12 13s5-2.3 5.8-5.4C19.2 4.2 14.6 2 12 5Z"/><path d="M12 13c-2.8 1.5-5 3.2-5 5.2 0 1.7 1.5 2.8 3.4 2.8 1.2 0 1.6-.8 1.6-2.1 0 1.3.4 2.1 1.6 2.1 1.9 0 3.4-1.1 3.4-2.8 0-2-2.2-3.7-5-5.2Z"/><path d="m19 3 .6 1.4L21 5l-1.4.6L19 7l-.6-1.4L17 5l1.4-.6L19 3Z"/></svg>
+        </button>
+      </div>
       <button id="theme-toggle" class="icon-button theme-toggle" type="button" title="切换浅色主题" aria-label="切换主题">
         <svg class="icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg>
         <svg class="icon-moon" viewBox="0 0 24 24"><path d="M20.2 14.6A8.5 8.5 0 0 1 9.4 3.8a8.5 8.5 0 1 0 10.8 10.8Z"/></svg>
@@ -901,6 +911,15 @@
         <div><label for="theme-select">界面主题</label><p>在星穹暗夜与晨光青瓷之间即时切换。</p></div>
         <select id="theme-select"><option value="dark">星穹暗夜（深色）</option><option value="light">晨光青瓷（浅色）</option></select>
       </div>
+      <section id="firefly-theme-section" class="theme-palette-card" aria-labelledby="firefly-theme-title">
+        <div class="theme-palette-heading"><div><h3 id="firefly-theme-title">流萤形态主题</h3><p>切换四种专属流萤视觉形态（含立绘、头像、材质与粒子动效），支持深浅双模式。</p></div></div>
+        <div class="firefly-theme-grid">
+          <button type="button" class="firefly-theme-card" data-theme-choice="classic" aria-pressed="true"><div class="firefly-theme-card-media"><img class="firefly-theme-card-banner" src="assets/themes/classic_card.png" alt="" draggable="false"><img class="firefly-theme-card-avatar" src="assets/firefly_avatar.png" alt="" draggable="false"><span class="firefly-theme-card-active-badge">当前</span></div><div class="firefly-theme-card-body"><div class="firefly-theme-card-title"><span>筑梦萤火</span><span class="firefly-theme-card-tag">经典常服</span></div><p class="firefly-theme-card-description">匹诺康尼星夜与青金萤火微光</p><div class="firefly-theme-card-swatches" aria-hidden="true"><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i></div></div></button>
+          <button type="button" class="firefly-theme-card" data-theme-choice="spring" aria-pressed="false"><div class="firefly-theme-card-media"><img class="firefly-theme-card-banner" src="assets/themes/spring_card.png" alt="" draggable="false"><img class="firefly-theme-card-avatar" src="assets/themes/spring_avatar.png" alt="" draggable="false"><span class="firefly-theme-card-active-badge">当前</span></div><div class="firefly-theme-card-body"><div class="firefly-theme-card-title"><span>春日手信</span><span class="firefly-theme-card-tag">学院制服</span></div><p class="firefly-theme-card-description">樱风明信片、薄荷丝带与学院格纹</p><div class="firefly-theme-card-swatches" aria-hidden="true"><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i></div></div></button>
+          <button type="button" class="firefly-theme-card" data-theme-choice="afterflare" aria-pressed="false"><div class="firefly-theme-card-media"><img class="firefly-theme-card-banner" src="assets/themes/afterflare_card.png" alt="" draggable="false"><img class="firefly-theme-card-avatar" src="assets/themes/afterflare_avatar.png" alt="" draggable="false"><span class="firefly-theme-card-active-badge">当前</span></div><div class="firefly-theme-card-body"><div class="firefly-theme-card-title"><span>流萤·末光</span><span class="firefly-theme-card-tag">星砂虹翼</span></div><p class="firefly-theme-card-description">虹彩蝶翼、时光沙漏与极光星穹</p><div class="firefly-theme-card-swatches" aria-hidden="true"><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i></div></div></button>
+          <button type="button" class="firefly-theme-card" data-theme-choice="sam" aria-pressed="false"><div class="firefly-theme-card-media"><img class="firefly-theme-card-banner" src="assets/themes/sam_card.png" alt="" draggable="false"><img class="firefly-theme-card-avatar" src="assets/themes/sam_avatar.png" alt="" draggable="false"><span class="firefly-theme-card-active-badge">当前</span></div><div class="firefly-theme-card-body"><div class="firefly-theme-card-title"><span>萨姆</span><span class="firefly-theme-card-tag">焦土铁骑</span></div><p class="firefly-theme-card-description">格拉默白钛装甲、焦土翠焰与战术 HUD</p><div class="firefly-theme-card-swatches" aria-hidden="true"><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i><i class="firefly-theme-swatch"></i></div></div></button>
+        </div>
+      </section>
       <section id="theme-palette-section" class="theme-palette-card" aria-labelledby="theme-palette-title">
         <div class="theme-palette-heading">
           <div><h3 id="theme-palette-title">主题自由配色</h3><p>选择一套预设，或用取色器微调界面。</p></div>
@@ -2310,5 +2329,12 @@
       <figcaption class="md-figure-caption"></figcaption>
     </figure>
   </dialog>
+  <div id="firefly-theme-popover" role="dialog" aria-label="切换流萤形态主题" hidden>
+    <div class="theme-popover-head"><span>流萤形态主题</span></div>
+    <button type="button" class="theme-popover-item" data-theme-choice="classic" aria-pressed="true"><img class="theme-popover-avatar" src="assets/firefly_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">筑梦萤火</span><span class="theme-popover-tagline">经典常服</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
+    <button type="button" class="theme-popover-item" data-theme-choice="spring" aria-pressed="false"><img class="theme-popover-avatar" src="assets/themes/spring_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">春日手信</span><span class="theme-popover-tagline">学院制服</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
+    <button type="button" class="theme-popover-item" data-theme-choice="afterflare" aria-pressed="false"><img class="theme-popover-avatar" src="assets/themes/afterflare_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">流萤·末光</span><span class="theme-popover-tagline">星砂虹翼</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
+    <button type="button" class="theme-popover-item" data-theme-choice="sam" aria-pressed="false"><img class="theme-popover-avatar" src="assets/themes/sam_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">萨姆</span><span class="theme-popover-tagline">焦土铁骑</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
+  </div>
 </body>
 </html>

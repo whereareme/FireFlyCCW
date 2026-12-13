@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_ROOT = REPO_ROOT / "src" / "fireflyccw" / "conversation" / "web"
+
+THEMES = ("classic", "spring", "afterflare", "sam")
+ASSETS = ("classic_card.png", "spring_card.png", "spring_avatar.png", "afterflare_card.png", "afterflare_avatar.png", "sam_card.png", "sam_avatar.png")
+STAGE_ASSETS = tuple(
+    f"{theme}_bg_{mode}.png"
+    for theme in THEMES
+    for mode in ("dark", "light")
+)
+
+
+def test_theme_assets_are_non_empty_pngs():
+    root = WEB_ROOT / "assets" / "themes"
+    for name in ASSETS:
+        data = (root / name).read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert len(data) > 0
+
+
+def test_stage_background_assets_are_2k_pngs():
+    root = WEB_ROOT / "assets" / "themes"
+    for name in STAGE_ASSETS:
+        data = (root / name).read_bytes()
+        assert data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert len(data) >= 24
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        assert width >= 1920
+        assert height >= 1000
+
+
+def test_index_has_theme_gallery_switcher_and_csp_safe_markup():
+    html = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
+    assert '<html lang="zh-CN" data-theme="dark" data-firefly-theme="classic">' in html
+    assert html.index('href="style.css"') < html.index('href="themes.css"') < html.index('href="code.css"')
+    assert 'id="brand-subtitle"' in html
+    assert 'class="welcome-stage-art"' in html
+    assert html.index('class="welcome-stage-art"') < html.index('<aside class="sidebar">')
+    assert 'id="firefly-theme-popover"' in html
+    sidebar_end = html.index('</aside>')
+    popover_pos = html.index('id="firefly-theme-popover"')
+    assert popover_pos > sidebar_end
+    assert not re.search(r'<(?:[^>]+\s)?style\s*=', html, flags=re.I)
+    for theme in THEMES:
+        assert html.count(f'data-theme-choice="{theme}"') == 2
+    assert html.count('class="firefly-theme-card"') == 4
+    assert html.count('class="theme-popover-item"') == 4
+    for element_id in ("reset-theme-colors", "custom-accent-color", "custom-code-color", "custom-bg-color", "clear-custom-bg", "theme-preview"):
+        assert f'id="{element_id}"' in html
+
+
+def test_themes_css_defines_all_four_modes_without_external_urls():
+    css = (WEB_ROOT / "themes.css").read_text(encoding="utf-8")
+    assert not re.search(r"https?://", css)
+    for theme in THEMES:
+        assert f'data-firefly-theme="{theme}"' in css
+    assert 'html[data-theme="dark"]' in css and 'html[data-theme="light"]' in css
+
+
+def test_themes_css_uses_all_stage_assets_and_styles_active_chat_globally():
+    css = (WEB_ROOT / "themes.css").read_text(encoding="utf-8")
+    for name in STAGE_ASSETS:
+        assert name in css
+    assert ".welcome-stage-art::after" in css
+    assert "position: fixed;" in css
+    assert ":has(> main:not(.empty)) > .welcome-stage-art" in css
+    assert "backdrop-filter: blur(" in css
+    assert "1px dashed" not in css
+    for selector in (
+        ".turn-nav-dot",
+        ".thinking-card",
+        ".voice-play-btn",
+        "#emoji-popover",
+        "#settings-dialog",
+        ".history-item.active",
+        ".message-author-name::after",
+    ):
+        assert selector in css
+
+
+def test_theme_controller_and_sticker_sync_contract():
+    app = (WEB_ROOT / "app.js").read_text(encoding="utf-8")
+    emoji = (WEB_ROOT / "emoji-picker.js").read_text(encoding="utf-8")
+    assert "FIREFLY_THEME_META" in app
+    assert "normalizeFireflyTheme" in app and "currentFireflyMeta" in app
+    assert "applyFireflyTheme" in app and "firefly:theme-changed" in app
+    assert "#messages .message-avatar" in app
+    assert "firefly_theme: preferencesState.firefly_theme" in app
+    assert "THEME_STICKER_CATEGORY" in emoji
+    assert 'spring: "stickers_jk"' in emoji
+    assert 'afterflare: "stickers_moguang"' in emoji
+    assert 'sam: "stickers_sam"' in emoji
+    assert 'window.addEventListener("firefly:theme-changed"' in emoji
+    assert "syncThemeStickerCategory" in emoji
+    assert "????" not in (WEB_ROOT / "index.html").read_text(encoding="utf-8")
+
+
+def test_all_wave_two_javascript_files_parse():
+    for name in ("ambient-effects.js", "avatar-particles.js", "emoji-picker.js", "app.js"):
+        result = subprocess.run(["node", "--check", str(WEB_ROOT / name)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr

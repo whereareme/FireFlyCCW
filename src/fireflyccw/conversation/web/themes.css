@@ -1,0 +1,1246 @@
+/*
+ * FireFlyCCW character themes
+ *
+ * This file is intentionally layered after the base shell styles. Theme
+ * tokens live on html so the existing body[data-app-mode] accent overrides
+ * remain the final word for Writing and Code mode.
+ */
+
+/* -------------------------------------------------------------------------- */
+/* Theme tokens                                                               */
+/* -------------------------------------------------------------------------- */
+
+:root,
+html[data-firefly-theme="classic"],
+html:not([data-firefly-theme]) {
+  --radius-control: 11px;
+  --radius-card: 13px;
+  --radius-bubble: 17px;
+  --theme-ribbon: linear-gradient(90deg, transparent, var(--accent-ring), var(--gold-ring), var(--dream-edge), transparent);
+  --welcome-art: url("assets/themes/classic_card.png");
+  --welcome-art-opacity-dark: 0.14;
+  --welcome-art-opacity-light: 0.11;
+  --theme-surface-sheen: linear-gradient(135deg, var(--accent-soft), transparent 72%);
+  --theme-card-inset: inset 0 1px 0 var(--highlight-top), inset 0 0 0 1px var(--line);
+}
+
+html[data-theme="dark"][data-firefly-theme="classic"] {
+  --welcome-art-opacity-dark: 0.11;
+  --welcome-art-opacity-light: 0.09;
+  --bg: #0b0f17;
+  --bg-elevated: #101622;
+  --surface: #161f2e;
+  --surface-subtle: #121a27;
+  --surface-hover: #1d283a;
+  --ink: #f1f5f4;
+  --ink-secondary: #b7c4ce;
+  --muted: #92a29f;
+  --line: rgba(226, 240, 248, 0.08);
+  --line-strong: rgba(226, 240, 248, 0.15);
+  --accent: #5ce5c2;
+  --accent-hover: #80f3d5;
+  --accent-ink: #071c16;
+  --accent-soft: rgba(92, 229, 194, 0.13);
+  --accent-ring: rgba(92, 229, 194, 0.36);
+  --chat-accent: #5ce5c2;
+  --chat-accent-hover: #80f3d5;
+  --chat-accent-ink: #071c16;
+  --chat-accent-soft: rgba(92, 229, 194, 0.13);
+  --chat-accent-ring: rgba(92, 229, 194, 0.36);
+  --code-inline-ink: #f0b27a;
+  --code-inline-bg: rgba(240, 178, 122, 0.11);
+  --code-inline-border: rgba(240, 178, 122, 0.24);
+  --gold: #f0c474;
+  --gold-soft: rgba(240, 196, 116, 0.14);
+  --gold-ring: rgba(240, 196, 116, 0.36);
+  --iris-glow: rgba(154, 167, 239, 0.10);
+  --dream-rose: rgba(226, 152, 194, 0.08);
+  --dream-edge: rgba(216, 155, 196, 0.24);
+  --user-bubble: #182a2c;
+  --user-sheen: var(--iris-glow);
+  --user-border: rgba(92, 229, 194, 0.18);
+  --glow-chat: radial-gradient(ellipse at 38% 0%, rgba(92, 229, 194, 0.15), transparent 52%),
+    radial-gradient(ellipse at 92% 18%, var(--iris-glow), transparent 48%),
+    radial-gradient(ellipse at 64% 86%, var(--dream-rose), transparent 58%);
+}
+
+html[data-theme="light"][data-firefly-theme="classic"] {
+  --welcome-art-opacity-dark: 0.11;
+  --welcome-art-opacity-light: 0.09;
+  --bg: #f9f7f2;
+  --bg-elevated: #f2eee6;
+  --surface: #ffffff;
+  --surface-subtle: #f6f2ea;
+  --surface-hover: #ebe6db;
+  --ink: #171d1b;
+  --ink-secondary: #414d49;
+  --muted: #68756d;
+  --line: rgba(23, 29, 27, 0.075);
+  --line-strong: rgba(23, 29, 27, 0.14);
+  --accent: #148468;
+  --accent-hover: #0d6850;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(20, 132, 104, 0.10);
+  --accent-ring: rgba(20, 132, 104, 0.28);
+  --chat-accent: #148468;
+  --chat-accent-hover: #0d6850;
+  --chat-accent-ink: #ffffff;
+  --chat-accent-soft: rgba(20, 132, 104, 0.10);
+  --chat-accent-ring: rgba(20, 132, 104, 0.28);
+  --code-inline-ink: #b84a27;
+  --code-inline-bg: rgba(184, 74, 39, 0.08);
+  --code-inline-border: rgba(184, 74, 39, 0.20);
+  --gold: #b57922;
+  --gold-soft: rgba(181, 121, 34, 0.11);
+  --gold-ring: rgba(181, 121, 34, 0.28);
+  --iris-glow: rgba(142, 160, 224, 0.08);
+  --dream-rose: rgba(216, 152, 186, 0.09);
+  --dream-edge: rgba(165, 111, 143, 0.19);
+  --user-bubble: #edf4ef;
+  --user-border: rgba(20, 132, 104, 0.16);
+  --glow-chat: radial-gradient(ellipse at 38% 0%, rgba(20, 132, 104, 0.10), transparent 52%),
+    radial-gradient(ellipse at 92% 18%, var(--iris-glow), transparent 48%),
+    radial-gradient(ellipse at 64% 86%, var(--dream-rose), transparent 58%);
+}
+
+html[data-firefly-theme="spring"] {
+  --radius-control: 12px;
+  --radius-card: 14px;
+  --radius-bubble: 14px;
+  --theme-ribbon: linear-gradient(90deg, #f2a2bc, #80d7c1 50%, #e5df74);
+  --welcome-art: url("assets/themes/spring_card.png");
+  --theme-card-inset: inset 0 0 0 1px rgba(229, 223, 116, 0.12), inset 0 1px 0 var(--highlight-top);
+}
+
+html[data-theme="dark"][data-firefly-theme="spring"] {
+  --bg: #12151b;
+  --bg-elevated: #181d24;
+  --surface: #1f252e;
+  --surface-subtle: #1a2028;
+  --surface-hover: #28303b;
+  --surface-active: rgba(242, 162, 188, 0.14);
+  --glass: rgba(24, 29, 36, 0.84);
+  --ink: #f5f1ee;
+  --ink-secondary: #c7c5c4;
+  --muted: #9ca3a1;
+  --line: rgba(238, 232, 225, 0.10);
+  --line-strong: rgba(238, 232, 225, 0.18);
+  --accent: #f2a2bc;
+  --accent-hover: #f8bed0;
+  --accent-ink: #271019;
+  --accent-soft: rgba(242, 162, 188, 0.14);
+  --accent-ring: rgba(242, 162, 188, 0.36);
+  --chat-accent: #f2a2bc;
+  --chat-accent-hover: #f8bed0;
+  --chat-accent-ink: #271019;
+  --chat-accent-soft: rgba(242, 162, 188, 0.14);
+  --chat-accent-ring: rgba(242, 162, 188, 0.36);
+  --code-inline-ink: #7ce4ca;
+  --code-inline-bg: rgba(124, 228, 202, 0.12);
+  --code-inline-border: rgba(124, 228, 202, 0.28);
+  --gold: #e5df74;
+  --gold-soft: rgba(229, 223, 116, 0.14);
+  --gold-ring: rgba(229, 223, 116, 0.34);
+  --iris-glow: rgba(181, 168, 226, 0.10);
+  --dream-rose: rgba(242, 162, 188, 0.08);
+  --dream-edge: rgba(242, 162, 188, 0.24);
+  --user-bubble: #28222c;
+  --user-sheen: rgba(229, 223, 116, 0.08);
+  --user-border: rgba(242, 162, 188, 0.24);
+  --glow-chat: radial-gradient(ellipse at 34% 0%, rgba(242, 162, 188, 0.15), transparent 53%),
+    radial-gradient(ellipse at 87% 20%, rgba(124, 228, 202, 0.12), transparent 47%),
+    radial-gradient(ellipse at 58% 90%, rgba(229, 223, 116, 0.10), transparent 58%);
+}
+
+html[data-theme="light"][data-firefly-theme="spring"] {
+  --bg: #f6faf4;
+  --bg-elevated: #edf4ea;
+  --surface: #fffdf9;
+  --surface-subtle: #f2f7ef;
+  --surface-hover: #e5eee2;
+  --surface-active: rgba(200, 85, 124, 0.10);
+  --glass: rgba(246, 250, 244, 0.88);
+  --ink: #20262a;
+  --ink-secondary: #465157;
+  --muted: #6e7b79;
+  --line: rgba(32, 38, 42, 0.09);
+  --line-strong: rgba(32, 38, 42, 0.17);
+  --accent: #c8557c;
+  --accent-hover: #a83e63;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(200, 85, 124, 0.10);
+  --accent-ring: rgba(200, 85, 124, 0.28);
+  --chat-accent: #c8557c;
+  --chat-accent-hover: #a83e63;
+  --chat-accent-ink: #ffffff;
+  --chat-accent-soft: rgba(200, 85, 124, 0.10);
+  --chat-accent-ring: rgba(200, 85, 124, 0.28);
+  --code-inline-ink: #1b8a6f;
+  --code-inline-bg: rgba(27, 138, 111, 0.09);
+  --code-inline-border: rgba(27, 138, 111, 0.22);
+  --gold: #b89824;
+  --gold-soft: rgba(184, 152, 36, 0.11);
+  --gold-ring: rgba(184, 152, 36, 0.28);
+  --iris-glow: rgba(113, 157, 172, 0.08);
+  --dream-rose: rgba(200, 85, 124, 0.08);
+  --dream-edge: rgba(200, 85, 124, 0.20);
+  --user-bubble: #faeff3;
+  --user-sheen: rgba(124, 228, 202, 0.06);
+  --user-border: rgba(200, 85, 124, 0.18);
+  --glow-chat: radial-gradient(ellipse at 34% 0%, rgba(200, 85, 124, 0.10), transparent 53%),
+    radial-gradient(ellipse at 87% 20%, rgba(124, 228, 202, 0.10), transparent 47%),
+    radial-gradient(ellipse at 58% 90%, rgba(184, 152, 36, 0.08), transparent 58%);
+}
+
+html[data-firefly-theme="afterflare"] {
+  --radius-control: 12px;
+  --radius-card: 15px;
+  --radius-bubble: 16px;
+  --theme-ribbon: linear-gradient(90deg, #6ee7f8, #b89eff 45%, #f6d27a 72%, #1977b8);
+  --welcome-art: url("assets/themes/afterflare_card.png");
+  --theme-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px var(--line);
+}
+
+html[data-theme="dark"][data-firefly-theme="afterflare"] {
+  --bg: #080d1a;
+  --bg-elevated: #0e162a;
+  --surface: #14203b;
+  --surface-subtle: #101a31;
+  --surface-hover: #1b2b4d;
+  --surface-active: rgba(110, 231, 248, 0.14);
+  --glass: rgba(14, 22, 42, 0.82);
+  --ink: #edf7ff;
+  --ink-secondary: #b8c9dc;
+  --muted: #8196b2;
+  --line: rgba(215, 235, 255, 0.10);
+  --line-strong: rgba(215, 235, 255, 0.19);
+  --accent: #6ee7f8;
+  --accent-hover: #9bf1fc;
+  --accent-ink: #051c24;
+  --accent-soft: rgba(110, 231, 248, 0.14);
+  --accent-ring: rgba(110, 231, 248, 0.38);
+  --chat-accent: #6ee7f8;
+  --chat-accent-hover: #9bf1fc;
+  --chat-accent-ink: #051c24;
+  --chat-accent-soft: rgba(110, 231, 248, 0.14);
+  --chat-accent-ring: rgba(110, 231, 248, 0.38);
+  --code-inline-ink: #f6d27a;
+  --code-inline-bg: rgba(246, 210, 122, 0.12);
+  --code-inline-border: rgba(246, 210, 122, 0.28);
+  --gold: #f6d27a;
+  --gold-soft: rgba(246, 210, 122, 0.14);
+  --gold-ring: rgba(246, 210, 122, 0.36);
+  --iris-glow: rgba(184, 158, 255, 0.14);
+  --dream-rose: rgba(218, 150, 255, 0.08);
+  --dream-edge: rgba(184, 158, 255, 0.28);
+  --user-bubble: #13253e;
+  --user-sheen: var(--iris-glow);
+  --user-border: rgba(110, 231, 248, 0.22);
+  --glow-chat: radial-gradient(ellipse at 30% 0%, rgba(110, 231, 248, 0.16), transparent 50%),
+    radial-gradient(ellipse at 67% 16%, rgba(184, 158, 255, 0.16), transparent 46%),
+    radial-gradient(ellipse at 94% 84%, rgba(246, 210, 122, 0.11), transparent 48%);
+}
+
+html[data-theme="light"][data-firefly-theme="afterflare"] {
+  --bg: #f2f7fc;
+  --bg-elevated: #e7f0f9;
+  --surface: #ffffff;
+  --surface-subtle: #edf4fb;
+  --surface-hover: #dfeaf6;
+  --surface-active: rgba(25, 119, 184, 0.10);
+  --glass: rgba(242, 247, 252, 0.86);
+  --ink: #132033;
+  --ink-secondary: #3b4f6b;
+  --muted: #657994;
+  --line: rgba(19, 32, 51, 0.09);
+  --line-strong: rgba(19, 32, 51, 0.17);
+  --accent: #1977b8;
+  --accent-hover: #125d94;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(25, 119, 184, 0.10);
+  --accent-ring: rgba(25, 119, 184, 0.28);
+  --chat-accent: #1977b8;
+  --chat-accent-hover: #125d94;
+  --chat-accent-ink: #ffffff;
+  --chat-accent-soft: rgba(25, 119, 184, 0.10);
+  --chat-accent-ring: rgba(25, 119, 184, 0.28);
+  --code-inline-ink: #b57d1f;
+  --code-inline-bg: rgba(181, 125, 31, 0.09);
+  --code-inline-border: rgba(181, 125, 31, 0.22);
+  --gold: #be8826;
+  --gold-soft: rgba(190, 136, 38, 0.11);
+  --gold-ring: rgba(190, 136, 38, 0.28);
+  --iris-glow: rgba(137, 142, 225, 0.10);
+  --dream-rose: rgba(179, 139, 221, 0.08);
+  --dream-edge: rgba(137, 142, 225, 0.22);
+  --user-bubble: #e7f3fb;
+  --user-sheen: rgba(184, 158, 255, 0.07);
+  --user-border: rgba(25, 119, 184, 0.17);
+  --glow-chat: radial-gradient(ellipse at 30% 0%, rgba(25, 119, 184, 0.10), transparent 50%),
+    radial-gradient(ellipse at 67% 16%, rgba(184, 158, 255, 0.11), transparent 46%),
+    radial-gradient(ellipse at 94% 84%, rgba(190, 136, 38, 0.08), transparent 48%);
+}
+
+html[data-firefly-theme="sam"] {
+  --radius-control: 12px;
+  --radius-card: 11px;
+  --radius-bubble: 10px;
+  --theme-ribbon: linear-gradient(90deg, transparent, #48f5b8 38%, #ff9c4a 78%, transparent);
+  --welcome-art: url("assets/themes/sam_card.png");
+  --theme-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 0 0 1px var(--line);
+}
+
+html[data-theme="dark"][data-firefly-theme="sam"] {
+  --bg: #090b0f;
+  --bg-elevated: #10141c;
+  --surface: #161c26;
+  --surface-subtle: #121720;
+  --surface-hover: #1e2634;
+  --surface-active: rgba(72, 245, 184, 0.14);
+  --glass: rgba(16, 20, 28, 0.86);
+  --ink: #edf3f7;
+  --ink-secondary: #b4c2ce;
+  --muted: #82909d;
+  --line: rgba(223, 236, 245, 0.10);
+  --line-strong: rgba(223, 236, 245, 0.18);
+  --accent: #48f5b8;
+  --accent-hover: #7affcf;
+  --accent-ink: #041d14;
+  --accent-soft: rgba(72, 245, 184, 0.14);
+  --accent-ring: rgba(72, 245, 184, 0.42);
+  --chat-accent: #48f5b8;
+  --chat-accent-hover: #7affcf;
+  --chat-accent-ink: #041d14;
+  --chat-accent-soft: rgba(72, 245, 184, 0.14);
+  --chat-accent-ring: rgba(72, 245, 184, 0.42);
+  --code-inline-ink: #ff9c4a;
+  --code-inline-bg: rgba(255, 156, 74, 0.12);
+  --code-inline-border: rgba(255, 156, 74, 0.30);
+  --gold: #ff9c4a;
+  --gold-soft: rgba(255, 156, 74, 0.14);
+  --gold-ring: rgba(255, 156, 74, 0.38);
+  --iris-glow: rgba(126, 169, 192, 0.10);
+  --dream-rose: rgba(255, 156, 74, 0.07);
+  --dream-edge: rgba(255, 156, 74, 0.26);
+  --user-bubble: #132524;
+  --user-sheen: rgba(255, 156, 74, 0.08);
+  --user-border: rgba(72, 245, 184, 0.25);
+  --glow-chat: radial-gradient(ellipse at 50% 0%, rgba(72, 245, 184, 0.17), transparent 54%),
+    radial-gradient(ellipse at 96% 74%, rgba(255, 156, 74, 0.11), transparent 43%),
+    radial-gradient(ellipse at 7% 86%, rgba(72, 245, 184, 0.06), transparent 48%);
+}
+
+html[data-theme="light"][data-firefly-theme="sam"] {
+  --bg: #f1f4f8;
+  --bg-elevated: #e6ebf1;
+  --surface: #fafcfe;
+  --surface-subtle: #ecf0f5;
+  --surface-hover: #dde4ec;
+  --surface-active: rgba(12, 140, 105, 0.11);
+  --glass: rgba(241, 244, 248, 0.88);
+  --ink: #151c24;
+  --ink-secondary: #3e4c5a;
+  --muted: #667584;
+  --line: rgba(21, 28, 36, 0.09);
+  --line-strong: rgba(21, 28, 36, 0.17);
+  --accent: #0c8c69;
+  --accent-hover: #086e52;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(12, 140, 105, 0.11);
+  --accent-ring: rgba(12, 140, 105, 0.32);
+  --chat-accent: #0c8c69;
+  --chat-accent-hover: #086e52;
+  --chat-accent-ink: #ffffff;
+  --chat-accent-soft: rgba(12, 140, 105, 0.11);
+  --chat-accent-ring: rgba(12, 140, 105, 0.32);
+  --code-inline-ink: #c95b16;
+  --code-inline-bg: rgba(201, 91, 22, 0.09);
+  --code-inline-border: rgba(201, 91, 22, 0.23);
+  --gold: #b88428;
+  --gold-soft: rgba(184, 132, 40, 0.11);
+  --gold-ring: rgba(184, 132, 40, 0.28);
+  --iris-glow: rgba(126, 159, 179, 0.08);
+  --dream-rose: rgba(201, 91, 22, 0.06);
+  --dream-edge: rgba(201, 91, 22, 0.20);
+  --user-bubble: #e5f3ee;
+  --user-sheen: rgba(201, 91, 22, 0.06);
+  --user-border: rgba(12, 140, 105, 0.18);
+  --glow-chat: radial-gradient(ellipse at 50% 0%, rgba(12, 140, 105, 0.10), transparent 54%),
+    radial-gradient(ellipse at 96% 74%, rgba(201, 91, 22, 0.08), transparent 43%),
+    radial-gradient(ellipse at 7% 86%, rgba(12, 140, 105, 0.05), transparent 48%);
+}
+
+/* Full-stage art is selected independently for every color-mode/theme pair. */
+html[data-theme="dark"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_dark.png"); }
+html[data-theme="light"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_light.png"); }
+html[data-theme="dark"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_dark.png"); }
+html[data-theme="light"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_light.png"); }
+html[data-theme="dark"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_dark.png"); }
+html[data-theme="light"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_light.png"); }
+html[data-theme="dark"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_dark.png"); }
+html[data-theme="light"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_light.png"); }
+
+/* -------------------------------------------------------------------------- */
+/* Shared shell materiality                                                   */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme] body,
+html[data-firefly-theme] main,
+html[data-firefly-theme] .sidebar,
+html[data-firefly-theme] .topbar,
+html[data-firefly-theme] #composer,
+html[data-firefly-theme] .message.user,
+html[data-firefly-theme] .message.assistant .message-bubble,
+html[data-firefly-theme] .history-item,
+html[data-firefly-theme] .new-button {
+  transition-property: background-color, background-image, border-color, box-shadow, color, transform;
+  transition-duration: var(--dur-mid);
+  transition-timing-function: var(--ease);
+}
+
+html[data-firefly-theme] .sidebar {
+  border-right-color: var(--line);
+  background-image: linear-gradient(180deg, var(--accent-soft), transparent 180px);
+}
+
+html[data-firefly-theme] .topbar {
+  background: linear-gradient(180deg, var(--highlight-top), transparent 55%), var(--surface);
+}
+
+html[data-firefly-theme] .topbar::after,
+html[data-firefly-theme] #composer::after {
+  background: var(--theme-ribbon);
+}
+
+html[data-firefly-theme] body[data-app-mode="writing"] .topbar::after,
+html[data-firefly-theme] body[data-app-mode="writing"] #composer::after {
+  background: linear-gradient(90deg, transparent, var(--gold-ring), var(--gold-soft), var(--dream-edge), transparent);
+}
+
+html[data-firefly-theme] body[data-app-mode="code"] .topbar::after,
+html[data-firefly-theme] body[data-app-mode="code"] #composer::after {
+  background: linear-gradient(90deg, transparent, var(--code-ring), var(--iris-glow), transparent);
+}
+
+html[data-firefly-theme] .brand-mark {
+  border-radius: var(--radius-control);
+  background: linear-gradient(135deg, var(--accent-soft), var(--gold-soft)), var(--surface);
+  border-color: var(--accent-ring);
+  box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 18px var(--accent-soft);
+}
+
+html[data-firefly-theme] .new-button,
+html[data-firefly-theme] .history-item,
+html[data-firefly-theme] .mode-switch {
+  border-radius: var(--radius-control);
+}
+
+html[data-firefly-theme] .new-button {
+  background: var(--theme-surface-sheen), var(--surface-subtle);
+}
+
+html[data-firefly-theme] .message.user {
+  border-radius: var(--radius-bubble) var(--radius-bubble) 6px var(--radius-bubble);
+}
+
+html[data-firefly-theme] .message.assistant .message-bubble {
+  border-radius: 6px var(--radius-bubble) var(--radius-bubble);
+  box-shadow: var(--theme-card-inset), var(--shadow-card);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Classic                                                                    */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme="classic"] .message.assistant .message-bubble {
+  background: linear-gradient(120deg, var(--highlight-top), transparent 75%), var(--glass);
+}
+
+html[data-firefly-theme="classic"] .welcome-avatar {
+  box-shadow: 0 0 0 5px var(--bg), 0 0 0 6px var(--accent-soft), 0 0 0 13px var(--gold-soft),
+    0 12px 36px var(--accent-soft);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Spring                                                                     */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme="spring"] .sidebar,
+html[data-firefly-theme="spring"] .topbar {
+  background-image: linear-gradient(180deg, var(--accent-soft), transparent 220px);
+}
+
+html[data-firefly-theme="spring"] .topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.65;
+  background: repeating-linear-gradient(135deg, transparent 0 18px, rgba(242, 162, 188, 0.035) 18px 19px);
+}
+
+html[data-firefly-theme="spring"] .topbar::after {
+  height: 2px;
+}
+
+html[data-firefly-theme="spring"] .message.user,
+html[data-firefly-theme="spring"] .message.assistant .message-bubble,
+html[data-firefly-theme="spring"] .theme-palette-card,
+html[data-firefly-theme="spring"] .firefly-theme-card {
+  box-shadow: inset 0 0 0 1px var(--line), inset 0 1px 0 var(--highlight-top), var(--shadow-card);
+}
+
+html[data-firefly-theme="spring"] .message.user,
+html[data-firefly-theme="spring"] .message.assistant .message-bubble {
+  border-radius: 14px;
+}
+
+html[data-firefly-theme="spring"] .welcome-avatar {
+  box-shadow: 0 0 0 5px var(--bg), 0 0 0 7px var(--accent-soft), 0 0 0 12px rgba(124, 228, 202, 0.16),
+    0 0 0 17px var(--gold-soft), 0 12px 36px var(--accent-soft);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Afterflare                                                                 */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme="afterflare"] .topbar::after {
+  height: 2px;
+  background-size: 180% 100%;
+  animation: afterflare-ribbon 8s linear infinite;
+}
+
+html[data-firefly-theme="afterflare"] .message.assistant .message-bubble {
+  border-radius: 6px 16px 16px 16px;
+  background:
+    linear-gradient(115deg, rgba(255, 255, 255, 0.08), transparent 27%),
+    linear-gradient(120deg, var(--highlight-top), transparent 75%), var(--glass);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px var(--line), var(--shadow-card);
+}
+
+html[data-firefly-theme="afterflare"] .welcome-atmosphere::before,
+html[data-firefly-theme="afterflare"] .welcome-atmosphere::after {
+  color: var(--gold);
+  content: "\25C7";
+  display: inline-block;
+  margin: 0 10px;
+  font-size: 0.78em;
+  vertical-align: 0.08em;
+}
+
+html[data-firefly-theme="afterflare"] #composer:focus-within {
+  box-shadow: var(--shadow-composer), 0 0 0 3px var(--accent-soft), 0 0 20px -7px var(--accent-ring),
+    0 0 28px -14px var(--gold-ring);
+}
+
+@keyframes afterflare-ribbon {
+  from { background-position: 0 0; }
+  to { background-position: 180% 0; }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sam                                                                        */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme="sam"] main {
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0 27px, rgba(72, 245, 184, 0.032) 27px 28px),
+    repeating-linear-gradient(90deg, transparent 0 27px, rgba(72, 245, 184, 0.032) 27px 28px);
+}
+
+html[data-firefly-theme="sam"] .sidebar {
+  background-image: linear-gradient(180deg, var(--accent-soft), transparent 220px);
+}
+
+html[data-firefly-theme="sam"] .new-button,
+html[data-firefly-theme="sam"] .history-item,
+html[data-firefly-theme="sam"] .mode-switch,
+html[data-firefly-theme="sam"] #composer {
+  border-radius: 12px;
+}
+
+html[data-firefly-theme="sam"] .message.user {
+  border-radius: 10px 10px 3px 10px;
+}
+
+html[data-firefly-theme="sam"] .message.assistant .message-bubble {
+  position: relative;
+  border-radius: 4px 10px 10px 10px;
+  border-left: 2px solid var(--accent);
+  box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 0 1px var(--line), var(--shadow-card);
+}
+
+html[data-firefly-theme="sam"] .topbar::after {
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent) 30%, var(--gold) 74%, transparent);
+}
+
+html[data-firefly-theme="sam"] #composer::before,
+html[data-firefly-theme="sam"] .companion-presence::before,
+html[data-firefly-theme="sam"] #composer::after,
+html[data-firefly-theme="sam"] .companion-presence::after {
+  pointer-events: none;
+}
+
+html[data-firefly-theme="sam"] #composer::before,
+html[data-firefly-theme="sam"] .companion-presence::before {
+  inset: 4px;
+  border: 0;
+  background:
+    linear-gradient(var(--accent), var(--accent)) left top / 12px 1px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left top / 1px 12px no-repeat,
+    linear-gradient(var(--gold), var(--gold)) right bottom / 12px 1px no-repeat,
+    linear-gradient(var(--gold), var(--gold)) right bottom / 1px 12px no-repeat;
+  opacity: 0.72;
+}
+
+html[data-firefly-theme="sam"] .companion-presence {
+  position: relative;
+  border-radius: 10px;
+}
+
+html[data-firefly-theme="sam"] .companion-presence::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  background:
+    linear-gradient(var(--gold), var(--gold)) right top / 9px 1px no-repeat,
+    linear-gradient(var(--gold), var(--gold)) right top / 1px 9px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left bottom / 9px 1px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) left bottom / 1px 9px no-repeat;
+  opacity: 0.58;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Full-window stage art (spans seamlessly behind sidebar, topbar, and chat)  */
+/* -------------------------------------------------------------------------- */
+
+.welcome-stage-art {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0.96;
+  background-image: var(--stage-bg);
+  background-size: cover;
+  background-position: center center;
+  background-repeat: no-repeat;
+  transition: opacity 420ms var(--ease);
+}
+
+body[data-app-mode="chat"] > .welcome-stage-art {
+  opacity: 0.96;
+}
+
+body[data-app-mode="chat"]:has(> main:not(.empty)) > .welcome-stage-art {
+  opacity: 0.92;
+}
+
+body:is([data-app-mode="writing"], [data-app-mode="code"]) > .welcome-stage-art {
+  opacity: 0.28;
+}
+
+body.reviewing > .welcome-stage-art {
+  opacity: 0;
+}
+
+.welcome-stage-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+body[data-app-mode="chat"]:has(> main:not(.empty)) > .welcome-stage-art::after {
+  background: radial-gradient(ellipse 42% 80% at 56% 50%, rgba(8, 14, 24, 0.56) 0%, rgba(8, 14, 24, 0.24) 50%, transparent 78%);
+}
+
+html[data-theme="light"] body[data-app-mode="chat"]:has(> main:not(.empty)) > .welcome-stage-art::after {
+  background: radial-gradient(ellipse 42% 80% at 56% 50%, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0.28) 50%, transparent 78%);
+}
+
+html[data-firefly-theme] body:not(.reviewing) main {
+  position: relative;
+  z-index: 1;
+  background-color: transparent;
+}
+
+html[data-firefly-theme] .sidebar {
+  position: relative;
+  z-index: 2;
+}
+
+html[data-firefly-theme] .sidebar-resizer {
+  position: relative;
+  z-index: 15;
+}
+
+main.empty .workspace-body,
+main.empty .welcome,
+main.empty .composer-area {
+  position: relative;
+  z-index: 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Brand glyph variants                                                        */
+/* -------------------------------------------------------------------------- */
+
+.brand-mark .brand-glyph { display: none; }
+
+html[data-firefly-theme="classic"] .brand-mark .brand-glyph-classic,
+html:not([data-firefly-theme]) .brand-mark .brand-glyph-classic { display: block; }
+html[data-firefly-theme="spring"] .brand-mark .brand-glyph-spring { display: block; }
+html[data-firefly-theme="afterflare"] .brand-mark .brand-glyph-afterflare { display: block; }
+html[data-firefly-theme="sam"] .brand-mark .brand-glyph-sam { display: block; }
+
+/* -------------------------------------------------------------------------- */
+/* Settings theme gallery                                                     */
+/* -------------------------------------------------------------------------- */
+
+#firefly-theme-section {
+  margin-top: 18px;
+}
+
+.firefly-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.firefly-theme-card {
+  position: relative;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0;
+  text-align: left;
+  color: var(--ink);
+  background: var(--bg-elevated);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  transition: transform 220ms var(--ease), border-color 220ms var(--ease), box-shadow 220ms var(--ease);
+}
+
+.firefly-theme-card:hover,
+.firefly-theme-card:focus-visible {
+  transform: translateY(-2px);
+  border-color: var(--accent-ring);
+  box-shadow: var(--shadow-card), 0 8px 22px -12px var(--accent-ring);
+}
+
+.firefly-theme-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.firefly-theme-card[aria-pressed="true"] {
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow-card), 0 0 0 3px var(--accent-soft), 0 8px 26px -14px var(--accent-ring);
+}
+
+.firefly-theme-card-media {
+  position: relative;
+  height: 92px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+}
+
+.firefly-theme-card-media::after {
+  content: "";
+  position: absolute;
+  inset: 35% 0 0;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent, rgba(0, 0, 0, 0.54));
+}
+
+.firefly-theme-card-banner {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  transition: transform 320ms var(--ease);
+}
+
+.firefly-theme-card:hover .firefly-theme-card-banner,
+.firefly-theme-card:focus-visible .firefly-theme-card-banner {
+  transform: scale(1.04);
+}
+
+.firefly-theme-card-avatar {
+  position: absolute;
+  z-index: 2;
+  left: 10px;
+  bottom: 8px;
+  width: 40px;
+  height: 40px;
+  object-fit: cover;
+  border: 2px solid var(--bg-elevated);
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--accent-ring), 0 5px 14px rgba(0, 0, 0, 0.32);
+}
+
+.firefly-theme-card-active-badge {
+  position: absolute;
+  z-index: 2;
+  top: 9px;
+  right: 9px;
+  display: none;
+  padding: 3px 8px;
+  border: 1px solid var(--accent-ring);
+  border-radius: 999px;
+  color: var(--accent-ink);
+  background: var(--accent);
+  font-size: var(--xs);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.firefly-theme-card[aria-pressed="true"] .firefly-theme-card-active-badge {
+  display: inline-flex;
+}
+
+.firefly-theme-card-body {
+  min-height: 88px;
+  padding: 11px 12px 12px;
+  background: linear-gradient(180deg, var(--highlight-top), transparent 38%), var(--bg-elevated);
+}
+
+.firefly-theme-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--small);
+  font-weight: 700;
+}
+
+.firefly-theme-card-tag {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.firefly-theme-card-description {
+  margin: 5px 0 10px;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--xs);
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.firefly-theme-card-swatches {
+  display: flex;
+  gap: 5px;
+}
+
+.firefly-theme-swatch {
+  width: 19px;
+  height: 7px;
+  border: 1px solid rgba(0, 0, 0, 0.16);
+  border-radius: 99px;
+  background: var(--swatch, var(--accent));
+}
+
+.firefly-theme-swatch[data-swatch="accent"] { --swatch: var(--accent); }
+.firefly-theme-swatch[data-swatch="gold"] { --swatch: var(--gold); }
+.firefly-theme-swatch[data-swatch="mint"] { --swatch: #7ce4ca; }
+.firefly-theme-swatch[data-swatch="rose"] { --swatch: #f2a2bc; }
+.firefly-theme-swatch[data-swatch="ice"] { --swatch: #6ee7f8; }
+.firefly-theme-swatch[data-swatch="iris"] { --swatch: #b89eff; }
+.firefly-theme-swatch[data-swatch="ember"] { --swatch: #ff9c4a; }
+.firefly-theme-swatch[data-swatch="sam"] { --swatch: #48f5b8; }
+
+.firefly-theme-card[data-theme-choice="classic"] .firefly-theme-swatch:nth-child(1),
+.firefly-theme-card[data-firefly-theme="classic"] .firefly-theme-swatch:nth-child(1) { background: #5ce5c2; }
+.firefly-theme-card[data-theme-choice="classic"] .firefly-theme-swatch:nth-child(2),
+.firefly-theme-card[data-firefly-theme="classic"] .firefly-theme-swatch:nth-child(2) { background: #f0c474; }
+.firefly-theme-card[data-theme-choice="classic"] .firefly-theme-swatch:nth-child(3),
+.firefly-theme-card[data-firefly-theme="classic"] .firefly-theme-swatch:nth-child(3) { background: #9aa7ef; }
+.firefly-theme-card[data-theme-choice="spring"] .firefly-theme-swatch:nth-child(1),
+.firefly-theme-card[data-firefly-theme="spring"] .firefly-theme-swatch:nth-child(1) { background: #f2a2bc; }
+.firefly-theme-card[data-theme-choice="spring"] .firefly-theme-swatch:nth-child(2),
+.firefly-theme-card[data-firefly-theme="spring"] .firefly-theme-swatch:nth-child(2) { background: #7ce4ca; }
+.firefly-theme-card[data-theme-choice="spring"] .firefly-theme-swatch:nth-child(3),
+.firefly-theme-card[data-firefly-theme="spring"] .firefly-theme-swatch:nth-child(3) { background: #e5df74; }
+.firefly-theme-card[data-theme-choice="afterflare"] .firefly-theme-swatch:nth-child(1),
+.firefly-theme-card[data-firefly-theme="afterflare"] .firefly-theme-swatch:nth-child(1) { background: #6ee7f8; }
+.firefly-theme-card[data-theme-choice="afterflare"] .firefly-theme-swatch:nth-child(2),
+.firefly-theme-card[data-firefly-theme="afterflare"] .firefly-theme-swatch:nth-child(2) { background: #b89eff; }
+.firefly-theme-card[data-theme-choice="afterflare"] .firefly-theme-swatch:nth-child(3),
+.firefly-theme-card[data-firefly-theme="afterflare"] .firefly-theme-swatch:nth-child(3) { background: #f6d27a; }
+.firefly-theme-card[data-theme-choice="sam"] .firefly-theme-swatch:nth-child(1),
+.firefly-theme-card[data-firefly-theme="sam"] .firefly-theme-swatch:nth-child(1) { background: #48f5b8; }
+.firefly-theme-card[data-theme-choice="sam"] .firefly-theme-swatch:nth-child(2),
+.firefly-theme-card[data-firefly-theme="sam"] .firefly-theme-swatch:nth-child(2) { background: #ff9c4a; }
+.firefly-theme-card[data-theme-choice="sam"] .firefly-theme-swatch:nth-child(3),
+.firefly-theme-card[data-firefly-theme="sam"] .firefly-theme-swatch:nth-child(3) { background: #edf3f7; }
+
+/* -------------------------------------------------------------------------- */
+/* Sidebar quick switcher                                                     */
+/* -------------------------------------------------------------------------- */
+
+.theme-switcher-wrap {
+  position: relative;
+}
+
+#firefly-theme-trigger {
+  min-width: 0;
+}
+
+#firefly-theme-popover {
+  position: fixed;
+  left: 12px;
+  bottom: 58px;
+  z-index: 80;
+  width: 256px;
+  max-width: calc(100vw - 24px);
+  padding: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--highlight-top), transparent 55%), var(--glass);
+  box-shadow: var(--shadow-popover);
+  -webkit-backdrop-filter: blur(18px) saturate(1.08);
+  backdrop-filter: blur(18px) saturate(1.08);
+}
+
+#firefly-theme-popover[hidden] {
+  display: none;
+}
+
+.theme-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 4px 9px;
+  color: var(--ink);
+  font-size: var(--small);
+  font-weight: 700;
+}
+
+.theme-popover-item {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 6px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  color: var(--ink-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);
+}
+
+.theme-popover-item:hover,
+.theme-popover-item:focus-visible,
+.theme-popover-item[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+.theme-popover-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.theme-popover-avatar {
+  width: 34px;
+  height: 34px;
+  object-fit: cover;
+  border: 1px solid var(--accent-ring);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.theme-popover-copy {
+  min-width: 0;
+}
+
+.theme-popover-name,
+.theme-popover-tagline {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.theme-popover-name {
+  color: inherit;
+  font-size: var(--small);
+  font-weight: 650;
+}
+
+.theme-popover-tagline {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--xs);
+}
+
+.theme-popover-swatches {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.theme-popover-swatches i {
+  display: block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px var(--bg-elevated);
+}
+
+.theme-popover-item[data-theme-choice="classic"] .theme-popover-swatches i:nth-child(1) { background: #5ce5c2; }
+.theme-popover-item[data-theme-choice="classic"] .theme-popover-swatches i:nth-child(2) { background: #f0c474; }
+.theme-popover-item[data-theme-choice="spring"] .theme-popover-swatches i:nth-child(1) { background: #f2a2bc; }
+.theme-popover-item[data-theme-choice="spring"] .theme-popover-swatches i:nth-child(2) { background: #7ce4ca; }
+.theme-popover-item[data-theme-choice="afterflare"] .theme-popover-swatches i:nth-child(1) { background: #6ee7f8; }
+.theme-popover-item[data-theme-choice="afterflare"] .theme-popover-swatches i:nth-child(2) { background: #b89eff; }
+.theme-popover-item[data-theme-choice="sam"] .theme-popover-swatches i:nth-child(1) { background: #48f5b8; }
+.theme-popover-item[data-theme-choice="sam"] .theme-popover-swatches i:nth-child(2) { background: #ff9c4a; }
+
+/* -------------------------------------------------------------------------- */
+/* Responsive and motion                                                      */
+/* -------------------------------------------------------------------------- */
+
+@media (max-width: 639px) {
+  .firefly-theme-grid {
+    grid-template-columns: 1fr;
+  }
+
+  #firefly-theme-popover {
+    left: 10px;
+    right: 10px;
+    bottom: 54px;
+    width: auto;
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-firefly-theme] body,
+  html[data-firefly-theme] main,
+  html[data-firefly-theme] .sidebar,
+  html[data-firefly-theme] .topbar,
+  html[data-firefly-theme] #composer,
+  html[data-firefly-theme] .message.user,
+  html[data-firefly-theme] .message.assistant .message-bubble,
+  html[data-firefly-theme] .history-item,
+  html[data-firefly-theme] .new-button,
+  .welcome-stage-art,
+  .firefly-theme-card,
+  .firefly-theme-card-banner,
+  .theme-popover-item {
+    transition-duration: 0ms !important;
+  }
+
+  html[data-firefly-theme="afterflare"] .topbar::after {
+    animation: none;
+  }
+
+  .firefly-theme-card:hover,
+  .firefly-theme-card:focus-visible,
+  .firefly-theme-card:hover .firefly-theme-card-banner,
+  .firefly-theme-card:focus-visible .firefly-theme-card-banner {
+    transform: none;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Firefly form language across the complete interface                       */
+/* -------------------------------------------------------------------------- */
+
+html[data-firefly-theme] .sidebar,
+html[data-firefly-theme] .topbar {
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  backdrop-filter: blur(14px) saturate(1.15);
+}
+
+html[data-firefly-theme] #composer,
+html[data-firefly-theme] .message.user,
+html[data-firefly-theme] .message.assistant .message-bubble {
+  -webkit-backdrop-filter: blur(12px) saturate(1.08);
+  backdrop-filter: blur(12px) saturate(1.08);
+}
+
+html[data-theme="dark"][data-firefly-theme] .sidebar {
+  background-color: color-mix(in srgb, var(--bg-elevated) 40%, transparent);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+html[data-theme="light"][data-firefly-theme] .sidebar {
+  background-color: color-mix(in srgb, var(--bg-elevated) 48%, transparent);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+}
+html[data-theme="dark"][data-firefly-theme] .topbar {
+  background: linear-gradient(180deg, var(--highlight-top), transparent 65%), color-mix(in srgb, var(--surface) 42%, transparent);
+}
+html[data-theme="light"][data-firefly-theme] .topbar {
+  background: linear-gradient(180deg, var(--highlight-top), transparent 65%), color-mix(in srgb, var(--surface) 48%, transparent);
+}
+
+html[data-firefly-theme] .list-heading::before {
+  margin-right: 6px;
+  color: var(--accent);
+  font-size: 0.85em;
+  opacity: 0.82;
+}
+html[data-firefly-theme="classic"] .list-heading::before { content: "\2726"; }
+html[data-firefly-theme="spring"] .list-heading::before { content: "\2740"; }
+html[data-firefly-theme="afterflare"] .list-heading::before { content: "\2727"; color: var(--gold); }
+html[data-firefly-theme="sam"] .list-heading::before { content: "\25C8"; }
+
+html[data-firefly-theme] .history-item.active {
+  position: relative;
+}
+html[data-firefly-theme] .history-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  background: var(--accent);
+}
+html[data-firefly-theme="classic"] .history-item.active::before {
+  border-radius: 99px;
+  box-shadow: 0 0 9px var(--accent-ring);
+}
+html[data-firefly-theme="spring"] .history-item.active::before {
+  background: linear-gradient(180deg, var(--accent), var(--code-inline-ink));
+  border-radius: 99px;
+}
+html[data-firefly-theme="afterflare"] .history-item.active::before {
+  background: linear-gradient(180deg, var(--accent), #b89eff, var(--gold));
+  border-radius: 99px;
+  box-shadow: 0 0 8px var(--accent-ring);
+}
+html[data-firefly-theme="sam"] .history-item.active::before {
+  border-radius: 1px;
+  box-shadow: 0 0 8px var(--accent-ring), 0 3px 0 -1px var(--gold);
+}
+
+html[data-firefly-theme] #new {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 0 1px var(--accent-soft);
+}
+html[data-firefly-theme="spring"] #new { border-color: color-mix(in srgb, var(--accent) 32%, var(--line-strong)); box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 14px -8px var(--accent-ring); }
+html[data-firefly-theme="afterflare"] #new::after {
+  content: "";
+  position: absolute;
+  inset: 0 8px auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent), var(--gold), transparent);
+}
+html[data-firefly-theme="sam"] #new::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  pointer-events: none;
+  background: linear-gradient(var(--accent),var(--accent)) left top/10px 1px no-repeat, linear-gradient(var(--accent),var(--accent)) left top/1px 10px no-repeat, linear-gradient(var(--gold),var(--gold)) right bottom/10px 1px no-repeat, linear-gradient(var(--gold),var(--gold)) right bottom/1px 10px no-repeat;
+}
+
+html[data-firefly-theme] .mode-switch {
+  border: 1px solid var(--accent-ring);
+  box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 12px -8px var(--accent-ring);
+}
+html[data-firefly-theme="classic"] .mode-switch { border-radius: 999px; box-shadow: inset 0 1px 0 var(--highlight-top), 0 0 16px -7px var(--gold-ring); }
+html[data-firefly-theme="spring"] .mode-switch { border-radius: 14px 10px 14px 10px; background-image: linear-gradient(120deg, var(--accent-soft), rgba(124,228,202,.08)); }
+html[data-firefly-theme="afterflare"] .mode-switch { border-radius: 999px; background-image: linear-gradient(120deg, rgba(110,231,248,.12), rgba(184,158,255,.12), rgba(246,210,122,.10)); }
+html[data-firefly-theme="sam"] .mode-switch { border-radius: 8px; }
+html[data-firefly-theme="sam"] .mode-switch button[aria-selected="true"] { box-shadow: inset 0 -2px 0 var(--accent), 0 0 9px var(--accent-ring); }
+
+html[data-firefly-theme] .message-avatar {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring), 0 0 16px -5px var(--accent-ring);
+}
+html[data-firefly-theme="classic"] .message-avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring), 0 0 0 7px var(--gold-soft), 0 0 18px var(--accent-ring); }
+html[data-firefly-theme="spring"] .message-avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring), 0 0 0 7px rgba(124,228,202,.18); }
+html[data-firefly-theme="afterflare"] .message-avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring), 0 0 0 7px var(--iris-glow), 0 0 20px var(--gold-ring); }
+html[data-firefly-theme="sam"] .message-avatar { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent-ring), 0 0 13px var(--accent-ring); }
+html[data-firefly-theme] .message-author-name::after { margin-left: 5px; font-size: .78em; opacity: .85; }
+html[data-firefly-theme="classic"] .message-author-name::after { content: "\2726"; color: var(--gold); }
+html[data-firefly-theme="spring"] .message-author-name::after { content: "\273F"; color: var(--accent); }
+html[data-firefly-theme="afterflare"] .message-author-name::after { content: "\2727"; color: var(--gold); }
+html[data-firefly-theme="sam"] .message-author-name::after { content: "\25C8"; color: var(--accent); }
+body[data-app-mode="code"] .message-author-name::after { content: none !important; }
+
+html[data-firefly-theme] .message.assistant .message-bubble,
+html[data-firefly-theme] .message.user {
+  position: relative;
+  color: var(--ink);
+  background-color: color-mix(in srgb, var(--surface) 88%, transparent);
+  border: 1px solid var(--line-strong);
+}
+html[data-firefly-theme="classic"] .message.assistant .message-bubble,
+html[data-firefly-theme="classic"] .message.user { border-radius: 17px; box-shadow: inset 0 1px 0 var(--gold-soft), 0 0 0 1px var(--accent-soft), var(--shadow-card); }
+html[data-firefly-theme="spring"] .message.assistant .message-bubble,
+html[data-firefly-theme="spring"] .message.user { border-radius: 14px; border-color: color-mix(in srgb, var(--accent) 24%, var(--line-strong)); box-shadow: inset 0 1px 0 color-mix(in srgb, var(--code-inline-ink) 55%, transparent), 0 4px 18px -12px var(--accent-ring), var(--shadow-card); }
+html[data-firefly-theme="afterflare"] .message.assistant .message-bubble,
+html[data-firefly-theme="afterflare"] .message.user { border-radius: 16px; box-shadow: inset 0 1px 0 rgba(110,231,248,.35), inset 0 -1px 0 rgba(246,210,122,.22), 0 0 0 1px var(--iris-glow), var(--shadow-card); }
+html[data-firefly-theme="sam"] .message.assistant .message-bubble { border-radius: 4px 10px 10px 10px; border-left: 2.5px solid var(--accent); box-shadow: inset 0 1px 0 var(--highlight-top), inset -5px -1px 0 -4px var(--gold), 0 0 0 1px var(--line); }
+html[data-firefly-theme="sam"] .message.user { border-radius: 10px 10px 3px 10px; box-shadow: inset 0 1px 0 var(--accent-soft), inset -5px 5px 0 -4px var(--gold); }
+
+html[data-firefly-theme] .turn-nav-dot { transition: transform 160ms var(--ease), box-shadow 160ms var(--ease); }
+html[data-firefly-theme="classic"] .turn-nav-dot.active::before { box-shadow: 0 0 8px var(--accent-ring); }
+html[data-firefly-theme="spring"] .turn-nav-dot::before { background: var(--accent); box-shadow: 0 0 0 1px var(--gold-soft); }
+html[data-firefly-theme="spring"] .turn-nav-dot.active::before { box-shadow: 0 0 0 3px var(--gold-ring); }
+html[data-firefly-theme="afterflare"] .turn-nav-dot::before { border-radius: 1.5px; transform: rotate(45deg); }
+html[data-firefly-theme="afterflare"] .turn-nav-dot.active::before { transform: rotate(45deg) scale(1.22); box-shadow: 0 0 10px var(--accent-ring), 0 0 8px var(--gold-ring); }
+html[data-firefly-theme="sam"] .turn-nav-dot::before { width: 4px; height: 10px; border-radius: 1px; }
+html[data-firefly-theme="sam"] .turn-nav-dot.active::before { height: 14px; box-shadow: 0 0 8px var(--accent-ring); }
+
+html[data-firefly-theme] .thinking-card > summary,
+html[data-firefly-theme] .voice-play-btn { border-radius: var(--radius-control); }
+html[data-firefly-theme] .voice-play-btn { background: color-mix(in srgb, var(--surface) 78%, transparent); border: 1px solid var(--accent-ring); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+html[data-firefly-theme="spring"] .voice-play-btn:hover { background: linear-gradient(90deg, var(--accent-soft), rgba(124,228,202,.14)); }
+html[data-firefly-theme="afterflare"] .thinking-step::after { transform: rotate(45deg); border-radius: 1px; }
+html[data-firefly-theme="sam"] .thinking-step::after { border-radius: 1px; }
+html[data-firefly-theme="sam"] .voice-play-btn { border-radius: 4px; transform: skewX(-5deg); }
+
+html[data-firefly-theme] #composer {
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  border-top-color: var(--accent-ring);
+}
+html[data-firefly-theme] #composer:focus-within { box-shadow: var(--shadow-composer), 0 0 0 3px var(--accent-soft); }
+html[data-firefly-theme="spring"] #composer { border-color: color-mix(in srgb, var(--accent) 28%, var(--line-strong)); box-shadow: var(--shadow-composer), inset 0 1px 0 color-mix(in srgb, var(--code-inline-ink) 40%, transparent); }
+html[data-firefly-theme="afterflare"] #composer:focus-within { box-shadow: var(--shadow-composer), 0 0 0 3px var(--accent-soft), 0 0 22px -6px var(--accent-ring), 0 0 25px -10px var(--gold-ring); }
+html[data-firefly-theme="sam"] #composer { border-radius: 8px; }
+html[data-firefly-theme="sam"] #send { border-radius: 4px 10px 4px 10px; }
+
+.md-code-block {
+  position: relative;
+}
+:is(#settings-dialog, #emoji-popover, .turn-nav-popover, .md-code-block) {
+  border-top: 1px solid var(--accent-ring);
+  border-radius: var(--radius-card);
+}
+:is(#settings-dialog, #emoji-popover, .turn-nav-popover, .md-code-block)::before {
+  content: "";
+  position: absolute;
+  inset: 0 12px auto;
+  height: 1px;
+  pointer-events: none;
+  background: var(--theme-ribbon);
+  opacity: .8;
+}
+html[data-firefly-theme="spring"] :is(#settings-dialog, #emoji-popover, .turn-nav-popover, .md-code-block) { box-shadow: inset 0 1px 0 var(--accent-soft), var(--shadow-card); }
+html[data-firefly-theme="afterflare"] :is(#settings-dialog, #emoji-popover, .turn-nav-popover, .md-code-block) { box-shadow: inset 0 1px 0 var(--accent-ring), 0 0 0 1px var(--iris-glow); }
+html[data-firefly-theme="sam"] :is(#settings-dialog, #emoji-popover, .turn-nav-popover, .md-code-block) { border-radius: 9px; }
+html[data-firefly-theme] ::-webkit-scrollbar-thumb { background: var(--accent-ring); }
+html[data-firefly-theme] ::-webkit-scrollbar-thumb:hover { background: var(--accent); }

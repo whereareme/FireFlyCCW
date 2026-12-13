@@ -3404,8 +3404,34 @@ class ConversationWindow(QMainWindow):
     def _apply_window_theme(self, theme):
         prefs = theme if isinstance(theme, dict) else self.preferences.current()
         dark = prefs.get("theme", "dark") != "light"
-        background = prefs.get("custom_bg") or ("#0b0f17" if dark else "#f9f7f2")
+        firefly_theme = str(prefs.get("firefly_theme", "classic") or "classic")
+        default_bgs = {
+            "classic": ("#0b0f17", "#f9f7f2"),
+            "spring": ("#12151b", "#f6faf4"),
+            "afterflare": ("#080d1a", "#f2f7fc"),
+            "sam": ("#090b0f", "#f1f4f8"),
+        }
+        dark_bg, light_bg = default_bgs.get(firefly_theme, default_bgs["classic"])
+        background = prefs.get("custom_bg") or (dark_bg if dark else light_bg)
         self.view.page().setBackgroundColor(QColor(background))
+        theme_icons = {
+            "spring": WEB / "assets" / "themes" / "spring_avatar.png",
+            "afterflare": WEB / "assets" / "themes" / "afterflare_avatar.png",
+            "sam": WEB / "assets" / "themes" / "sam_avatar.png",
+        }
+        icon_path = theme_icons.get(firefly_theme)
+        if not (icon_path and icon_path.is_file()):
+            for icon_name in ("firefly_avatar.ico", "firefly_avatar.png"):
+                candidate = WEB / "assets" / icon_name
+                if candidate.is_file():
+                    icon_path = candidate
+                    break
+        if icon_path and icon_path.is_file():
+            icon = QIcon(str(icon_path))
+            self.setWindowIcon(icon)
+            app = QApplication.instance()
+            if app is not None:
+                app.setWindowIcon(icon)
         if sys.platform == "win32":
             try:
                 hwnd = int(self.winId())

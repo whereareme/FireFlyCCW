@@ -2,6 +2,7 @@
   const RECENT_KEY = "fireflyccw.emoji.recent.v1";
   const MAX_RECENT = 24;
   const STICKER_TOKEN_RE = /\[\[sticker:([a-z0-9_-]+)\]\]/g;
+  const THEME_STICKER_CATEGORY = {classic: "stickers", spring: "stickers_jk", afterflare: "stickers_moguang", sam: "stickers_sam"};
 
   const FIREFLY_STICKERS = [
     {
@@ -599,6 +600,8 @@
 
     let recent = loadRecent();
     let activeCategory = recent.length ? "recent" : "stickers";
+    let manuallyPickedCategory = false;
+    let lastTheme = document.documentElement.dataset.fireflyTheme || "classic";
     let isOpen = false;
     let savedSelection = null;
     const onSendSticker = typeof options.onSendSticker === "function" ? options.onSendSticker : null;
@@ -646,6 +649,7 @@
         btn.onclick = () => {
           if (searchInput) searchInput.value = "";
           activeCategory = category.id;
+          manuallyPickedCategory = true;
           renderTabs();
           renderGrid();
         };
@@ -763,8 +767,24 @@
       }
     }
 
+    function syncThemeStickerCategory(themeId = document.documentElement.dataset.fireflyTheme) {
+      const category = THEME_STICKER_CATEGORY[themeId] || THEME_STICKER_CATEGORY.classic;
+      lastTheme = themeId || "classic";
+      if (!manuallyPickedCategory) {
+        activeCategory = category;
+      }
+      if (isOpen) { renderTabs(); renderGrid(); }
+    }
+
+    window.addEventListener("firefly:theme-changed", event => {
+      manuallyPickedCategory = false;
+      syncThemeStickerCategory(event.detail?.fireflyTheme || document.documentElement.dataset.fireflyTheme);
+    });
+    syncThemeStickerCategory();
+
     function open() {
       if (isOpen) return;
+      if (!manuallyPickedCategory && lastTheme !== (document.documentElement.dataset.fireflyTheme || "classic")) syncThemeStickerCategory();
       savedSelection = {
         start: input.selectionStart ?? input.value.length,
         end: input.selectionEnd ?? input.value.length,

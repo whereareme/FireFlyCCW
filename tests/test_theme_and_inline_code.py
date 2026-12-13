@@ -6,8 +6,13 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QWidget
 
-from fireflyccw.desktop import FireflyDesktopMenu, resolve_menu_theme
-from fireflyccw.preferences import PreferencesBridge
+from fireflyccw.desktop import (
+    FireflyDesktopMenu,
+    _rounded_avatar_pixmap,
+    resolve_menu_theme,
+    resolve_theme_avatar_path,
+)
+from fireflyccw.preferences import FIREFLY_THEMES, PreferencesBridge, _active_palette
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKDOWN = ROOT / "src/fireflyccw/conversation/web/markdown.js"
@@ -209,6 +214,123 @@ if (window.picker !== undefined) throw new Error("picker leaked globally");
             menu.deleteLater()
             owner.deleteLater()
             self.app.processEvents()
+
+    def test_firefly_theme_defaults_switches_and_reloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = PreferencesBridge(None, root=root)
+            self.assertEqual(bridge.current()["firefly_theme"], "classic")
+
+            for theme in ("spring", "afterflare", "sam"):
+                saved = json.loads(bridge.setValue("firefly_theme", theme))
+                self.assertTrue(saved["ok"], saved)
+                self.assertEqual(saved["preferences"]["firefly_theme"], theme)
+                self.assertEqual(bridge.current()["firefly_theme"], theme)
+
+            reloaded = PreferencesBridge(None, root=root)
+            self.assertEqual(reloaded.current()["firefly_theme"], "sam")
+
+    def test_firefly_theme_set_theme_colors_persists_and_is_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge = PreferencesBridge(None, root=root)
+            self.assertTrue(json.loads(bridge.setValue("firefly_theme", "spring"))["ok"])
+            saved = json.loads(bridge.setThemeColors(json.dumps({
+                "color_preset": "firefly",
+                "custom_accent": "",
+                "custom_code": "",
+                "custom_bg": "",
+                "firefly_theme": "afterflare",
+            })))
+            self.assertTrue(saved["ok"], saved)
+            self.assertEqual(saved["preferences"]["firefly_theme"], "afterflare")
+
+            backward_compatible = json.loads(bridge.setThemeColors(json.dumps({
+                "color_preset": "ocean",
+                "custom_accent": "#ABCDEF",
+                "custom_code": "#123456",
+                "custom_bg": "",
+            })))
+            self.assertTrue(backward_compatible["ok"], backward_compatible)
+            self.assertEqual(backward_compatible["preferences"]["firefly_theme"], "afterflare")
+            self.assertEqual(PreferencesBridge(None, root=root).current()["firefly_theme"], "afterflare")
+
+            before = bridge.current()
+            rejected = json.loads(bridge.setThemeColors(json.dumps({"firefly_theme": "invalid"})))
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["message"], "配色值无效。")
+            self.assertEqual(rejected["preferences"], before)
+
+            rejected = json.loads(bridge.setValue("firefly_theme", "invalid"))
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(rejected["message"], "流萤形态主题无效。")
+            self.assertEqual(bridge.current(), before)
+
+    def test_active_palette_uses_each_firefly_signature_and_custom_accent(self):
+        for theme_name, palette in FIREFLY_THEMES.items():
+            for mode in ("dark", "light"):
+                active = _active_palette({
+                    "theme": mode,
+                    "color_preset": "firefly",
+                    "firefly_theme": theme_name,
+                    "custom_accent": "",
+                    "custom_code": "",
+                })
+                self.assertEqual(active["accent"], palette[mode]["accent"])
+                self.assertEqual(active["code"], palette[mode]["code"])
+                self.assertEqual(active["firefly_theme"], theme_name)
+
+        overridden = _active_palette({
+            "theme": "dark",
+            "color_preset": "firefly",
+            "firefly_theme": "spring",
+            "custom_accent": "#ABCDEF",
+            "custom_code": "",
+        })
+        self.assertEqual(overridden["accent"], "#ABCDEF")
+        self.assertEqual(overridden["code"], FIREFLY_THEMES["spring"]["dark"]["code"])
+
+    def test_palette_changed_emits_when_firefly_theme_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = PreferencesBridge(None, root=Path(tmp))
+            palettes = []
+            bridge.paletteChanged.connect(lambda raw: palettes.append(json.loads(raw)))
+            result = json.loads(bridge.setValue("firefly_theme", "sam"))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(len(palettes), 1)
+            self.assertEqual(palettes[0]["firefly_theme"], "sam")
+            self.assertEqual(palettes[0]["accent"], FIREFLY_THEMES["sam"]["dark"]["accent"])
+
+    def test_resolve_menu_theme_tints_each_firefly_form_and_keeps_accent_override(self):
+        for mode in ("dark", "light"):
+            themes = {
+                name: resolve_menu_theme(mode, firefly_theme=name)
+                for name in ("classic", "spring", "afterflare", "sam")
+            }
+            self.assertEqual(len({theme["card"] for theme in themes.values()}), 4)
+            self.assertEqual(len({theme["surface"] for theme in themes.values()}), 4)
+            for name, theme in themes.items():
+                self.assertNotEqual(theme["card"], theme["surface"])
+                self.assertEqual(theme["accent"], FIREFLY_THEMES[name][mode]["accent"])
+
+            overridden = resolve_menu_theme(
+                mode,
+                accent="#123456",
+                firefly_theme="spring",
+            )
+            self.assertEqual(overridden["accent"], "#123456")
+            self.assertEqual(overridden["ring"], "#123456")
+            self.assertIn("rgba(18, 52, 86", overridden["active_bg"])
+
+
+    def test_theme_avatar_paths_and_rounded_pixmaps_follow_firefly_theme(self):
+        paths = {form: resolve_theme_avatar_path(form) for form in ("classic", "spring", "afterflare", "sam")}
+        self.assertEqual(len(set(paths.values())), 4)
+        for form, path in paths.items():
+            self.assertTrue(path.is_file(), f"Missing avatar for {form}: {path}")
+            pixmap = _rounded_avatar_pixmap(22, "#5ce5c2", form)
+            self.assertFalse(pixmap.isNull())
+        self.assertEqual(resolve_theme_avatar_path("unknown"), paths["classic"])
 
 
 if __name__ == "__main__":

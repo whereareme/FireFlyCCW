@@ -38,6 +38,69 @@
       ],
     },
   };
+  const CHAT_PALETTES = {
+    classic: PALETTES,
+    spring: {
+      dark: {
+        composite: "lighter",
+        ring: "rgba(245, 165, 192, 0.42)",
+        ringAccent: "rgba(122, 227, 181, 0.46)",
+        auraInner: "rgba(229, 223, 116, 0.20)",
+        auraMid: "rgba(245, 165, 192, 0.07)",
+        ripple: [229, 223, 116],
+        colors: [[245, 165, 192], [122, 227, 181], [229, 223, 116], [255, 244, 247], [184, 239, 205]],
+      },
+      light: {
+        composite: "source-over",
+        ring: "rgba(204, 88, 128, 0.30)",
+        ringAccent: "rgba(31, 138, 103, 0.38)",
+        auraInner: "rgba(191, 165, 46, 0.12)",
+        auraMid: "rgba(204, 88, 128, 0.04)",
+        ripple: [191, 165, 46],
+        colors: [[204, 88, 128], [31, 138, 103], [191, 165, 46], [156, 56, 92], [121, 193, 160]],
+      },
+    },
+    afterflare: {
+      dark: {
+        composite: "lighter",
+        ring: "rgba(110, 231, 248, 0.42)",
+        ringAccent: "rgba(247, 210, 122, 0.48)",
+        auraInner: "rgba(184, 158, 255, 0.22)",
+        auraMid: "rgba(110, 231, 248, 0.07)",
+        ripple: [184, 158, 255],
+        colors: [[110, 231, 248], [247, 210, 122], [184, 158, 255], [242, 251, 255], [125, 211, 230]],
+      },
+      light: {
+        composite: "source-over",
+        ring: "rgba(25, 119, 184, 0.28)",
+        ringAccent: "rgba(194, 142, 44, 0.38)",
+        auraInner: "rgba(108, 124, 224, 0.12)",
+        auraMid: "rgba(25, 119, 184, 0.04)",
+        ripple: [108, 124, 224],
+        colors: [[25, 119, 184], [194, 142, 44], [108, 124, 224], [18, 78, 125], [119, 192, 219]],
+      },
+    },
+    sam: {
+      dark: {
+        composite: "lighter",
+        ring: "rgba(72, 245, 184, 0.42)",
+        ringAccent: "rgba(255, 156, 74, 0.50)",
+        auraInner: "rgba(122, 255, 216, 0.21)",
+        auraMid: "rgba(72, 245, 184, 0.07)",
+        ripple: [72, 245, 184],
+        colors: [[72, 245, 184], [255, 156, 74], [122, 255, 216], [236, 255, 248], [217, 127, 67]],
+      },
+      light: {
+        composite: "source-over",
+        ring: "rgba(12, 140, 105, 0.30)",
+        ringAccent: "rgba(212, 98, 28, 0.42)",
+        auraInner: "rgba(44, 184, 144, 0.12)",
+        auraMid: "rgba(12, 140, 105, 0.04)",
+        ripple: [44, 184, 144],
+        colors: [[12, 140, 105], [212, 98, 28], [44, 184, 144], [11, 84, 63], [185, 93, 42]],
+      },
+    },
+  };
   const WRITING_PALETTES = {
     dark: {
       composite: "lighter",
@@ -118,6 +181,7 @@
     let pageActive = true;
     let butterflyBoost = 0;
     let frameCount = 0;
+    let currentKey = "";
     const butterflies = [
       {angle: 0.6, wingPhase: 0},
       {angle: 3.7, wingPhase: 1.2},
@@ -133,9 +197,14 @@
       return document.documentElement.dataset.theme === "light" ? "light" : "dark";
     }
 
+    function fireflyTheme() {
+      const value = document.documentElement.dataset.fireflyTheme;
+      return value === "spring" || value === "afterflare" || value === "sam" ? value : "classic";
+    }
+
     function palette() {
       const mode = document.body.dataset.appMode;
-      return (mode === "writing" ? WRITING_PALETTES : mode === "code" ? CODE_PALETTES : PALETTES)[themeKey()];
+      return (mode === "writing" ? WRITING_PALETTES : mode === "code" ? CODE_PALETTES : CHAT_PALETTES[fireflyTheme()])[themeKey()];
     }
 
     function resize() {
@@ -194,6 +263,15 @@
       drifters.length = 0;
       for (let i = 0; i < 12; i++) orbitals.push(createOrbital(i, 12));
       for (let i = 0; i < 18; i++) drifters.push(resetDrifter({}, true));
+    }
+
+    function reseedIfNeeded() {
+      const nextKey = `${document.body.dataset.appMode || "chat"}:${fireflyTheme()}:${themeKey()}`;
+      if (currentKey === nextKey) return;
+      currentKey = nextKey;
+      seedParticles();
+      bursts.length = ripples.length = 0;
+      glowCache.clear();
     }
 
     function spawnBurst(originX = HALF, originY = HALF) {
@@ -376,6 +454,106 @@
           ctx.stroke();
           ctx.restore();
         }
+      } else if (fireflyTheme() === "spring") {
+        ctx.rotate(time * 0.18);
+        ctx.strokeStyle = pal.ring;
+        ctx.lineWidth = 1.15;
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.rotate(-time * 0.42);
+        ctx.strokeStyle = pal.ringAccent;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 15, 0.15, Math.PI * 0.92);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 15, Math.PI * 1.12, Math.PI * 1.9);
+        ctx.stroke();
+        ctx.fillStyle = pal.ringAccent;
+        for (let i = 0; i < 5; i++) {
+          const a = time * 0.42 + i * Math.PI * 2 / 5;
+          const r = AVATAR_RADIUS + 12;
+          ctx.beginPath();
+          ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 2.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (fireflyTheme() === "afterflare") {
+        ctx.rotate(time * 0.14);
+        ctx.strokeStyle = pal.ring;
+        ctx.lineWidth = 1.05;
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 8, 0.15, Math.PI * 0.9);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 8, Math.PI * 1.1, Math.PI * 1.86);
+        ctx.stroke();
+        ctx.rotate(-time * 0.32);
+        ctx.strokeStyle = pal.ringAccent;
+        ctx.lineWidth = 0.95;
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 16, 0, Math.PI * 2);
+        ctx.stroke();
+        for (let i = 0; i < 4; i++) {
+          const a = i * Math.PI / 2 + time * 0.1;
+          const r = AVATAR_RADIUS + 16;
+          const x = Math.cos(a) * r, y = Math.sin(a) * r;
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.moveTo(-3.5, 0);
+          ctx.lineTo(0, -3.5);
+          ctx.lineTo(3.5, 0);
+          ctx.lineTo(0, 3.5);
+          ctx.closePath();
+          ctx.fillStyle = pal.ringAccent;
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.strokeStyle = pal.ringAccent;
+        ctx.lineWidth = 0.7;
+        for (let i = 0; i < 8; i++) {
+          const a = i * Math.PI / 4;
+          const r1 = AVATAR_RADIUS + 11, r2 = AVATAR_RADIUS + 14;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * r1, Math.sin(a) * r1);
+          ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2);
+          ctx.stroke();
+        }
+      } else if (fireflyTheme() === "sam") {
+        ctx.rotate(time * 0.22);
+        ctx.strokeStyle = pal.ring;
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([5, 4, 2, 5]);
+        ctx.beginPath();
+        ctx.arc(0, 0, AVATAR_RADIUS + 9, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.rotate(-time * 0.4);
+        ctx.strokeStyle = pal.ringAccent;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+          const a = i * Math.PI / 4;
+          const r = AVATAR_RADIUS + 15;
+          const x = Math.cos(a) * r, y = Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.stroke();
+        const r = AVATAR_RADIUS + 19;
+        for (let i = 0; i < 4; i++) {
+          const a = i * Math.PI / 2;
+          ctx.save();
+          ctx.rotate(a);
+          ctx.beginPath();
+          ctx.moveTo(r - 8, -1.1);
+          ctx.lineTo(r, -1.1);
+          ctx.lineTo(r, 1.1);
+          ctx.stroke();
+          ctx.restore();
+        }
       } else {
         ctx.rotate(time * 0.24);
         ctx.strokeStyle = pal.ring;
@@ -410,10 +588,10 @@
       ctx.clearRect(0, 0, SIZE, SIZE);
       ctx.save();
       ctx.globalCompositeOperation = pal.composite;
+      const butterflyArt = window.FireflyButterflies;
 
       drawAuraAndRings(pal, elapsed, appMode);
 
-      const butterflyArt = window.FireflyButterflies;
       if (butterflyArt) {
         butterflyBoost = Math.max(0, butterflyBoost - dt * 0.9);
         const writing = appMode === "writing";
@@ -429,6 +607,12 @@
             butterflyArt.drawFeather(ctx, bx, by, 9, Math.sin(b.angle) * 0.45 + 0.35, b.wingPhase, butterflyPalette.alpha * 1.2, butterflyPalette);
           } else if (coding && butterflyArt.drawCodeGlyph) {
             butterflyArt.drawCodeGlyph(ctx, bx, by, 7.5, Math.sin(b.angle) * 0.22, b.wingPhase, butterflyPalette.alpha * 1.2, butterflyPalette);
+          } else if (fireflyTheme() === "spring" && butterflyArt.drawSakuraPetal) {
+            butterflyArt.drawSakuraPetal(ctx, bx, by, 7, Math.sin(b.angle) * 0.4, b.wingPhase, butterflyPalette.alpha, butterflyPalette);
+          } else if (fireflyTheme() === "afterflare" && butterflyArt.drawPrismButterfly) {
+            butterflyArt.drawPrismButterfly(ctx, bx, by, 8, Math.sin(b.angle) * 0.4, b.wingPhase, butterflyPalette.alpha, butterflyPalette);
+          } else if (fireflyTheme() === "sam" && butterflyArt.drawPlasmaShard) {
+            butterflyArt.drawPlasmaShard(ctx, bx, by, 8, -0.4 + Math.sin(b.angle) * 0.25, b.wingPhase, butterflyPalette.alpha, butterflyPalette);
           } else {
             butterflyArt.draw(ctx, bx, by, 7, Math.sin(b.angle) * 0.4, b.wingPhase, butterflyPalette.alpha, butterflyPalette);
           }
@@ -477,7 +661,8 @@
           }
         }
 
-        drawSparkle(x, y, orb.size * (0.9 + twinkle * 0.25), rgb, alpha, orb.star && twinkle > 0.72, appMode);
+        drawSparkle(x, y, orb.size * (0.9 + twinkle * 0.25), rgb, alpha,
+          fireflyTheme() === "afterflare" || orb.star && twinkle > 0.72, appMode);
       }
 
       for (const p of drifters) {
@@ -504,7 +689,16 @@
         const env = Math.sin(clamp(p.life, 0, 1) * Math.PI);
         const twinkle = 0.62 + 0.38 * Math.sin(elapsed * 3.8 + p.phase);
         const rgb = pal.colors[p.colorIndex % pal.colors.length];
-        drawSparkle(p.x, p.y, p.size * (0.75 + env * 0.35), rgb, env * twinkle * 0.92, p.star && env > 0.55, appMode);
+        const chatTheme = fireflyTheme();
+        if (appMode === "chat" && chatTheme === "spring" && butterflyArt?.drawSakuraPetal) {
+          butterflyArt.drawSakuraPetal(ctx, p.x, p.y, p.size * 1.3, p.phase, elapsed * p.swayFreq + p.phase, env * twinkle * 0.78, butterflyArt.palette());
+        } else if (appMode === "chat" && chatTheme === "afterflare" && butterflyArt?.drawPrismButterfly && p.star) {
+          butterflyArt.drawPrismButterfly(ctx, p.x, p.y, p.size * 2.2, p.phase, elapsed * 3 + p.phase, env * twinkle * 0.78, butterflyArt.palette());
+        } else if (appMode === "chat" && chatTheme === "sam" && butterflyArt?.drawPlasmaShard && p.star) {
+          butterflyArt.drawPlasmaShard(ctx, p.x, p.y, p.size * 2.0, -0.4, elapsed * 4 + p.phase, env * twinkle * 0.8, butterflyArt.palette());
+        } else {
+          drawSparkle(p.x, p.y, p.size * (0.75 + env * 0.35), rgb, env * twinkle * 0.92, p.star && env > 0.55, appMode);
+        }
       }
 
       for (let i = ripples.length - 1; i >= 0; i--) {
@@ -543,7 +737,15 @@
         b.y += b.vy * dt;
         const fade = (1 - b.life) * (1 - b.life * 0.35);
         const rgb = pal.colors[b.colorIndex % pal.colors.length];
-        drawSparkle(b.x, b.y, b.size * (0.7 + fade * 0.45), rgb, fade * 0.96, b.star, appMode);
+        if (appMode === "chat" && fireflyTheme() === "spring" && butterflyArt?.drawSakuraPetal && b.star) {
+          butterflyArt.drawSakuraPetal(ctx, b.x, b.y, b.size * 2.2, Math.atan2(b.vy, b.vx), elapsed * 2 + b.colorIndex, fade * 0.9, butterflyArt.palette());
+        } else if (appMode === "chat" && fireflyTheme() === "afterflare" && butterflyArt?.drawPrismButterfly && b.star) {
+          butterflyArt.drawPrismButterfly(ctx, b.x, b.y, b.size * 2.8, Math.atan2(b.vy, b.vx), elapsed * 4 + b.colorIndex, fade, butterflyArt.palette());
+        } else if (appMode === "chat" && fireflyTheme() === "sam" && butterflyArt?.drawPlasmaShard && b.star) {
+          butterflyArt.drawPlasmaShard(ctx, b.x, b.y, b.size * 2.6, Math.atan2(b.vy, b.vx), elapsed * 4 + b.colorIndex, fade, butterflyArt.palette());
+        } else {
+          drawSparkle(b.x, b.y, b.size * (0.7 + fade * 0.45), rgb, fade * 0.96, b.star, appMode);
+        }
       }
 
       ctx.restore();
@@ -613,10 +815,13 @@
       mark.classList.add("bursting");
     });
 
-    const observer = new MutationObserver(sync);
+    const observer = new MutationObserver(() => {
+        reseedIfNeeded();
+        sync();
+    });
     observer.observe(main, {attributes: true, attributeFilter: ["class"]});
     observer.observe(document.body, {attributes: true, attributeFilter: ["class", "data-app-mode"]});
-    observer.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme"]});
+    observer.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme", "data-firefly-theme"]});
     if (reviewWorkspace) observer.observe(reviewWorkspace, {attributes: true, attributeFilter: ["hidden"]});
     if (settingsDialog) observer.observe(settingsDialog, {attributes: true, attributeFilter: ["open"]});
     document.addEventListener("visibilitychange", sync);
@@ -634,6 +839,7 @@
     }
 
     seedParticles();
+    currentKey = `${document.body.dataset.appMode || "chat"}:${fireflyTheme()}:${themeKey()}`;
     resize();
     sync();
 
@@ -648,6 +854,7 @@
         butterflies: document.body.dataset.appMode === "writing" ? 1 : 2,
         butterflyBoost,
         theme: themeKey(),
+        fireflyTheme: fireflyTheme(),
         mode: document.body.dataset.appMode,
         reducedMotion,
         frames: frameCount,

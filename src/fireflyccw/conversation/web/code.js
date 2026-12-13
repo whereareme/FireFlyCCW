@@ -347,7 +347,9 @@ window.FireflyCode = (() => {
   function syncMode(mode) {
     const code = mode === "code";
     const writingLabel = state?.writing_track === "novel" ? "小说写作" : "学术写作";
-    document.querySelector(".brand-subtitle").textContent = code ? copy.brand : mode === "writing" ? writingLabel : "流萤陪伴";
+    const themeSubtitles = {classic: "筑梦萤火", spring: "春日手信", afterflare: "流萤·末光", sam: "焦土铁骑"};
+    const chatBrandSubtitle = themeSubtitles[document.documentElement.dataset.fireflyTheme] || "筑梦萤火";
+    document.querySelector(".brand-subtitle").textContent = code ? copy.brand : mode === "writing" ? writingLabel : chatBrandSubtitle;
     document.querySelector(".writing-folder-actions").setAttribute("aria-label", code ? "代码项目操作" : "写作项目操作");
     for (const id of ["new-project-folder", "welcome-new-folder", "open-project-folder", "welcome-open-folder"]) {
       const button = document.getElementById(id);
