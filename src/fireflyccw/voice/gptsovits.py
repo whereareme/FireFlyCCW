@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import math
+import re
 import struct
 import threading
 from dataclasses import dataclass
@@ -16,6 +17,35 @@ from fireflyccw.voice.settings import resolve_emotion_reference
 
 class GPTSoVITSError(RuntimeError):
     """Raised when local GPT-SoVITS synthesis or weight switching fails."""
+
+
+def resolve_gptsovits_text_lang(text: str, configured: str = "zh") -> str:
+    """Avoid automatic language detection for unambiguous Chinese and English."""
+    configured = configured or "auto"
+    if configured not in ("zh", "auto"):
+        return configured
+    if re.search(r"[\u3040-\u30ff\uac00-\ud7af]", text):
+        return configured
+
+    has_han = bool(re.search(r"[\u4e00-\u9fff]", text))
+    has_latin = bool(re.search(r"[A-Za-z]", text))
+    if has_han:
+        return "zh" if has_latin else "all_zh"
+    if configured == "auto" and has_latin:
+        return "en"
+    return configured
+
+
+def resolve_gptsovits_split_method(text: str, configured: str = "cut5") -> str:
+    """Keep short streamed sentences intact instead of splitting again at commas."""
+    if (
+        configured == "cut5"
+        and "\n" not in text
+        and len(text.strip()) <= 32
+        and len(re.findall(r"[。！？!?]", text)) <= 1
+    ):
+        return "cut0"
+    return configured
 
 
 @dataclass(frozen=True)
@@ -278,11 +308,11 @@ class GPTSoVITSClient:
 
         return {
             "text": text,
-            "text_lang": str(gs.get("text_lang") or "auto"),
+            "text_lang": resolve_gptsovits_text_lang(text, gs.get("text_lang", "zh")),
             "ref_audio_path": ref["ref_audio_path"],
             "prompt_lang": ref["prompt_lang"],
             "prompt_text": ref["prompt_text"],
-            "text_split_method": str(gs.get("text_split_method") or "cut5"),
+            "text_split_method": resolve_gptsovits_split_method(text, gs.get("text_split_method") or "cut5"),
             "speed_factor": float(gs.get("speed_factor") or 1.0),
             "top_k": int(gs.get("top_k") or 15),
             "top_p": float(gs.get("top_p") or 1.0),
@@ -303,7 +333,7 @@ class GPTSoVITSClient:
             "prompt_text": ref["prompt_text"],
             "prompt_language": ref["prompt_lang"],
             "text": text,
-            "text_language": str(gs.get("text_lang") or "auto"),
+            "text_language": resolve_gptsovits_text_lang(text, gs.get("text_lang", "zh")),
             "top_k": int(gs.get("top_k") or 15),
             "top_p": float(gs.get("top_p") or 1.0),
             "temperature": float(gs.get("temperature") or 1.0),

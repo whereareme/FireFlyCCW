@@ -71,7 +71,27 @@ def test_themes_css_uses_all_stage_assets_and_styles_active_chat_globally():
     assert ".welcome-stage-art::after" in css
     assert "position: fixed;" in css
     assert ":has(> main:not(.empty)) > .welcome-stage-art" in css
-    assert "backdrop-filter: blur(" in css
+    chrome = [
+        f'html[data-theme="{mode}"][data-firefly-theme] {panel}'
+        for mode in ("dark", "light")
+        for panel in (".sidebar", ".topbar")
+    ]
+    for selector in (
+        *chrome,
+        "#composer",
+        ".message.user",
+        ".message.assistant .message-bubble",
+        "#firefly-theme-popover",
+        ".voice-play-btn",
+    ):
+        fill = re.search(
+            re.escape(selector) + r"\s*\{[^{}]*background(?:-color)?:[^;{}]*"
+            r"color-mix\(in srgb, var\(--[\w-]+\) (\d+)%, transparent\)",
+            css,
+        )
+        assert fill and 74 <= int(fill[1]) < 100, selector
+    assert re.search(r"body\.window-dragging[^{}]*\{[^{}]*animation-play-state: paused !important;", css)
+    assert re.search(r"body\.window-dragging[^{}]*\{[^{}]*transition-duration: 0ms !important;", css)
     assert "1px dashed" not in css
     for selector in (
         ".turn-nav-dot",

@@ -68,10 +68,11 @@ window.FireflyWritingPane = (() => {
     const terminalOpen = Boolean(terminal && !terminal.hidden);
     const codeMemoryOpen = Boolean(codeMemory && !codeMemory.hidden);
     const codeReviewOpen = Boolean(mode === "code" && codeReview && !codeReview.hidden);
+    const libraryOpen = Boolean(document.body?.classList?.contains("library-workspace-open"));
     const readingOpen = Boolean(window.FireflyReading && reading && !reading.hidden);
     const novelOpen = Boolean(window.FireflyNovel && novel && !novel.hidden);
     const memoryOpen = Boolean(memory && !memory.hidden);
-    const sidebarOpen = Boolean(isProject && !reviewing && (explorerOpen || terminalOpen || (mode === "code" && (codeMemoryOpen || codeReviewOpen)) || (writing && (readingOpen || novelOpen || memoryOpen))));
+    const sidebarOpen = Boolean(isProject && !reviewing && !libraryOpen && (explorerOpen || terminalOpen || (mode === "code" && (codeMemoryOpen || codeReviewOpen)) || (writing && (readingOpen || novelOpen || memoryOpen))));
     if ($("writing-reading-toggle")) $("writing-reading-toggle").hidden = !writing || track === "novel";
     if ($("writing-novel-toggle")) $("writing-novel-toggle").hidden = !writing || track !== "novel";
     if ($("writing-memory-toggle")) $("writing-memory-toggle").hidden = !writing;
@@ -93,7 +94,7 @@ window.FireflyWritingPane = (() => {
       if (sidebarOpen && !dragging) applyWidth(savedWidth ?? currentWidth, false);
     }
     if (toggle) {
-      toggle.hidden = !isProject || reviewing;
+      toggle.hidden = !isProject || reviewing || libraryOpen;
       toggle.setAttribute("aria-expanded", String(sidebarOpen));
       toggle.title = `${sidebarOpen ? "收起" : "展开"}右侧${panelName}面板`;
       toggle.setAttribute("aria-label", toggle.title);
@@ -134,10 +135,12 @@ window.FireflyWritingPane = (() => {
     const changed = mode !== next;
     mode = next || "chat";
     if (mode !== "code") closeCodeReview();
+    if (changed && mode === "chat") window.FireflyLibrary?.setLibraryOpen?.(false);
     if (changed && mode === "code") {
       const wasOpen = ["writing-reading-panel", "writing-novel-panel", "writing-memory-panel"]
         .some(id => $(id) && !$(id).hidden);
       window.FireflyReading?.setReadingOpen(false);
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.FireflyNovel?.setNovelOpen(false);
       window.FireflyMemory?.setWritingOpen(false);
       if ($("code-terminal-panel")) $("code-terminal-panel").hidden = true;
@@ -156,6 +159,7 @@ window.FireflyWritingPane = (() => {
   function setTrack(next) {
     track = next === "novel" ? "novel" : "academic";
     if (mode === "writing") {
+      if (track === "novel") window.FireflyLibrary?.setLibraryOpen?.(false);
       if (track === "novel" && $("writing-reading-panel") && !$("writing-reading-panel").hidden) {
         window.FireflyNovel?.setNovelOpen(true);
       } else if (track === "academic" && $("writing-novel-panel") && !$("writing-novel-panel").hidden) {
@@ -259,6 +263,7 @@ window.FireflyWritingPane = (() => {
       window.workspaceUI?.setOpen(false);
       closeCodeReview();
       window.FireflyReading?.setReadingOpen(false);
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.FireflyNovel?.setNovelOpen(false);
       window.FireflyMemory?.setWritingOpen(false);
       if ($("code-memory-panel")) $("code-memory-panel").hidden = true;
@@ -278,6 +283,7 @@ window.FireflyWritingPane = (() => {
       closeCodeReview();
       if ($("code-terminal-panel")) $("code-terminal-panel").hidden = true;
       window.FireflyReading?.setReadingOpen(false);
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.FireflyNovel?.setNovelOpen(false);
       window.FireflyMemory?.setWritingOpen(false);
       lastTab = "code-memory";
@@ -339,6 +345,7 @@ window.workspaceUI = (() => {
       const codeReview = $("code-review-panel");
       if (codeReview) codeReview.hidden = true;
       window.FireflyReading?.setReadingOpen(false);
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.FireflyNovel?.setNovelOpen(false);
       window.FireflyMemory?.setWritingOpen(false);
     }

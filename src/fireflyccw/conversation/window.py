@@ -14,12 +14,16 @@ import sys
 import time
 import inspect
 from datetime import datetime
+from importlib.metadata import entry_points
 from dataclasses import dataclass, field
 from collections import Counter, defaultdict, OrderedDict
 from pathlib import Path
 from threading import Event
 from threading import Lock
 from uuid import uuid4
+
+if sys.platform == "win32":
+    import ctypes.wintypes
 
 from PySide6.QtCore import (
     Q_ARG, QBuffer, QCoreApplication, QEvent, QIODevice, QMetaObject, QObject, QThread,
@@ -71,6 +75,7 @@ from fireflyccw.memory import (
 from fireflyccw.memory.middleware import message_text
 from fireflyccw.writing.reading_bridge import ReadingBridge
 from fireflyccw.writing.novel_bridge import NovelBridge
+from fireflyccw.writing.library_bridge import LibraryBridge, open_library_path
 from fireflyccw.writing.templates import apply_academic_template, list_academic_templates
 from fireflyccw.live2d.model import infer_chat_mood
 
@@ -217,6 +222,7 @@ class RequestWorker(QThread):
     composeCompleted = Signal(str, str)
     readingUpdated = Signal(str)
     novelUpdated = Signal(str)
+    libraryUpdated = Signal(str)
     memoryUpdated = Signal(str)
     progressed = Signal(str, int, object, bool)
     reviewStarted = Signal(str, str, bool)
@@ -695,6 +701,8 @@ class RequestWorker(QThread):
                     self.readingUpdated.emit("reading")
                 if names & {"save_story_bible", "save_character", "save_plot_thread", "save_chapter_card"}:
                     self.novelUpdated.emit("novel")
+                if names & {"add_library_item"}:
+                    self.libraryUpdated.emit("library")
                 if "promote_note_to_writing_memory" in names:
                     self.memoryUpdated.emit("writing")
                 if "save_chat_memory" in names:
@@ -854,6 +862,7 @@ class ConversationBridge(QObject):
     memoryUpdated = Signal(str)
     readingUpdated = Signal(str)
     novelUpdated = Signal(str)
+    libraryUpdated = Signal(str)
     thinkingTranslated = Signal(str, int, object)
     approvalRequested = Signal(str)
     terminalUpdated = Signal(str)
@@ -3050,6 +3059,7 @@ class ConversationBridge(QObject):
         worker.composeCompleted.connect(self.compose_result)
         worker.readingUpdated.connect(self.readingUpdated, Qt.ConnectionType.QueuedConnection)
         worker.novelUpdated.connect(self.novelUpdated, Qt.ConnectionType.QueuedConnection)
+        worker.libraryUpdated.connect(self.libraryUpdated, Qt.ConnectionType.QueuedConnection)
         worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
         if mode == "chat":
             self.mood.emit("thinking")
@@ -3304,15 +3314,16 @@ class ConversationBridge(QObject):
 
 
 class ConversationWindow(QMainWindow):
+    _WM_ENTERSIZEMOVE = 0x0231
+    _WM_EXITSIZEMOVE = 0x0232
+    _window_dragging = False
+    _window_theme_signature = None
+    _dwm_titlebar = None
+
     def __init__(self, *, root: Path = DATA_ROOT, model_factory=None, settings_path=None, settings_environ=None, desktop=None):
         super().__init__()
         self.restart_requested = False
         self.setWindowTitle("FireFlyCCW")
-        for icon_name in ("firefly_avatar.ico", "firefly_avatar.png"):
-            icon_path = WEB / "assets" / icon_name
-            if icon_path.is_file():
-                self.setWindowIcon(QIcon(str(icon_path)))
-                break
         self.resize(1220, 800)
         self.setMinimumSize(780, 560)
         self.view = AttachmentWebView(self)
@@ -3379,6 +3390,15 @@ class ConversationWindow(QMainWindow):
         self._freeze_timer.setSingleShot(True)
         self._freeze_timer.timeout.connect(self._freeze_if_hidden)
         self.channel.registerObject("novel", self.novel)
+        self.library = LibraryBridge(
+            self.bridge, self,
+            file_picker=lambda title, start, flt: QFileDialog.getOpenFileName(self, title, start, flt)[0],
+            folder_picker=self.bridge.folder_picker,
+            open_path=open_library_path,
+            reveal_path=lambda target: _reveal_local_path(Path(target)),
+        )
+        self.bridge.libraryUpdated.connect(self.library.notify_updated, Qt.ConnectionType.QueuedConnection)
+        self.channel.registerObject("library", self.library)
         self.voice_controller = VoiceController(
             settings=VoiceSettings(path=root / "voice-settings.json", environ=settings_environ),
             parent=self,
@@ -3396,6 +3416,12 @@ class ConversationWindow(QMainWindow):
             open_path=lambda target: QDesktopServices.openUrl(QUrl.fromLocalFile(target)),
         )
         self.channel.registerObject("voice", self.voice)
+        # Optional local extensions register their channel objects before the page loads.
+        for extension in entry_points(group="fireflyccw.window"):
+            try:
+                extension.load()(self)
+            except Exception:
+                logger.exception("Could not load window extension %s", extension.name)
         QTimer.singleShot(450, self.voice_controller.maybe_auto_start_engine)
         self.view.page().setWebChannel(self.channel)
         self.setCentralWidget(self.view)
@@ -3413,7 +3439,33 @@ class ConversationWindow(QMainWindow):
         }
         dark_bg, light_bg = default_bgs.get(firefly_theme, default_bgs["classic"])
         background = prefs.get("custom_bg") or (dark_bg if dark else light_bg)
-        self.view.page().setBackgroundColor(QColor(background))
+        previous = self._window_theme_signature
+        if previous is None or previous[2] != background:
+            self.view.page().setBackgroundColor(QColor(background))
+        if previous is None or previous[1] != firefly_theme:
+            self._apply_window_icon(firefly_theme)
+        self._window_theme_signature = (dark, firefly_theme, background)
+
+        # Wait for the first show, and reapply if Qt recreates the native window.
+        if sys.platform == "win32" and self.isVisible():
+            try:
+                hwnd = int(self.winId())
+                if self._dwm_titlebar == (hwnd, dark):
+                    return
+                wintypes = getattr(ctypes, "wintypes", None)
+                handle = wintypes.HWND(hwnd) if wintypes is not None else ctypes.c_void_p(hwnd)
+                value = ctypes.c_int(1 if dark else 0)
+                dwmapi = ctypes.windll.dwmapi
+                for attribute in (20, 19):
+                    if dwmapi.DwmSetWindowAttribute(
+                        handle, attribute, ctypes.byref(value), ctypes.sizeof(value)
+                    ) == 0:
+                        self._dwm_titlebar = (hwnd, dark)
+                        break
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                pass
+
+    def _apply_window_icon(self, firefly_theme):
         theme_icons = {
             "spring": WEB / "assets" / "themes" / "spring_avatar.png",
             "afterflare": WEB / "assets" / "themes" / "afterflare_avatar.png",
@@ -3432,25 +3484,32 @@ class ConversationWindow(QMainWindow):
             app = QApplication.instance()
             if app is not None:
                 app.setWindowIcon(icon)
-        if sys.platform == "win32":
-            try:
-                hwnd = int(self.winId())
-                value = ctypes.c_int(1 if dark else 0)
-                dwmapi = ctypes.windll.dwmapi
-                for attribute in (20, 19):
-                    if dwmapi.DwmSetWindowAttribute(
-                        hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)
-                    ) == 0:
-                        break
-            except Exception:
-                pass
 
-    def _set_page_hidden_class(self, hidden: bool):
+    def nativeEvent(self, eventType, message):
+        if sys.platform == "win32" and bytes(eventType) == b"windows_generic_MSG":
+            wintypes = getattr(ctypes, "wintypes", None)
+            try:
+                address = int(message)
+                code = wintypes.MSG.from_address(address).message if address and wintypes is not None else None
+            except (TypeError, ValueError, OverflowError, OSError):
+                code = None
+            if code in (self._WM_ENTERSIZEMOVE, self._WM_EXITSIZEMOVE):
+                # Windows uses the same loop for live resize. Keep widget repaints enabled.
+                self._set_window_dragging(code == self._WM_ENTERSIZEMOVE)
+        return super().nativeEvent(eventType, message)
+
+    def _set_window_dragging(self, active: bool):
+        if self._window_dragging == active or (active and getattr(self, "_shutdown_done", False)):
+            return
+        self._window_dragging = active
+        self._set_page_class("window-dragging", active)
+
+    def _set_page_class(self, name: str, active: bool):
         try:
             page = self.view.page()
             if isValid(page):
                 page.runJavaScript(
-                    f"document.body && document.body.classList.toggle('page-hidden', {'true' if hidden else 'false'});"
+                    f"document.body && document.body.classList.toggle('{name}', {'true' if active else 'false'});"
                 )
         except RuntimeError:
             pass
@@ -3463,7 +3522,7 @@ class ConversationWindow(QMainWindow):
                 page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
         except RuntimeError:
             pass
-        self._set_page_hidden_class(False)
+        self._set_page_class("page-hidden", False)
 
     def _freeze_if_hidden(self):
         if (
@@ -3484,16 +3543,22 @@ class ConversationWindow(QMainWindow):
             pass
         gc.collect()
 
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
+            self._set_window_dragging(False)
+        super().changeEvent(event)
+
     def hideEvent(self, event):
+        self._set_window_dragging(False)
         super().hideEvent(event)
         if not getattr(self, "_shutdown_done", False):
-            self._set_page_hidden_class(True)
+            self._set_page_class("page-hidden", True)
             self._freeze_timer.start(15000)
 
     def showEvent(self, event):
         self._wake_webengine()
         super().showEvent(event)
-        self._apply_window_theme(self.preferences.current()["theme"])
+        self._apply_window_theme(self.preferences.current())
 
     def reveal(self):
         self._wake_webengine()
@@ -3505,6 +3570,7 @@ class ConversationWindow(QMainWindow):
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
+        self._set_window_dragging(False)
         self._freeze_timer.stop()
         self.bridge._shutting_down = True
         for key in list(self.bridge._chat_bursts):
@@ -3568,7 +3634,9 @@ class ConversationWindow(QMainWindow):
         QCoreApplication.processEvents()
         if not self.bridge.stop_memory():
             logger.warning("ConversationBridge background queues did not stop cleanly before shutdown")
+        self.library.stop_tasks()
         for signal, slot in (
+            (self.bridge.libraryUpdated, self.library.notify_updated),
             (self.bridge.novelUpdated, self.novel.notify_updated),
             (self.bridge.readingUpdated, self.reading.notify_updated),
             (self.bridge.memoryUpdated, self.memory.notify_updated),

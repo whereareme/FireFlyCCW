@@ -226,6 +226,7 @@ window.reviewUI = (() => {
     if (el("review-open")) el("review-open").setAttribute("aria-expanded", String(presentation !== "closed"));
   }
   function hideOtherCodeTabs() {
+    window.FireflyLibrary?.setLibraryOpen?.(false);
     window.workspaceUI?.setOpen?.(false);
     if (el("code-terminal-panel")) el("code-terminal-panel").hidden = true;
     if (el("code-memory-panel")) el("code-memory-panel").hidden = true;
@@ -249,6 +250,7 @@ window.reviewUI = (() => {
     else if (current) render(current);
   }
   function openFullscreen({refreshData = true} = {}) {
+    window.FireflyLibrary?.setLibraryOpen?.(false);
     const wasClosed = presentation === "closed";
     presentation = "fullscreen";
     visible = true;

@@ -894,6 +894,7 @@ window.FireflyMemory = (() => {
     $("writing-memory-toggle").setAttribute("aria-expanded", String(writingOpen));
     if (writingOpen) {
       window.FireflyWritingPane?.setLastTab("memory");
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.workspaceUI?.setOpen(false, true);
       window.FireflyReading?.setReadingOpen(false);
       window.FireflyNovel?.setNovelOpen(false);

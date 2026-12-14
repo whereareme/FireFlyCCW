@@ -107,7 +107,7 @@ DEFAULTS: dict[str, Any] = {
         "ref_audio_path": "",
         "prompt_text": "",
         "prompt_lang": "zh",
-        "text_lang": "auto",
+        "text_lang": "zh",
         "text_split_method": "cut5",
         "speed_factor": 1.0,
         "top_k": 12,

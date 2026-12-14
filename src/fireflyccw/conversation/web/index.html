@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="novel.css">
   <link rel="stylesheet" href="code.css">
   <link rel="stylesheet" href="project-editor.css">
+  <link rel="stylesheet" href="library.css">
   <link rel="stylesheet" href="editor-code.css">
   <link rel="stylesheet" href="editor-writing.css">
   <link rel="stylesheet" href="emoji-picker.css">
@@ -37,6 +38,7 @@
   <script defer src="usage.js"></script>
   <script defer src="memory.js"></script>
   <script defer src="reading.js"></script>
+  <script defer src="library.js"></script>
   <script defer src="novel.js"></script>
   <script defer src="turn-nav.js"></script>
   <script defer src="emoji-picker.js"></script>
@@ -62,6 +64,15 @@
         <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>
       </button>
     </header>
+    <nav id="writing-sidebar-switch" aria-label="写作工作区" hidden>
+      <button id="writing-projects-tab" type="button" aria-pressed="true" aria-controls="history">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 2h9v12H3z"/></svg>写作项目
+      </button>
+      <button id="writing-library-toggle" type="button" title="打开文献管理" aria-label="文献库" aria-controls="library-sidebar-pane writing-library-panel" aria-expanded="false" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h4v16H3zM7 6h4v14H7zM13 5l4-1 4 15-4 1zM3 9h4m0 7h4m5 0 4-1"/></svg>
+        <span>文献库</span><span id="writing-library-badge" hidden aria-live="polite"></span>
+      </button>
+    </nav>
     <button id="new" class="new-button">
       <svg viewBox="0 0 24 24"><path d="M12 5H5v14h14v-7M14 4l6 6M10 14l2-5 6-6 4 4-6 6z"/></svg>
       <span>新对话</span>
@@ -81,6 +92,19 @@
       <div class="list-heading" id="list-heading">聊天记录</div>
     </div>
     <nav id="history" aria-label="会话历史" aria-labelledby="list-heading"></nav>
+    <div id="library-sidebar-pane" class="sidebar-library" hidden>
+      <nav id="library-tree" aria-label="文库分类">
+        <div id="library-views"></div>
+        <div class="lib-row lib-section"><h3>我的分类</h3><button type="button" id="library-new">+ 新建</button></div>
+        <form id="library-folder-form" hidden>
+          <label><span id="library-folder-label"></span><input name="folder" required maxlength="160" autocomplete="off"></label>
+          <div class="lib-row"><button type="submit" class="lib-primary">确定</button><button type="button" id="library-folder-cancel">取消</button></div>
+        </form>
+        <div id="library-folders"></div>
+        <h3 class="lib-section">已连接的文库</h3>
+        <div id="library-sources"></div>
+      </nav>
+    </div>
     <button id="companion-card" class="companion-presence" type="button" title="打开设置中的桌面角色">
       <span class="companion-status-dot" aria-hidden="true"></span>
       <span class="companion-copy">
@@ -509,6 +533,198 @@
           </form>
         </div>
       </div>
+      <section id="writing-library-panel" class="writing-library-panel" hidden aria-label="文献管理">
+        <div id="library-list-view">
+          <header class="lib-toolbar">
+            <div class="lib-row">
+              <h2>文献管理</h2><span id="writing-library-count" class="lib-clip"></span>
+              <button type="button" id="writing-library-refresh" title="刷新文献列表">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6L20 9M20 4v5h-5"/></svg>刷新
+              </button>
+            </div>
+            <div class="lib-row lib-search">
+              <input type="search" id="writing-library-search" placeholder="标题、作者、期刊、DOI、分区" aria-label="搜索文献" autocomplete="off">
+              <button type="button" id="library-detail-toggle" aria-controls="library-inspector" aria-expanded="false">详情</button>
+            </div>
+            <div class="lib-row lib-wrap lib-ai-tools">
+              <button type="button" id="library-batch-translate">AI 翻译</button>
+              <button type="button" id="library-ai-model-btn" aria-haspopup="dialog" aria-controls="library-ai-dialog"><span class="lib-clip">翻译模型: 跟随写作</span></button>
+              <button type="button" id="library-open-qa">AI 问答</button>
+            </div>
+            <div class="lib-row lib-wrap">
+              <button type="button" class="lib-primary" id="writing-library-add">+ 添加文献</button>
+              <button type="button" id="writing-library-connect">连接 Zotero / EndNote</button>
+              <button type="button" id="writing-library-sync" disabled>同步全部</button>
+            </div>
+          </header>
+          <div id="library-ai-progress-bar" class="lib-row lib-strip" hidden>
+            <progress id="library-ai-progress" aria-label="批量翻译进度"></progress>
+            <span id="library-ai-progress-text" class="lib-clip" role="status"></span>
+            <button type="button" id="library-ai-stop">停止</button>
+            <button type="button" id="library-ai-dismiss" hidden>收起</button>
+          </div>
+          <div id="library-selection-bar" class="lib-row lib-wrap lib-strip" hidden>
+            <strong id="library-selection-count"></strong>
+            <button type="button" id="library-selection-translate" title="覆盖已选文献的已有标题翻译，包括手动翻译">AI 翻译选中标题</button>
+            <button type="button" id="library-selection-qa">多篇对比问答</button>
+            <button type="button" id="library-selection-send">发给主写作对话</button>
+            <button type="button" id="library-selection-copy">复制引文</button>
+            <button type="button" id="library-selection-clear">取消选择</button>
+          </div>
+          <p id="writing-library-status" class="lib-status" role="status" aria-live="polite"></p>
+          <div class="lib-workspace">
+            <section class="lib-center" aria-label="文献列表">
+              <div id="library-scroll">
+                <table class="lib-table" aria-label="文献及附件">
+                  <thead><tr><th><label class="lib-row"><input id="library-select-all" type="checkbox" aria-label="全选已加载文献">标题</label></th><th>标题翻译</th><th>创建者</th><th>期刊与期刊标签</th><th>附件与操作</th></tr></thead>
+                  <tbody id="library-rows"></tbody>
+                </table>
+                <div class="lib-empty" id="library-empty" hidden></div>
+                <button id="library-more" type="button" hidden>加载更多</button>
+              </div>
+            </section>
+            <aside id="library-inspector" aria-label="文献详情" hidden>
+              <nav class="lib-row lib-inspector-tabs" aria-label="文献详情与问答">
+                <button type="button" id="library-details-tab" aria-controls="library-details-pane" aria-pressed="true">详情与翻译</button>
+                <button type="button" id="library-qa-tab" aria-controls="library-qa-pane" aria-pressed="false">AI 问答</button>
+                <button type="button" id="library-detail-close" aria-label="收起详情">×</button>
+              </nav>
+              <div id="library-details-pane">
+                <div id="library-info"></div>
+                <div id="library-detail-content" hidden>
+                  <section class="lib-row lib-wrap">
+                    <button id="library-send" class="lib-primary" type="button">发给写作助手精读</button>
+                    <select id="library-format" aria-label="引文格式">
+                      <option value="gbt7714">GB/T 7714</option><option value="bibtex">BibTeX</option><option value="apa">APA</option>
+                    </select>
+                    <button type="button" id="library-copy">复制引文</button>
+                  </section>
+                  <div class="lib-row lib-section"><h3>附件</h3><button type="button" id="library-attach">+ 添加附件</button></div>
+                  <div id="library-files"></div>
+                  <form id="library-edit-form">
+                    <div class="lib-fields"></div>
+                    <div class="lib-wide lib-row lib-title-edit">
+                      <button type="button" id="library-translate-title">AI 翻译标题</button>
+                    </div>
+                    <section id="library-ai-abstract" class="lib-wide">
+                      <div class="lib-row lib-section lib-wrap">
+                        <h3>AI 摘要与速览</h3>
+                        <button type="button" id="library-translate-abstract">AI 翻译摘要与速览</button>
+                      </div>
+                      <div class="lib-card"><strong>AI 核心速览</strong><p id="library-summary"></p></div>
+                      <label>中文摘要<textarea name="abstract_zh" rows="4" placeholder="可用 AI 翻译，也可手动编辑"></textarea></label>
+                    </section>
+                    <div class="lib-row lib-wrap lib-save">
+                      <button type="submit" class="lib-primary">保存修改</button>
+                      <button type="button" id="library-enrich">自动补全 IF/分区</button>
+                    </div>
+                  </form>
+                  <div class="lib-row lib-section" id="library-disposition"></div>
+                </div>
+              </div>
+              <section id="library-qa-pane" hidden>
+                <div class="lib-qa-scope">
+                  <div class="lib-row lib-wrap">
+                    <button type="button" id="library-qa-current">当前单篇</button>
+                    <button type="button" id="library-qa-checked">已勾选</button>
+                  </div>
+                  <div id="library-qa-papers" class="lib-row lib-wrap"></div>
+                  <div id="library-qa-prompts" class="lib-row lib-wrap">
+                    <button type="button">总结核心创新与局限</button>
+                    <button type="button">提取实验方法与关键指标</button>
+                    <button type="button" id="library-qa-compare">对比所选文献方法差异</button>
+                  </div>
+                </div>
+                <div id="library-qa-messages" role="log" aria-label="文献问答历史"></div>
+                <form id="library-qa-form">
+                  <textarea id="library-qa-question" rows="3" aria-label="文献问题" placeholder="询问论文内容、数据或结论…" required></textarea>
+                  <div class="lib-row lib-wrap">
+                    <button type="submit" id="library-qa-submit" class="lib-primary">发送提问</button>
+                    <button type="button" id="library-qa-deepen">转到主写作对话深挖</button>
+                  </div>
+                </form>
+              </section>
+            </aside>
+          </div>
+        </div>
+        <section id="library-reader-view" aria-label="PDF 阅读器" hidden>
+          <header class="lib-reader-header">
+            <div class="lib-row lib-wrap">
+              <button type="button" id="library-pdf-back">← 返回列表</button>
+              <div class="lib-pdf-heading">
+                <h2 id="library-pdf-title" class="lib-clip"></h2>
+                <p id="library-pdf-filename" class="lib-clip"></p>
+              </div>
+              <div class="lib-row lib-segment" aria-label="阅读模式" role="group">
+                <button type="button" data-pdf-mode="original" aria-pressed="true">原文</button>
+                <button type="button" data-pdf-mode="bilingual" aria-pressed="false">双语</button>
+                <button type="button" data-pdf-mode="translated" aria-pressed="false">仅译文</button>
+              </div>
+              <div class="lib-row">
+                <button type="button" id="library-pdf-outline-toggle" aria-expanded="false" aria-controls="library-pdf-outline">目录</button>
+                <button type="button" id="library-pdf-side-toggle" aria-expanded="false" aria-controls="library-pdf-side" title="右侧栏：划词、标注与本篇问答">阅读助手</button>
+                <button type="button" id="library-pdf-external" aria-label="外部打开" title="外部打开 PDF"><svg viewBox="0 0 24 24"><path d="M13 4h7v7m0-7-10 10m0-9H4v15h15v-6"/></svg></button>
+              </div>
+            </div>
+            <div class="lib-row lib-wrap lib-pdf-toolbar">
+              <div class="lib-row">
+                <button type="button" id="library-pdf-prev" title="上一页 (←)">上一页</button>
+                <label class="lib-row">第 <input type="number" id="library-pdf-page" min="1" aria-label="跳转页码" title="输入页码后按回车定位"> / <span id="library-pdf-count"></span> 页</label>
+                <button type="button" id="library-pdf-next" title="下一页 (→)">下一页</button>
+                <span class="lib-type" id="library-pdf-pages"></span>
+              </div>
+              <div class="lib-row">
+                <button type="button" id="library-pdf-minus" aria-label="缩小">−</button>
+                <button type="button" id="library-pdf-zoom" title="恢复 100%">100%</button>
+                <button type="button" id="library-pdf-plus" aria-label="放大">+</button>
+                <button type="button" id="library-pdf-fit" aria-pressed="true">适合宽度</button>
+              </div>
+              <div class="lib-row lib-wrap lib-pdf-tools">
+                <button type="button" id="library-pdf-translate" class="lib-primary">翻译本页</button>
+                <button type="button" id="library-pdf-model-btn" aria-haspopup="dialog" aria-controls="library-ai-dialog" title="切换翻译模型"><span class="lib-clip">跟随写作</span></button>
+                <button type="button" id="library-pdf-batch" aria-expanded="false" aria-controls="library-pdf-range">批量翻译多页</button>
+                <button type="button" id="library-pdf-figures">AI 图表解读</button>
+              </div>
+            </div>
+          </header>
+          <form id="library-pdf-range" class="lib-row lib-strip lib-wrap" hidden>
+            <button type="button" id="library-pdf-five">后 5 页</button>
+            <button type="button" id="library-pdf-all">整篇</button>
+            <label class="lib-row">第<input name="first" type="number" required min="1" aria-label="起始页">至<input name="last" type="number" required min="1" aria-label="结束页">页</label>
+            <label class="lib-row"><input type="checkbox" name="force">重翻已译页</label>
+            <button type="submit" class="lib-primary">开始翻译</button>
+            <span class="lib-clip" id="library-pdf-model"></span>
+          </form>
+          <div class="lib-row lib-strip" id="library-pdf-progress" hidden>
+            <progress aria-label="PDF 翻译进度"></progress><span role="status"></span>
+            <button type="button" id="library-pdf-stop">停止</button>
+          </div>
+          <p id="library-pdf-translation-status" class="lib-status lib-clip" role="status"></p>
+          <p id="library-pdf-status" class="lib-status" role="status"></p>
+          <div class="lib-workspace">
+            <nav id="library-pdf-outline" aria-label="PDF 目录" hidden></nav>
+            <div id="library-pdf-body" tabindex="0" role="region" aria-label="PDF 连续滚动阅读区"></div>
+            <aside id="library-pdf-side" aria-label="阅读助手" hidden>
+              <nav class="lib-row lib-inspector-tabs" aria-label="助手页签">
+                <button type="button" data-reader-tab="results" aria-pressed="true">划词与图表</button>
+                <button type="button" data-reader-tab="notes" aria-pressed="false">标注与笔记</button>
+                <button type="button" data-reader-tab="qa" aria-pressed="false">本篇问答</button>
+                <button type="button" id="library-pdf-side-close" aria-label="关闭阅读助手">×</button>
+              </nav>
+              <section id="library-pdf-results" class="lib-side-content" aria-live="polite"></section>
+              <section id="library-pdf-notes" class="lib-side-content" hidden>
+                <div class="lib-row"><input type="search" id="library-note-filter" placeholder="搜索摘录或批注" aria-label="筛选标注">
+                  <button type="button" id="library-notes-export" title="复制到剪贴板">导出 Markdown 笔记</button>
+                </div>
+                <div id="library-notes-list"></div>
+              </section>
+              <section id="library-pdf-qa" hidden></section>
+            </aside>
+          </div>
+          <div id="library-selection-popover" role="group" aria-label="划词与标注" hidden></div>
+          <div id="library-pdf-preview" hidden></div>
+        </section>
+      </section>
       <div id="writing-sidebar-resizer" class="writing-sidebar-resizer" role="separator" aria-orientation="vertical" aria-label="调整右侧栏宽度" aria-valuemin="300" aria-valuemax="960" aria-valuenow="372" tabindex="0" title="拖动调整右侧栏宽度（双击恢复默认）" hidden></div>
       <aside id="writing-right-sidebar" class="writing-right-sidebar" hidden aria-label="写作右侧栏">
         <header class="writing-sidebar-header">
@@ -2259,6 +2475,124 @@
       </div>
     </form>
   </dialog>
+  <dialog id="library-ai-dialog" class="lib-dialog" aria-labelledby="library-ai-title">
+    <header class="lib-row"><h2 id="library-ai-title">翻译模型</h2><button type="button" data-lib-close aria-label="关闭">×</button></header>
+    <form id="library-ai-form" class="lib-dialog-body">
+      <section id="library-batch-settings" hidden>
+        <label>翻译范围
+          <select name="scope" aria-label="翻译范围">
+            <option value="checked">已勾选文献</option>
+            <option value="list">当前列表（含未加载的匹配项）</option>
+          </select>
+        </label>
+        <label class="lib-check"><input type="checkbox" name="abstract">同时翻译摘要</label>
+        <label class="lib-check"><input type="checkbox" name="overwrite">重翻所有已有标题（含手动翻译）</label>
+      </section>
+      <label>翻译模型
+        <select name="mode" aria-label="翻译模型模式">
+          <option value="inherit_writing">默认跟随写作模式当前模型</option>
+          <option value="custom">指定自定义模型</option>
+        </select>
+      </label>
+      <p id="library-writing-model"></p>
+      <div class="lib-fast-model">
+        <label class="lib-check"><input type="checkbox" name="prefer_fast_model" checked aria-describedby="library-fast-model-hint">翻译时自动优先使用同档案极速模型（Flash）</label>
+        <p id="library-fast-model-hint"></p>
+      </div>
+      <label id="library-model-choice" hidden>API 档案与模型
+        <select name="model" aria-label="API 档案与模型"></select>
+      </label>
+      <label class="lib-check"><input type="checkbox" name="zotero">批量翻译时自动覆盖 Zotero 导入的旧翻译</label>
+      <p id="library-batch-hint" hidden>模型和 Zotero 覆盖偏好将同时保存。问答使用写作模型。</p>
+      <button type="submit" class="lib-primary">保存设置</button>
+    </form>
+    <p class="lib-status" role="status"></p>
+  </dialog>
+  <template id="review-open-label"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM8 9h8M8 13h5"/></svg><span>审视</span></template>
+  <template id="provider-empty-label"><span class="provider-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5Z"/><path d="M8 10h8M8 14h5"/></svg></span><strong>尚未配置模型提供商</strong><span>添加一个 API 接口后，就可以为不同模式分配模型。</span></template>
+  <template id="library-fields-template">
+    <label class="lib-wide">原标题 *<textarea name="title" rows="2" required></textarea></label>
+    <label class="lib-wide">中文标题<input name="title_zh" placeholder="可选"></label>
+    <label>第一作者<input name="first_author"></label>
+    <label>通讯作者<input name="corresponding_author" placeholder="可选"></label>
+    <label class="lib-wide">全部作者<textarea name="authors" rows="2" placeholder="逗号或换行分隔"></textarea></label>
+    <label>期刊<input name="journal"></label>
+    <label>年份<input type="number" name="year" min="1" max="9999"></label>
+    <label class="lib-wide">DOI<input name="doi" spellcheck="false"></label>
+    <label>影响因子 IF<input name="impact_factor" placeholder="留空自动匹配"></label>
+    <label>SCI / JCR 分区<input name="jcr_quartile" placeholder="留空自动匹配"></label>
+    <label class="lib-wide">中科院分区<input name="cas_partition" placeholder="留空自动匹配"></label>
+    <fieldset class="lib-wide"><legend>所属分类</legend><div class="lib-choices"></div></fieldset>
+    <label class="lib-wide">摘要<textarea name="abstract" rows="4"></textarea></label>
+    <label class="lib-wide">笔记<textarea name="notes" rows="3"></textarea></label>
+  </template>
+  <dialog id="library-add-dialog" class="lib-dialog" aria-labelledby="library-add-title">
+    <header class="lib-row"><h2 id="library-add-title">添加 / 导入文献</h2><button type="button" data-lib-close aria-label="关闭">×</button></header>
+    <nav class="lib-tabs" aria-label="添加方式">
+      <button type="button" aria-controls="library-manual" aria-pressed="true">手动添加</button>
+      <button type="button" aria-controls="library-lookup" aria-pressed="false">DOI / arXiv / 标题</button>
+      <button type="button" aria-controls="library-import" aria-pressed="false">从文件导入</button>
+    </nav>
+    <div class="lib-dialog-body">
+      <form id="library-manual">
+        <div class="lib-fields"></div>
+        <div class="lib-save"><button class="lib-primary" type="submit">添加文献</button></div>
+      </form>
+      <form id="library-lookup" hidden>
+        <label>DOI、arXiv 号或论文标题<input name="query" required placeholder="10.… / 2401.12345 / 论文标题"></label>
+        <p>检索元数据、作者与期刊指标，导入到<span class="lib-destination"></span>。</p>
+        <button class="lib-primary" type="submit">自动检索并导入</button>
+      </form>
+      <section id="library-import" hidden>
+        <p>支持 BibTeX (.bib)、RIS (.ris)、EndNote Tagged (.enw)、EndNote XML (.xml)、CSL-JSON (.json) 和 PDF (.pdf)。</p>
+        <p>导入到<span class="lib-destination"></span>，文献列表文件可批量导入。</p>
+        <button class="lib-primary" type="button" id="library-import-file">选择文件并导入</button>
+      </section>
+    </div>
+    <p class="lib-status" role="status"></p>
+  </dialog>
+  <dialog id="library-connect-dialog" class="lib-dialog" aria-labelledby="library-connect-title">
+    <header class="lib-row"><h2 id="library-connect-title">连接 Zotero / EndNote</h2><button type="button" data-lib-close aria-label="关闭">×</button></header>
+    <div class="lib-dialog-body">
+      <div class="lib-row lib-section"><h3>自动检测本机文献管理器</h3><button type="button" id="library-detect">重新检测</button></div>
+      <div id="library-detected"></div>
+      <nav class="lib-tabs" aria-label="手动连接方式">
+        <button type="button" aria-controls="library-zotero" aria-pressed="true">Zotero 本地直连</button>
+        <button type="button" aria-controls="library-api" aria-pressed="false">Zotero 7 本地 / 云端 API</button>
+        <button type="button" aria-controls="library-endnote" aria-pressed="false">EndNote 直连</button>
+      </nav>
+      <form id="library-zotero">
+        <p>选择 Zotero 数据目录，无锁读取 zotero.sqlite 与 PDF 附件。</p>
+        <div class="lib-row"><input name="location" required aria-label="Zotero 数据目录" placeholder="Zotero 数据目录"><button type="button" data-lib-browse>浏览目录…</button></div>
+        <button type="submit" class="lib-primary">连接并同步</button>
+      </form>
+      <form id="library-api" hidden>
+        <label>连接方式<select name="kind" aria-label="Zotero 接口">
+          <option value="zotero_local_api">Zotero 7 本地 API</option><option value="zotero_web">云端 Web API</option>
+        </select></label>
+        <div id="library-local-api">
+          <label>本地 API 地址<input type="url" name="base_url" value="http://127.0.0.1:23119" required></label>
+          <p>请启动 Zotero，并在高级设置中允许本机应用访问本地 API。</p>
+        </div>
+        <div id="library-web-api" hidden>
+          <label>Library Type<select name="library_type" aria-label="文库类型"><option value="users">个人文库</option><option value="groups">群组文库</option></select></label>
+          <label>User ID / Group ID<input name="user_id" inputmode="numeric" pattern="[0-9]+" required disabled></label>
+          <label>API Key（可选）<input name="api_key" type="password" autocomplete="off"></label>
+          <p>密钥仅保存在本机，保存后不会回传前端。</p>
+        </div>
+        <button type="submit" class="lib-primary">连接并同步</button>
+      </form>
+      <form id="library-endnote" hidden>
+        <label>文件类型<select name="kind" aria-label="EndNote 文件类型"><option value="endnote_local">EndNote 文库 (.enl)</option><option value="endnote_xml">EndNote XML (.xml)</option></select></label>
+        <p>读取文库分组与配套 .Data/PDF 附件，或使用 EndNote 导出的 XML 文件。</p>
+        <div class="lib-row"><input name="location" required aria-label="EndNote 文件路径" placeholder="文库文件路径"><button type="button" data-lib-browse>浏览文件…</button></div>
+        <button type="submit" class="lib-primary">连接并同步</button>
+      </form>
+      <h3 class="lib-section">已连接的文献管理器</h3>
+      <div id="library-connected"></div>
+    </div>
+    <p class="lib-status" role="status"></p>
+  </dialog>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
     <div class="confirm-shell">
       <header class="confirm-header">
@@ -2336,5 +2670,6 @@
     <button type="button" class="theme-popover-item" data-theme-choice="afterflare" aria-pressed="false"><img class="theme-popover-avatar" src="assets/themes/afterflare_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">流萤·末光</span><span class="theme-popover-tagline">星砂虹翼</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
     <button type="button" class="theme-popover-item" data-theme-choice="sam" aria-pressed="false"><img class="theme-popover-avatar" src="assets/themes/sam_avatar.png" alt="" draggable="false"><span class="theme-popover-copy"><span class="theme-popover-name">萨姆</span><span class="theme-popover-tagline">焦土铁骑</span></span><span class="theme-popover-swatches" aria-hidden="true"><i></i><i></i></span></button>
   </div>
+  <script type="module" src="vendor/pdfjs/pdfjs-bridge.mjs"></script>
 </body>
 </html>

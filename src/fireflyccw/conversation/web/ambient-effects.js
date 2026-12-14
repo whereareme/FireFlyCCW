@@ -367,7 +367,8 @@
     if (!ctx) return;
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let reducedMotion = motion.matches;
-    let pageActive = true, rafId = null, resizeRafId = null, lastTime = 0, elapsed = 0, fade = 0;
+    const dragging = () => document.body.classList.contains("window-dragging");
+    let pageActive = true, rafId = null, resizePending = false, lastTime = 0, elapsed = 0, fade = 0;
     let width = 0, height = 0, columnWidth = 0, dpr = 1, currentMode = "", currentKey = "";
     let focus = main.classList.contains("empty") ? 0 : 1;
     let frameCount = 0, burstCount = 0;
@@ -410,13 +411,14 @@
     }
 
     function active() {
-      return pageActive && !document.hidden && !reducedMotion && width > 0 && height > 0
+      return pageActive && !document.hidden && !reducedMotion && !dragging()
+        && (resizePending || (width > 0 && height > 0))
         && !document.body.classList.contains("reviewing") && !settings?.open
         && (!review || review.hidden || review.dataset.presentation === "docked");
     }
 
     function resize() {
-      resizeRafId = null;
+      resizePending = false;
       width = main.clientWidth;
       height = main.clientHeight;
       columnWidth = column?.clientWidth || width;
@@ -431,13 +433,13 @@
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
-      sync();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
     function scheduleResize() {
-      if (resizeRafId === null) resizeRafId = requestAnimationFrame(resize);
+      resizePending = true;
+      if (!dragging()) sync();
     }
 
     function addSpark(x, y, vx, vy, life, color, size = 1.2) {
@@ -693,9 +695,12 @@
 
     function frame(now) {
       rafId = null;
+      // Resizing clears the backing store, so redraw in this same frame.
+      const resizing = resizePending && !dragging();
+      if (resizing) resize();
       if (!active()) { sync(); return; }
       // Ambient motion needs only 30fps, including on high-refresh displays.
-      if (!lastTime || now - lastTime >= 1000 / 30) {
+      if (resizing || !lastTime || now - lastTime >= 1000 / 30) {
         const dt = lastTime ? Math.min(0.05, (now - lastTime) / 1000) : 0;
         lastTime = now;
         render(dt);
@@ -709,6 +714,11 @@
         if (rafId !== null) cancelAnimationFrame(rafId);
         rafId = null;
         lastTime = 0;
+        if (dragging()) {
+          // Keep the last frame and fade level, even across a monitor/DPR change.
+          resizePending = true;
+          return;
+        }
         fade = 0;
         pointer = null;
         sparks.length = transientButterflies.length = 0;

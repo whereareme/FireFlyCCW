@@ -571,7 +571,7 @@ function reviewCard(review, conversationId = "") {
   const open = document.createElement("button");
   open.type = "button";
   open.className = "inline-review-open";
-  open.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM8 9h8M8 13h5"/></svg><span>审视</span>`;
+  open.append($("review-open-label").content.cloneNode(true));
   open.onclick = () => window.reviewUI?.openAt(review.run_id, review.files[0]?.path || "");
   bar.append(toggle, open);
   card.append(bar, files);
@@ -1605,6 +1605,7 @@ function bindWritingTracks() {
         renderReadingMode();
         window.FireflyReading?.context(state);
         window.FireflyNovel?.context(state);
+        window.FireflyLibrary?.context?.(state);
         if (mode) {
           bridge?.setNovelMode(mode);
           setWritingModePopoverOpen(false);
@@ -1677,6 +1678,7 @@ function render(raw) {
   window.FireflyMemory?.context(state);
   window.FireflyReading?.context(state);
   window.FireflyNovel?.context(state);
+  window.FireflyLibrary?.context?.(state);
   const project = isProjectMode(state.mode), key = draftKey(state);
   const live = state.live?.conversation_id === state.active ? state.live : null;
   document.querySelector("main").classList.toggle("empty", !state.messages.length && !live && !isCurrentCompacting(state));
@@ -3725,7 +3727,7 @@ function renderProviders() {
   if (!profiles.length) {
     const empty = document.createElement("div");
     empty.className = "provider-empty-state";
-    empty.innerHTML = '<span class="provider-empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5Z"/><path d="M8 10h8M8 14h5"/></svg></span><strong>尚未配置模型提供商</strong><span>添加一个 API 接口后，就可以为不同模式分配模型。</span>';
+    empty.append($("provider-empty-label").content.cloneNode(true));
     const add = document.createElement("button");
     add.type = "button"; add.className = "secondary-button provider-empty-add"; add.textContent = "添加模型提供商";
     add.disabled = settingsBusy; add.onclick = () => openApiEditor("");
@@ -4058,6 +4060,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
   window.FireflyMemory?.init(channel.objects.memory, bridge);
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
   window.FireflyReading?.init(channel.objects.reading, bridge);
+  window.FireflyLibrary?.init?.(channel.objects.library, bridge);
   window.FireflyNovel?.init(channel.objects.novel, bridge);
   window.FireflyVoice?.init(channel.objects.voice);
   window.usageUI?.bind(channel.objects.usage);
@@ -4185,10 +4188,13 @@ new QWebChannel(qt.webChannelTransport, channel => {
   $("model").onclick = openComposerModel;
   document.addEventListener("keydown", event => {
     if (event.ctrlKey && event.key.toLowerCase() === "n" && !$("settings-dialog").open && !$("model-picker").open) {
-      event.preventDefault(); bridge.newConversation(); $("input").focus();
+      event.preventDefault();
+      window.FireflyLibrary?.setLibraryOpen?.(false);
+      bridge.newConversation(); $("input").focus();
     }
   });
   $("input").focus();
+  window.dispatchEvent(new CustomEvent("firefly:ready", {detail: channel.objects}));
 });
 (() => {
   const resizer = $("sidebar-resizer");

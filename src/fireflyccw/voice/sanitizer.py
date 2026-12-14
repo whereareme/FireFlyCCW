@@ -42,6 +42,7 @@ _EMOJI_RE = re.compile(
     "]+"
 )
 _SPEAKABLE_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afA-Za-z0-9]")
+_CORNER_QUOTES_RE = re.compile(r"[「」『』]")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 _STRONG_BREAKS = frozenset("。！？!?\n")
@@ -83,6 +84,7 @@ def sanitize_for_tts(text: str) -> str:
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = _HEADING_OR_QUOTE_RE.sub("", cleaned)
     cleaned = _BOLD_ITALIC_RE.sub("", cleaned)
+    cleaned = _CORNER_QUOTES_RE.sub("", cleaned)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     if not _SPEAKABLE_CHAR_RE.search(cleaned):
         return ""

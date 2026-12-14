@@ -102,6 +102,8 @@ class VoiceAudioCache:
                        "speed": model["speed"], "sid": model["sid"]}
             if model["kind"] == "python":
                 key_obj["mood"] = mood
+                if model.get("engine") == "qwen3-base":
+                    key_obj["language_policy"] = "script-v1"
         elif provider == "cloud_siliconflow":
             sf = config["cloud"]["siliconflow"]
             key_obj = {
@@ -114,6 +116,8 @@ class VoiceAudioCache:
                 "response_format": str(sf.get("response_format") or "wav"),
             }
         else:
+            from fireflyccw.voice.gptsovits import resolve_gptsovits_split_method, resolve_gptsovits_text_lang
+
             gs = config.get("gptsovits", {}) if isinstance(config, dict) else {}
             ref = resolve_emotion_reference(config, mood=mood)
             key_obj = {
@@ -124,7 +128,8 @@ class VoiceAudioCache:
                 "ref_audio_path": ref["ref_audio_path"],
                 "prompt_text": ref["prompt_text"],
                 "prompt_lang": ref["prompt_lang"],
-                "text_lang": str(gs.get("text_lang") or "auto"),
+                "text_lang": resolve_gptsovits_text_lang(text, gs.get("text_lang", "zh")),
+                "text_split_method": resolve_gptsovits_split_method(text, gs.get("text_split_method") or "cut5"),
                 "speed_factor": round(float(gs.get("speed_factor") or 1.0), 3),
                 "top_k": int(gs.get("top_k") or 15),
                 "top_p": round(float(gs.get("top_p") or 1.0), 3),

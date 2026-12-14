@@ -169,6 +169,7 @@
     if (!ctx) return;
 
     const motionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    const dragging = () => document.body.classList.contains("window-dragging");
     let reducedMotion = Boolean(motionQuery?.matches);
     let rafId = null;
     let lastTime = 0;
@@ -307,7 +308,7 @@
     }
 
     function isActive() {
-      if (!pageActive || document.hidden || document.body.classList.contains("reviewing")) return false;
+      if (!pageActive || document.hidden || dragging() || document.body.classList.contains("reviewing")) return false;
       if (!main.classList.contains("empty")) return false;
       if (reviewWorkspace && !reviewWorkspace.hidden && reviewWorkspace.dataset.presentation !== "docked") return false;
       if (settingsDialog?.open) return false;
@@ -774,6 +775,7 @@
           rafId = null;
         }
         lastTime = 0;
+        if (dragging()) return;
         hover = false;
         hoverStrength = 0;
         butterflyBoost = 0;
@@ -828,7 +830,7 @@
     window.addEventListener("pagehide", () => { pageActive = false; sync(); });
     window.addEventListener("pageshow", () => { pageActive = true; sync(); });
     window.addEventListener("resize", () => {
-      resize();
+      // updateAndDraw resizes and paints together, including on the first frame after drag.
       if (reducedMotion && isActive()) updateAndDraw(0);
     });
     if (motionQuery?.addEventListener) {
@@ -840,7 +842,6 @@
 
     seedParticles();
     currentKey = `${document.body.dataset.appMode || "chat"}:${fireflyTheme()}:${themeKey()}`;
-    resize();
     sync();
 
     window.fireflyAvatarParticles = {

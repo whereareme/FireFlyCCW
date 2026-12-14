@@ -796,6 +796,7 @@ def open_agent(
         from fireflyccw.writing.fulltext import view_pdf_page_tool
         from fireflyccw.writing.reading_tools import reading_tools
         from fireflyccw.writing.novel_tools import novel_tools
+        from fireflyccw.writing.library_tools import library_tools
         from fireflyccw.writing.exporter import export_tools
         from fireflyccw.writing.templates import template_tools
         from fireflyccw.writing.compliance import compliance_tools
@@ -839,6 +840,7 @@ def open_agent(
             tools += writing_memory_tools(Path(data_root), project)
         tools += reading_tools(Path(data_root), project)
         tools += novel_tools(Path(data_root), project)
+        tools += library_tools(Path(data_root), project)
     memory_middleware = []
     if memory_enabled and mode != "code":
         memory_middleware = [

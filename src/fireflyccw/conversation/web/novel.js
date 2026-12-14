@@ -189,6 +189,7 @@ window.FireflyNovel = (() => {
     open = Boolean(next && chat?.mode === "writing" && chat?.writing_track === "novel");
     if (open) {
       window.FireflyWritingPane?.setLastTab("novel");
+      window.FireflyLibrary?.setLibraryOpen?.(false);
       window.workspaceUI?.setOpen(false, true);
       window.FireflyReading?.setReadingOpen(false);
       window.FireflyMemory?.setWritingOpen(false);

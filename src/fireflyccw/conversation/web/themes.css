@@ -399,12 +399,29 @@ html[data-firefly-theme] .new-button {
 }
 
 html[data-firefly-theme] .sidebar {
-  border-right-color: var(--line);
+  border-right-color: var(--line-strong);
   background-image: linear-gradient(180deg, var(--accent-soft), transparent 180px);
 }
 
 html[data-firefly-theme] .topbar {
-  background: linear-gradient(180deg, var(--highlight-top), transparent 55%), var(--surface);
+  border-bottom-color: var(--line-strong);
+  background-image: linear-gradient(180deg, var(--highlight-top), transparent 65%);
+}
+
+/* Paint over the stage directly so native window moves never need to sample it. */
+html[data-theme="dark"][data-firefly-theme] .sidebar {
+  background-color: color-mix(in srgb, var(--bg-elevated) 80%, transparent);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+html[data-theme="light"][data-firefly-theme] .sidebar {
+  background-color: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
+}
+html[data-theme="dark"][data-firefly-theme] .topbar {
+  background-color: color-mix(in srgb, var(--surface) 78%, transparent);
+}
+html[data-theme="light"][data-firefly-theme] .topbar {
+  background-color: color-mix(in srgb, var(--surface) 82%, transparent);
 }
 
 html[data-firefly-theme] .topbar::after,
@@ -909,10 +926,9 @@ html[data-firefly-theme="sam"] .brand-mark .brand-glyph-sam { display: block; }
   padding: 10px;
   border: 1px solid var(--line-strong);
   border-radius: 14px;
-  background: linear-gradient(180deg, var(--highlight-top), transparent 55%), var(--glass);
-  box-shadow: var(--shadow-popover);
-  -webkit-backdrop-filter: blur(18px) saturate(1.08);
-  backdrop-filter: blur(18px) saturate(1.08);
+  background: linear-gradient(180deg, var(--highlight-top), transparent 48px),
+    color-mix(in srgb, var(--bg-elevated) 96%, transparent);
+  box-shadow: inset 0 1px 0 var(--highlight-top), var(--shadow-popover);
 }
 
 #firefly-theme-popover[hidden] {
@@ -1061,37 +1077,25 @@ html[data-firefly-theme="sam"] .brand-mark .brand-glyph-sam { display: block; }
   }
 }
 
+/* Pause looping effects, but let entry animations finish revealing new content. */
+body.window-dragging .topbar::after,
+body.window-dragging #composer::before,
+body.window-dragging #send svg,
+body.window-dragging :is(.history-run-indicator, .companion-status-dot, .chat-typing-dots, .thinking-indicator, .ff-loading),
+body.window-dragging .live-message :is(.message-avatar, .message-avatar-emblem) {
+  animation-play-state: paused !important;
+}
+
+body.window-dragging,
+body.window-dragging :is(main, .welcome-stage-art, .sidebar, .topbar, #composer, #firefly-theme-popover),
+body.window-dragging :is(.sidebar, .topbar, #composer, #firefly-theme-popover) *,
+body.window-dragging :is(.message.user, .message.assistant .message-bubble, .voice-play-btn) {
+  transition-duration: 0ms !important;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Firefly form language across the complete interface                       */
 /* -------------------------------------------------------------------------- */
-
-html[data-firefly-theme] .sidebar,
-html[data-firefly-theme] .topbar {
-  -webkit-backdrop-filter: blur(14px) saturate(1.15);
-  backdrop-filter: blur(14px) saturate(1.15);
-}
-
-html[data-firefly-theme] #composer,
-html[data-firefly-theme] .message.user,
-html[data-firefly-theme] .message.assistant .message-bubble {
-  -webkit-backdrop-filter: blur(12px) saturate(1.08);
-  backdrop-filter: blur(12px) saturate(1.08);
-}
-
-html[data-theme="dark"][data-firefly-theme] .sidebar {
-  background-color: color-mix(in srgb, var(--bg-elevated) 40%, transparent);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
-}
-html[data-theme="light"][data-firefly-theme] .sidebar {
-  background-color: color-mix(in srgb, var(--bg-elevated) 48%, transparent);
-  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.55);
-}
-html[data-theme="dark"][data-firefly-theme] .topbar {
-  background: linear-gradient(180deg, var(--highlight-top), transparent 65%), color-mix(in srgb, var(--surface) 42%, transparent);
-}
-html[data-theme="light"][data-firefly-theme] .topbar {
-  background: linear-gradient(180deg, var(--highlight-top), transparent 65%), color-mix(in srgb, var(--surface) 48%, transparent);
-}
 
 html[data-firefly-theme] .list-heading::before {
   margin-right: 6px;
@@ -1184,8 +1188,13 @@ html[data-firefly-theme] .message.assistant .message-bubble,
 html[data-firefly-theme] .message.user {
   position: relative;
   color: var(--ink);
-  background-color: color-mix(in srgb, var(--surface) 88%, transparent);
   border: 1px solid var(--line-strong);
+}
+html[data-firefly-theme] .message.assistant .message-bubble {
+  background-color: color-mix(in srgb, var(--surface) 92%, transparent);
+}
+html[data-firefly-theme] .message.user {
+  background-color: color-mix(in srgb, var(--user-bubble) 90%, transparent);
 }
 html[data-firefly-theme="classic"] .message.assistant .message-bubble,
 html[data-firefly-theme="classic"] .message.user { border-radius: 17px; box-shadow: inset 0 1px 0 var(--gold-soft), 0 0 0 1px var(--accent-soft), var(--shadow-card); }
@@ -1207,14 +1216,18 @@ html[data-firefly-theme="sam"] .turn-nav-dot.active::before { height: 14px; box-
 
 html[data-firefly-theme] .thinking-card > summary,
 html[data-firefly-theme] .voice-play-btn { border-radius: var(--radius-control); }
-html[data-firefly-theme] .voice-play-btn { background: color-mix(in srgb, var(--surface) 78%, transparent); border: 1px solid var(--accent-ring); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
-html[data-firefly-theme="spring"] .voice-play-btn:hover { background: linear-gradient(90deg, var(--accent-soft), rgba(124,228,202,.14)); }
+html[data-firefly-theme] .voice-play-btn {
+  background-color: color-mix(in srgb, var(--surface) 92%, transparent);
+  border: 1px solid var(--accent-ring);
+  box-shadow: inset 0 1px 0 var(--highlight-top);
+}
+html[data-firefly-theme="spring"] .voice-play-btn:hover { background-image: linear-gradient(90deg, var(--accent-soft), rgba(124,228,202,.14)); }
 html[data-firefly-theme="afterflare"] .thinking-step::after { transform: rotate(45deg); border-radius: 1px; }
 html[data-firefly-theme="sam"] .thinking-step::after { border-radius: 1px; }
 html[data-firefly-theme="sam"] .voice-play-btn { border-radius: 4px; transform: skewX(-5deg); }
 
 html[data-firefly-theme] #composer {
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  background-color: color-mix(in srgb, var(--surface) 90%, transparent);
   border-top-color: var(--accent-ring);
 }
 html[data-firefly-theme] #composer:focus-within { box-shadow: var(--shadow-composer), 0 0 0 3px var(--accent-soft); }

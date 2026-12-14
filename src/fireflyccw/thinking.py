@@ -228,6 +228,8 @@ _LABELS = {
     "show_workspace_image": "展示本地图片",
     "inspect_document": "读取文档", "revise_document": "修改文档", "draft_document": "撰写文档",
     "search_literature": "检索文献", "verify_citation": "核验引文",
+    "search_literature_library": "检索文献库", "get_library_item": "查看文献详情",
+    "add_library_item": "保存文献到文献库", "read_library_pdf": "精读文献库 PDF",
     "fetch_paper_fulltext": "读取在线全文", "read_local_pdf": "精读本地 PDF",
     "view_pdf_page": "查看论文图表", "generate_image": "绘制图像",
     "ls": "查看文件列表", "read_file": "读取文件", "write_file": "写入文件",

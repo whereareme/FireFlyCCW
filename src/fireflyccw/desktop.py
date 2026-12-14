@@ -156,6 +156,7 @@ from PySide6.QtCore import (
     QTimer,
     QUrl,
     Signal,
+    Slot,
 )
 from PySide6.QtGui import (
     QColor,
@@ -185,6 +186,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QWidget,
 )
+from shiboken6 import isValid
 
 from fireflyccw.live2d.server import AssetServer
 from fireflyccw.preferences import (
@@ -538,19 +540,64 @@ class _LiveWatchBarCanvas(QWidget):
         painter.end()
 
 
-class FireflyLiveWatchBar(QWidget):
+def _owner_firefly_theme(owner) -> str:
+    getter = getattr(owner, "current_firefly_theme", None)
+    try:
+        value = getter() if callable(getter) else DEFAULT_FIREFLY_THEME
+    except Exception:
+        return DEFAULT_FIREFLY_THEME
+    return value if isinstance(value, str) and value in FIREFLY_THEME_NAMES else DEFAULT_FIREFLY_THEME
+
+
+class _ThemedDesktopWidget(QWidget):
+    def __init__(self, owner: Live2DWindow, *, parent=None):
+        super().__init__(parent)
+        self.owner = owner
+        self._theme_source = None
+
+    def _resolve_firefly_theme(self, value=""):
+        return value if value in FIREFLY_THEME_NAMES else _owner_firefly_theme(self.owner)
+
+    def _bind_theme_signals(self):
+        prefs = getattr(getattr(self.owner, "conversation_window", None), "preferences", None)
+        if prefs is self._theme_source:
+            return
+        self._unbind_theme_signals()
+        if prefs is not None and isValid(prefs):
+            # Qt disconnects bound slots when the receiving widget is destroyed.
+            prefs.themeChanged.connect(self.refresh_theme)
+            prefs.paletteChanged.connect(self.refresh_theme)
+            self._theme_source = prefs
+
+    def _unbind_theme_signals(self):
+        prefs = self._theme_source
+        self._theme_source = None
+        if prefs is not None and isValid(prefs):
+            prefs.themeChanged.disconnect(self.refresh_theme)
+            prefs.paletteChanged.disconnect(self.refresh_theme)
+
+    @Slot()
+    def refresh_theme(self):
+        if not isValid(self):
+            return
+        self.apply_theme(
+            self.owner.current_theme(),
+            self.owner.current_accent(),
+            self._resolve_firefly_theme(),
+        )
+
+
+class FireflyLiveWatchBar(_ThemedDesktopWidget):
     pause_toggled = Signal(bool)
     pace_cycled = Signal(str)
     ask_requested = Signal()
     stop_requested = Signal()
 
     def __init__(self, owner: "Live2DWindow", theme="dark", accent="", firefly_theme=""):
-        super().__init__(None)
-        self.owner = owner
+        super().__init__(owner)
         self.theme_name = theme if theme in {"dark", "light"} else "dark"
         self.accent = accent
         self.firefly_theme = self._resolve_firefly_theme(firefly_theme)
-        self._theme_source = None
         self._state = {}
         self._click_through = bool(getattr(owner, "overlay_click_through", False))
         self._opacity = _clamp_overlay_opacity(getattr(owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
@@ -618,24 +665,6 @@ class FireflyLiveWatchBar(QWidget):
         button.setFixedHeight(24)
         return button
 
-    def _resolve_firefly_theme(self, value=""):
-        if value in FIREFLY_THEME_NAMES:
-            return value
-        getter = getattr(self.owner, "current_firefly_theme", None)
-        try:
-            value = getter() if callable(getter) else DEFAULT_FIREFLY_THEME
-        except Exception:
-            value = DEFAULT_FIREFLY_THEME
-        return value if value in FIREFLY_THEME_NAMES else DEFAULT_FIREFLY_THEME
-
-    def _bind_theme_signals(self):
-        prefs = getattr(getattr(self.owner, "conversation_window", None), "preferences", None)
-        if prefs is None or prefs is self._theme_source:
-            return
-        self._theme_source = prefs
-        prefs.themeChanged.connect(lambda *_: self.refresh_theme())
-        prefs.paletteChanged.connect(lambda *_: self.refresh_theme())
-
     def _stylesheet(self, t):
         return f"""
             #liveWatchBar {{ font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
@@ -659,13 +688,6 @@ class FireflyLiveWatchBar(QWidget):
         self.shadow.setColor(t["shadow"])
         self.setStyleSheet(self._stylesheet(t))
         self._bind_theme_signals()
-
-    def refresh_theme(self):
-        self.apply_theme(
-            self.owner.current_theme(),
-            self.owner.current_accent(),
-            self.owner.current_firefly_theme(),
-        )
 
     def _apply_window_flags(self, on_top: bool):
         flags = (
@@ -800,19 +822,17 @@ class FireflyLiveWatchBar(QWidget):
                   max(geo.top(), min(y, geo.bottom() - self.height() + 1)))
 
 
-class FireflyDesktopMenu(QWidget):
+class FireflyDesktopMenu(_ThemedDesktopWidget):
     """Floating themed quick-action card for the Live2D desktop companion."""
 
     _CARD_WIDTH = 228
     _OUTER_MARGINS = (14, 14, 14, 18)
 
     def __init__(self, owner: Live2DWindow, theme: str = "dark", accent: str = "", firefly_theme: str = ""):
-        super().__init__(owner)
-        self.owner = owner
+        super().__init__(owner, parent=owner)
         self.theme_name = "light" if theme == "light" else "dark"
         self.accent = accent
         self.firefly_theme = self._resolve_firefly_theme(firefly_theme)
-        self._theme_source = None
         self.mood_buttons: dict[str, QPushButton] = {}
         self.mirror_buttons: dict[str, QPushButton] = {}
         self._active_mood = getattr(owner, "current_mood", "idle")
@@ -826,14 +846,6 @@ class FireflyDesktopMenu(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._build_ui()
-
-    def _bind_theme_signals(self):
-        prefs = getattr(getattr(self.owner, "conversation_window", None), "preferences", None)
-        if prefs is None or prefs is self._theme_source:
-            return
-        self._theme_source = prefs
-        prefs.themeChanged.connect(lambda *_: self.refresh_theme())
-        prefs.paletteChanged.connect(lambda *_: self.refresh_theme())
 
     def _build_ui(self):
         t = resolve_menu_theme(
@@ -1272,16 +1284,6 @@ class FireflyDesktopMenu(QWidget):
         self.opacity_label.setText(f"{_clamp_overlay_opacity(opacity)}%")
         self._update_click_through_tooltip(str(hotkey or ""))
 
-    def _resolve_firefly_theme(self, value=""):
-        if value in FIREFLY_THEME_NAMES:
-            return value
-        getter = getattr(self.owner, "current_firefly_theme", None)
-        try:
-            value = getter() if callable(getter) else DEFAULT_FIREFLY_THEME
-        except Exception:
-            value = DEFAULT_FIREFLY_THEME
-        return value if value in FIREFLY_THEME_NAMES else DEFAULT_FIREFLY_THEME
-
     def apply_theme(self, theme: str, accent: str = "", firefly_theme: str = ""):
         self.theme_name = "light" if theme == "light" else "dark"
         self.accent = accent
@@ -1313,7 +1315,7 @@ class FireflyDesktopMenu(QWidget):
         self.apply_theme(
             target,
             accent=accent,
-            firefly_theme=self.owner.current_firefly_theme(),
+            firefly_theme=self._resolve_firefly_theme(),
         )
 
     def sync_mirror_mode(self, mode: str):
@@ -1429,12 +1431,17 @@ class FireflyDesktopMenu(QWidget):
         self.activateWindow()
         self.sync_timer.start()
 
+    def showEvent(self, event):
+        self._bind_theme_signals()
+        super().showEvent(event)
+
     def hideEvent(self, event):
         self.sync_timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event):
         self.sync_timer.stop()
+        self._unbind_theme_signals()
         super().closeEvent(event)
 
 
@@ -1446,12 +1453,14 @@ class _BubbleCanvas(QWidget):
         self.tail_direction = "bottom"
         self.tail_anchor = 0.5
         self.theme_name = "dark"
+        self.firefly_theme = DEFAULT_FIREFLY_THEME
         self.accent = QColor("#5ce5c2")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
-    def set_theme(self, theme: str, accent: str):
+    def set_theme(self, theme: str, accent: str, firefly_theme: str = DEFAULT_FIREFLY_THEME):
         self.theme_name = theme if theme in {"dark", "light"} else "dark"
         self.accent = QColor(accent)
+        self.firefly_theme = firefly_theme if firefly_theme in FIREFLY_THEME_NAMES else DEFAULT_FIREFLY_THEME
         self.update()
 
     def set_tail(self, direction: str, anchor: float):
@@ -1524,8 +1533,12 @@ class _BubbleCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         dark = self.theme_name == "dark"
-        top_color = QColor(18, 26, 40, 240) if dark else QColor(253, 251, 247, 246)
-        bottom_color = QColor(13, 19, 30, 244) if dark else QColor(246, 242, 234, 248)
+        tones = _FIREFLY_MENU_TONES.get(self.firefly_theme, _FIREFLY_MENU_TONES[DEFAULT_FIREFLY_THEME])
+        card, surface = tones[self.theme_name]
+        top_color = QColor(card)
+        bottom_color = QColor(surface)
+        top_color.setAlpha(240 if dark else 246)
+        bottom_color.setAlpha(244 if dark else 248)
         gradient = QLinearGradient(0, 0, 0, self.height())
         gradient.setColorAt(0, top_color)
         gradient.setColorAt(1, bottom_color)
@@ -1555,7 +1568,7 @@ class _BubbleCanvas(QWidget):
         painter.end()
 
 
-class FireflySpeechBubble(QWidget):
+class FireflySpeechBubble(_ThemedDesktopWidget):
     """Non-activating floating speech bubble anchored beside the desktop companion."""
 
     reply_requested = Signal(str, str)
@@ -1567,8 +1580,7 @@ class FireflySpeechBubble(QWidget):
     _TAIL_HEIGHT = 8
 
     def __init__(self, owner: Live2DWindow):
-        super().__init__(None)
-        self.owner = owner
+        super().__init__(owner)
         self._message = ""
         self._topic = ""
         self._interactive = True
@@ -1582,7 +1594,6 @@ class FireflySpeechBubble(QWidget):
         self._click_through = bool(getattr(owner, "overlay_click_through", False))
         self._opacity = _clamp_overlay_opacity(getattr(owner, "overlay_opacity", DEFAULT_OVERLAY_OPACITY))
         self._duration_ms = 10000
-        self._theme_source = None
         self._fade_animation = None
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
@@ -1710,14 +1721,6 @@ class FireflySpeechBubble(QWidget):
         self._card_layout.setContentsMargins(left, 12, right, bottom)
         self.card.set_tail(direction, self.card.tail_anchor)
 
-    def _bind_theme_signals(self):
-        prefs = getattr(getattr(self.owner, "conversation_window", None), "preferences", None)
-        if prefs is None or prefs is self._theme_source:
-            return
-        self._theme_source = prefs
-        prefs.themeChanged.connect(lambda *_: self.refresh_theme())
-        prefs.paletteChanged.connect(lambda *_: self.refresh_theme())
-
     def _sync_interactive_controls(self):
         show_controls = bool(self._interactive and not self._click_through)
         self.lock_badge.setVisible(self._click_through)
@@ -1786,9 +1789,7 @@ class FireflySpeechBubble(QWidget):
         self.setWindowOpacity(target)
 
     def apply_theme(self, theme: str, accent: str = "", firefly_theme: str = ""):
-        resolved_form = firefly_theme if firefly_theme in THEME_AVATAR_PATHS else (
-            self.owner.current_firefly_theme() if hasattr(self.owner, "current_firefly_theme") else "classic"
-        )
+        resolved_form = self._resolve_firefly_theme(firefly_theme)
         t = resolve_menu_theme(theme, accent=accent, firefly_theme=resolved_form)
         self._bind_theme_signals()
         self.shadow.setColor(QColor(4, 10, 18, 105) if theme != "light" else QColor(18, 28, 24, 38))
@@ -1815,10 +1816,6 @@ class FireflySpeechBubble(QWidget):
             #bubbleQuickReply:hover {{ color: {t["ink"]}; background: {t["hover"]}; }}
         """)
         self.card.update()
-
-    def refresh_theme(self):
-        firefly_theme = self.owner.current_firefly_theme() if hasattr(self.owner, "current_firefly_theme") else "classic"
-        self.apply_theme(self.owner.current_theme(), accent=self.owner.current_accent(), firefly_theme=firefly_theme)
 
     def _message_width(self, message: str) -> int:
         font = self.body.font()
@@ -3580,7 +3577,7 @@ class Live2DWindow(QWidget):
                     self,
                     self.current_theme(),
                     self.current_accent(),
-                    self.current_firefly_theme(),
+                    _owner_firefly_theme(self),
                 )
                 self.live_watch_bar.pause_toggled.connect(self.set_live_watch_paused)
                 self.live_watch_bar.pace_cycled.connect(self.set_live_watch_pace)
@@ -3949,8 +3946,9 @@ class Live2DWindow(QWidget):
             self,
             theme=self.current_theme(),
             accent=self.current_accent(),
-            firefly_theme=self.current_firefly_theme(),
+            firefly_theme=_owner_firefly_theme(self),
         )
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         menu.destroyed.connect(lambda *_: setattr(self, "desktop_menu", None) if self.desktop_menu is menu else None)
         self.desktop_menu = menu
         menu.sync_live_watch(self.is_live_watch_active())
