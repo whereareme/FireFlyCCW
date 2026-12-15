@@ -20,6 +20,7 @@ from collections import Counter, defaultdict, OrderedDict
 from pathlib import Path
 from threading import Event
 from threading import Lock
+from urllib.parse import unquote
 from uuid import uuid4
 
 if sys.platform == "win32":
@@ -159,16 +160,64 @@ def novel_mode_directive(mode: str) -> str:
     )
 
 
-class LocalPage(QWebEnginePage):
-    def __init__(self, parent=None):
+def _safe_external_url(url: str | QUrl) -> QUrl | None:
+    text = url.toString() if isinstance(url, QUrl) else url
+    if not isinstance(text, str) or len(text) > 4096 or re.search(r"[\x00-\x1f\x7f-\x9f]", unquote(text)):
+        return None
+    safe = url if isinstance(url, QUrl) else QUrl(text, QUrl.ParsingMode.StrictMode)
+    if not safe.isValid() or safe.scheme().lower() not in ("http", "https") or not safe.host():
+        return None
+    return safe
+
+
+class _ExternalLinkPage(QWebEnginePage):
+    def __init__(self, parent, open_external_url):
         super().__init__(parent)
+        self._open_external_url = open_external_url
+        # A cancelled popup may never send its first navigation request.
+        self._expiry = QTimer(self)
+        self._expiry.setSingleShot(True)
+        self._expiry.timeout.connect(self._dispose)
+        self._expiry.start(10000)
+
+    def _dispose(self):
+        self.parent()._external_pages.discard(self)
+        self.deleteLater()
+
+    def acceptNavigationRequest(self, url, kind, is_main_frame):
+        if not self._expiry.isActive():
+            return False
+        self._expiry.stop()
+        try:
+            if (safe := _safe_external_url(url)) is not None:
+                self._open_external_url(safe)
+        finally:
+            self._dispose()
+        return False
+
+
+class LocalPage(QWebEnginePage):
+    def __init__(self, parent=None, *, open_external_url=None):
+        super().__init__(parent)
+        self._open_external_url = open_external_url or QDesktopServices.openUrl
+        self._external_pages = set()
         self.settings().setAttribute(
             QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False,
         )
 
     def acceptNavigationRequest(self, url, kind, is_main_frame):
         # The channel is available only to our own document.
-        return url.isLocalFile() and Path(url.toLocalFile()).resolve() == (WEB / "index.html").resolve()
+        if url.isLocalFile():
+            return Path(url.toLocalFile()).resolve() == (WEB / "index.html").resolve()
+        if kind == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            if (safe := _safe_external_url(url)) is not None:
+                self._open_external_url(safe)
+        return False
+
+    def createWindow(self, kind):
+        page = _ExternalLinkPage(self, self._open_external_url)
+        self._external_pages.add(page)
+        return page
 
 
 class AttachmentWebView(QWebEngineView):
@@ -867,8 +916,9 @@ class ConversationBridge(QObject):
     approvalRequested = Signal(str)
     terminalUpdated = Signal(str)
 
-    def __init__(self, parent, *, root: Path = DATA_ROOT, model_factory=None):
+    def __init__(self, parent, *, root: Path = DATA_ROOT, model_factory=None, open_external_url=None):
         super().__init__(parent)
+        self.open_external_url = open_external_url or QDesktopServices.openUrl
         self.root = root
         self.store = ConversationStore(root)
         self.store.recover_interrupted()
@@ -1319,6 +1369,15 @@ class ConversationBridge(QObject):
             return target, info, None
         except (OSError, ValueError, sqlite3.Error) as error:
             return None, None, str(error)
+
+    @Slot(str, result=str)
+    def openExternalUrl(self, url: str) -> str:
+        safe = _safe_external_url(url)
+        if safe is None:
+            return json.dumps({"ok": False, "error": "仅支持在浏览器中打开 http/https 外部链接。"}, ensure_ascii=False)
+        if self.open_external_url(safe) is False:
+            return json.dumps({"ok": False, "error": "系统未能打开浏览器。"}, ensure_ascii=False)
+        return json.dumps({"ok": True, "url": safe.toString()}, ensure_ascii=False)
 
     @Slot(str, result=str)
     def canRevealFile(self, payload_json: str) -> str:
@@ -3328,9 +3387,13 @@ class ConversationWindow(QMainWindow):
         self.setMinimumSize(780, 560)
         self.view = AttachmentWebView(self)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        self.view.setPage(LocalPage(self.view))
-        self.channel = QWebChannel(self.view.page())
-        self.bridge = ConversationBridge(self, root=root, model_factory=model_factory)
+        page = LocalPage(self.view)
+        self.view.setPage(page)
+        self.channel = QWebChannel(page)
+        self.bridge = ConversationBridge(
+            self, root=root, model_factory=model_factory, open_external_url=page._open_external_url,
+        )
+        page._open_external_url = lambda url: self.bridge.open_external_url(url)
         self.bridge.file_picker = lambda: QFileDialog.getOpenFileNames(
             self, "选择附件", "", "所有文件 (*)"
         )[0]

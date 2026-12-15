@@ -193,14 +193,17 @@ from fireflyccw.preferences import (
     DEFAULT_MOUSE_FOLLOW_RANGE,
     DEFAULT_OVERLAY_OPACITY,
     DEFAULT_FIREFLY_THEME,
+    DEFAULT_RENDERING_MODE,
     FIREFLY_THEME_NAMES,
     FIREFLY_THEMES,
     MAX_OVERLAY_OPACITY,
     MIN_OVERLAY_OPACITY,
     MOUSE_FOLLOW_FULLSCREEN,
+    RENDERING_MODES,
     _active_palette,
     normalize_mouse_follow_range,
     parse_overlay_hotkey,
+    read_saved_rendering_mode,
 )
 from fireflyccw.runtime import DATA_ROOT, PROJECT_ROOT, make_screen_companion_model
 from fireflyccw.screen_companion import ScreenCompanionController
@@ -4035,26 +4038,109 @@ _WEBENGINE_MEMORY_FLAGS = (
     "--disable-background-networking",
     "--disable-component-update",
 )
-_DIRECT_COMPOSITION_FLAGS = frozenset({
-    "--disable-direct-composition",
-    "--enable-direct-composition",
+_RENDER_ENV_KEYS = ("QTWEBENGINE_CHROMIUM_FLAGS", "QSG_RHI_BACKEND", "QT_QUICK_BACKEND")
+_GPU_COMPOSITING_OVERRIDES = frozenset({
+    "--disable-gpu-compositing",
+    "--enable-gpu-compositing",
+    "--disable-gpu",
 })
 
 
-def _configure_webengine_memory() -> str:
-    """Apply conservative Chromium memory flags before QApplication initializes WebEngine."""
+def _detect_hybrid_gpu_windows() -> bool:
+    """Detect distinct hardware GPU models without starting a GPU process or creating a device."""
+    if os.name != "nt":
+        return False
+    try:
+        from uuid import UUID
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
+
+        iid = UUID("770aae78-f26f-4dba-a829-253c83d1b387").bytes_le
+        create_factory = ctypes.WinDLL("dxgi.dll").CreateDXGIFactory1
+        create_factory.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        create_factory.restype = ctypes.c_uint32
+        # ctypes COM prototypes take a vtable slot and supply the implicit 'this' pointer.
+        release = ctypes.WINFUNCTYPE(ctypes.c_uint32)(2, "Release")
+        enum_adapters = ctypes.WINFUNCTYPE(
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)
+        )(12, "EnumAdapters1")
+        get_desc = ctypes.WINFUNCTYPE(
+            ctypes.c_uint32, ctypes.POINTER(DXGI_ADAPTER_DESC1)
+        )(10, "GetDesc1")
+
+        factory = ctypes.c_void_p()
+        if create_factory(iid, ctypes.byref(factory)) != 0 or not factory:
+            return False
+        try:
+            hardware_devices = set()
+            index = 0
+            while True:
+                adapter = ctypes.c_void_p()
+                status = enum_adapters(factory, index, ctypes.byref(adapter))
+                if status == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
+                    break
+                if status != 0 or not adapter:
+                    return False
+                try:
+                    desc = DXGI_ADAPTER_DESC1()
+                    if get_desc(adapter, ctypes.byref(desc)) != 0:
+                        return False
+                    # DXGI can expose the same GPU under multiple adapter LUIDs.
+                    if not (desc.Flags & 0x2) and desc.VendorId not in (0, 0x1414):
+                        hardware_devices.add((desc.VendorId, desc.DeviceId))
+                finally:
+                    release(adapter)
+                index += 1
+            return len(hardware_devices) >= 2
+        finally:
+            release(factory)
+    except Exception:
+        logger.debug("DXGI adapter detection failed", exc_info=True)
+        return False
+
+
+def _configure_webengine_memory(
+    *, rendering_mode: str = "auto", hybrid_gpu: bool | None = None
+) -> str:
+    """Configure Chromium before QApplication, keeping hardware WebGL available to Live2D."""
+    mode = rendering_mode if rendering_mode in RENDERING_MODES else DEFAULT_RENDERING_MODE
     existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
-    tokens = existing.split() if existing else []
+    switches = {token.strip('"').partition("=")[0] for token in existing.split()}
     flags = _WEBENGINE_MEMORY_FLAGS
-    if os.name == "nt" and not any(token.split("=", 1)[0] in _DIRECT_COMPOSITION_FLAGS for token in tokens):
-        flags += ("--disable-direct-composition",)
-    for flag in flags:
-        prefix = flag.split("=", 1)[0]
-        if not any(token == flag or token.startswith(prefix + "=") for token in tokens):
-            tokens.append(flag)
-    merged = " ".join(tokens)
+    if os.name == "nt" and switches.isdisjoint(_GPU_COMPOSITING_OVERRIDES):
+        if mode == "auto" and hybrid_gpu is None:
+            hybrid_gpu = _detect_hybrid_gpu_windows()
+        if mode == "compatible" or (mode == "auto" and hybrid_gpu):
+            flags += ("--disable-gpu-compositing",)
+    additions = [flag for flag in flags if flag.partition("=")[0] not in switches]
+    merged = " ".join([existing, *additions]).strip()
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = merged
     return merged
+
+
+def _restore_render_env(env: dict[str, str], original: dict[str, str | None]) -> dict[str, str]:
+    """Restore caller overrides and drop startup-only flags from the restart environment."""
+    for key, value in original.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
 
 
 def _configure_webengine_profile() -> None:
@@ -4073,7 +4159,9 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
     lock = QLockFile(str(DATA_ROOT / ("live2d-check.lock" if check else "desktop.lock")))
     if not lock.tryLock(0):
         raise ValueError("FireFlyCCW Live2D 已在运行。")
-    _configure_webengine_memory()
+    original_render_env = {k: os.environ.get(k) for k in _RENDER_ENV_KEYS}
+    rendering_mode = read_saved_rendering_mode(DATA_ROOT)
+    _configure_webengine_memory(rendering_mode=rendering_mode)
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication([])
     _configure_webengine_profile()
@@ -4181,7 +4269,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         lock.unlock()
     # Release the database, asset server and single-instance lock before relaunching.
     if restart_requested and not check:
-        environment = os.environ.copy()
+        environment = _restore_render_env(os.environ.copy(), original_render_env)
         if "FIREFLY_DATA_DIR" in os.environ:
             environment["FIREFLY_DATA_DIR"] = str(Path(os.environ["FIREFLY_DATA_DIR"]).expanduser().resolve())
         restart_command = _restart_command()

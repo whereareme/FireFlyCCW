@@ -35,24 +35,22 @@ def _app():
 def test_webengine_memory_flags_and_profile_bounds():
     _app()
     with patch.dict(os.environ, {"QTWEBENGINE_CHROMIUM_FLAGS": "--custom-flag"}, clear=False):
-        merged = _configure_webengine_memory()
+        merged = _configure_webengine_memory(hybrid_gpu=False)
         assert "--custom-flag" in merged
         assert "--js-flags=--max-old-space-size=192" in merged
         assert "--disable-extensions" in merged
-        if os.name == "nt":
-            assert "--disable-direct-composition" in merged
-        # Idempotent when called twice.
-        merged_again = _configure_webengine_memory()
-        assert merged_again.count("--disable-extensions") == 1
-        if os.name == "nt":
-            assert merged_again.count("--disable-direct-composition") == 1
-
-    with patch("fireflyccw.desktop.os.name", "nt"), patch.dict(
-        os.environ, {"QTWEBENGINE_CHROMIUM_FLAGS": "--enable-direct-composition"}, clear=False
-    ):
-        merged = _configure_webengine_memory()
-        assert "--enable-direct-composition" in merged
+        assert "--disable-background-networking" in merged
+        assert "--disable-component-update" in merged
         assert "--disable-direct-composition" not in merged
+        assert "--disable-gpu-compositing" not in merged
+        assert _configure_webengine_memory(hybrid_gpu=False) == merged
+
+    existing = '--js-flags="--max-old-space-size=256  --expose-gc" --disable-extensions'
+    with patch.dict(os.environ, {"QTWEBENGINE_CHROMIUM_FLAGS": existing}):
+        merged = _configure_webengine_memory(rendering_mode="hardware")
+        assert merged.startswith(existing)
+        assert merged.count("--js-flags") == 1
+        assert merged.count("--disable-extensions") == 1
 
     _configure_webengine_profile()
     profile = QWebEngineProfile.defaultProfile()

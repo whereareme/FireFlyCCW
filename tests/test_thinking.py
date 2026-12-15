@@ -140,6 +140,49 @@ class ProviderTests(unittest.TestCase):
             if role == "developer":
                 self.assertIs(model.use_responses_api, False)
 
+    def test_system_multi_text_blocks_flattened_for_openai_compat(self):
+        blocks = [
+            {"type": "text", "text": "你是流萤"},
+            {"type": "text", "text": "\n\n## 技能说明"},
+            {"type": "text", "text": "【当前时间参考】2026-12-15"},
+        ]
+        system_msg = SystemMessage(content=list(blocks))
+        human_msg = HumanMessage(content=[
+            {"type": "text", "text": "看图"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        ])
+        for role in ("system", "developer"):
+            model = make_model("chat", settings={
+                "FIREFLY_PROVIDER": "openai", "FIREFLY_MODEL": "deepseek-r1:7b",
+                "OPENAI_API_KEY": "ollama", "FIREFLY_OPENAI_SYSTEM_ROLE": role,
+            })
+            payload = model._get_request_payload([system_msg, human_msg])
+            self.assertEqual(payload["messages"][0]["role"], role)
+            self.assertEqual(
+                payload["messages"][0]["content"],
+                "你是流萤\n\n## 技能说明\n\n【当前时间参考】2026-12-15",
+            )
+            self.assertIsInstance(payload["messages"][1]["content"], list)
+            self.assertEqual(system_msg.content, blocks)
+
+        # Single text block list also flattens to string.
+        single_payload = self.model._get_request_payload([
+            SystemMessage(content=[{"type": "text", "text": "单块提示"}]),
+            HumanMessage(content="hi"),
+        ])
+        self.assertEqual(single_payload["messages"][0]["content"], "单块提示")
+
+        # Blocks with extra metadata (e.g. cache_control) are left untouched.
+        cached_blocks = [
+            {"type": "text", "text": "A", "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": "B"},
+        ]
+        cached_payload = self.model._get_request_payload([
+            SystemMessage(content=cached_blocks),
+            HumanMessage(content="hi"),
+        ])
+        self.assertEqual(cached_payload["messages"][0]["content"], cached_blocks)
+
 
 class ThinkingTests(unittest.TestCase):
     def test_reasoning_heading_heuristic(self):

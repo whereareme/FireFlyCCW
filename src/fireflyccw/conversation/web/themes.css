@@ -17,7 +17,7 @@ html:not([data-firefly-theme]) {
   --radius-card: 13px;
   --radius-bubble: 17px;
   --theme-ribbon: linear-gradient(90deg, transparent, var(--accent-ring), var(--gold-ring), var(--dream-edge), transparent);
-  --welcome-art: url("assets/themes/classic_card.png");
+  --welcome-art: url("assets/themes/classic_card.webp");
   --welcome-art-opacity-dark: 0.14;
   --welcome-art-opacity-light: 0.11;
   --theme-surface-sheen: linear-gradient(135deg, var(--accent-soft), transparent 72%);
@@ -108,7 +108,7 @@ html[data-firefly-theme="spring"] {
   --radius-card: 14px;
   --radius-bubble: 14px;
   --theme-ribbon: linear-gradient(90deg, #f2a2bc, #80d7c1 50%, #e5df74);
-  --welcome-art: url("assets/themes/spring_card.png");
+  --welcome-art: url("assets/themes/spring_card.webp");
   --theme-card-inset: inset 0 0 0 1px rgba(229, 223, 116, 0.12), inset 0 1px 0 var(--highlight-top);
 }
 
@@ -197,7 +197,7 @@ html[data-firefly-theme="afterflare"] {
   --radius-card: 15px;
   --radius-bubble: 16px;
   --theme-ribbon: linear-gradient(90deg, #6ee7f8, #b89eff 45%, #f6d27a 72%, #1977b8);
-  --welcome-art: url("assets/themes/afterflare_card.png");
+  --welcome-art: url("assets/themes/afterflare_card.webp");
   --theme-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 0 0 1px var(--line);
 }
 
@@ -286,7 +286,7 @@ html[data-firefly-theme="sam"] {
   --radius-card: 11px;
   --radius-bubble: 10px;
   --theme-ribbon: linear-gradient(90deg, transparent, #48f5b8 38%, #ff9c4a 78%, transparent);
-  --welcome-art: url("assets/themes/sam_card.png");
+  --welcome-art: url("assets/themes/sam_card.webp");
   --theme-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 0 0 1px var(--line);
 }
 
@@ -371,14 +371,14 @@ html[data-theme="light"][data-firefly-theme="sam"] {
 }
 
 /* Full-stage art is selected independently for every color-mode/theme pair. */
-html[data-theme="dark"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_dark.png"); }
-html[data-theme="light"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_light.png"); }
-html[data-theme="dark"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_dark.png"); }
-html[data-theme="light"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_light.png"); }
-html[data-theme="dark"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_dark.png"); }
-html[data-theme="light"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_light.png"); }
-html[data-theme="dark"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_dark.png"); }
-html[data-theme="light"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_light.png"); }
+html[data-theme="dark"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_dark.webp"); }
+html[data-theme="light"][data-firefly-theme="classic"] { --stage-bg: url("assets/themes/classic_bg_light.webp"); }
+html[data-theme="dark"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_dark.webp"); }
+html[data-theme="light"][data-firefly-theme="spring"] { --stage-bg: url("assets/themes/spring_bg_light.webp"); }
+html[data-theme="dark"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_dark.webp"); }
+html[data-theme="light"][data-firefly-theme="afterflare"] { --stage-bg: url("assets/themes/afterflare_bg_light.webp"); }
+html[data-theme="dark"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_dark.webp"); }
+html[data-theme="light"][data-firefly-theme="sam"] { --stage-bg: url("assets/themes/sam_bg_light.webp"); }
 
 /* -------------------------------------------------------------------------- */
 /* Shared shell materiality                                                   */
@@ -1078,11 +1078,11 @@ html[data-firefly-theme="sam"] .brand-mark .brand-glyph-sam { display: block; }
 }
 
 /* Pause looping effects, but let entry animations finish revealing new content. */
-body.window-dragging .topbar::after,
-body.window-dragging #composer::before,
-body.window-dragging #send svg,
-body.window-dragging :is(.history-run-indicator, .companion-status-dot, .chat-typing-dots, .thinking-indicator, .ff-loading),
-body.window-dragging .live-message :is(.message-avatar, .message-avatar-emblem) {
+:is(body.window-dragging, body:has(dialog[open])) .topbar::after,
+:is(body.window-dragging, body:has(dialog[open])) #composer::before,
+:is(body.window-dragging, body:has(dialog[open])) #send svg,
+:is(body.window-dragging, body:has(dialog[open])) :is(.history-run-indicator, .companion-status-dot, .chat-typing-dots, .thinking-indicator, .ff-loading),
+:is(body.window-dragging, body:has(dialog[open])) .live-message :is(.message-avatar, .message-avatar-emblem) {
   animation-play-state: paused !important;
 }
 

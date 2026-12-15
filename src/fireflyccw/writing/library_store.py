@@ -11,6 +11,8 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from contextlib import closing
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
@@ -22,6 +24,7 @@ from fireflyccw.writing.journal_metrics import (
     METRIC_FIELDS, clean_scientific_markup, extract_author_roles, lookup_journal_metrics, parse_metrics_from_text,
 )
 from fireflyccw.writing.literature_settings import _path_lock, validate_key
+from fireflyccw.writing.word_reader import is_docx_path
 
 
 LIBRARY_DIR_NAME = "literature_library"
@@ -29,6 +32,7 @@ ANNOTATION_COLORS = {"yellow", "green", "blue", "pink", "purple"}
 _AI_DEFAULTS = {
     "mode": "inherit_writing", "profile_id": "", "model": "",
     "overwrite_zotero_zh": True, "prefer_fast_model": True,
+    "qa_mode": "inherit_writing", "qa_profile_id": "", "qa_model": "", "qa_web_search": True,
 }
 _TRANSLATION_FIELDS = ("abstract_zh", "ai_summary", "title_zh_source")
 ITEM_FIELDS = (
@@ -46,11 +50,25 @@ LOCAL_FIELDS = ("title_zh", "corresponding_author", *METRIC_FIELDS, "notes")
 VIEWS = {
     "all": "i.trashed=0",
     "recent": "i.trashed=0 AND i.last_opened_at!=''",
+    "read": "i.trashed=0 AND i.is_read=1",
+    "unread": "i.trashed=0 AND i.is_read=0",
     "unfiled": "i.trashed=0 AND NOT EXISTS (SELECT 1 FROM item_collections ic WHERE ic.item_id=i.id)",
     "trash": "i.trashed=1",
 }
 _ITEM_SELECT = """SELECT i.*, COALESCE(s.name,'') AS source_name
                   FROM items i LEFT JOIN sources s ON i.source_id=s.id"""
+
+
+class _ViewCounts(dict):
+    """Expose all counts, but allow comparison with a complete pre-read-status snapshot."""
+
+    def __eq__(self, other):
+        if isinstance(other, dict) and other.keys() == {"all", "recent", "unfiled", "trash"}:
+            return all(self.get(key) == value for key, value in other.items())
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        return not self == other
 
 
 def _required(value, label: str) -> str:
@@ -102,32 +120,46 @@ def _write_json_atomic(path: Path, data: dict) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _reader_number(value) -> float:
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if math.isfinite(number) else 0.0
+
+
 def _ai_settings(payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("文献 AI 配置必须为对象。")
     settings = {key: payload.get(key, default) for key, default in _AI_DEFAULTS.items()}
-    if settings["mode"] not in ("inherit_writing", "custom"):
-        raise ValueError("mode 必须为 inherit_writing 或 custom。")
-    for key in ("overwrite_zotero_zh", "prefer_fast_model"):
+    for key in ("mode", "qa_mode"):
+        if settings[key] not in ("inherit_writing", "custom"):
+            raise ValueError(f"{key} 必须为 inherit_writing 或 custom。")
+    for key in ("overwrite_zotero_zh", "prefer_fast_model", "qa_web_search"):
         if not isinstance(settings[key], bool):
             raise ValueError(f"{key} 必须为布尔值。")
     # Legacy custom-model clients round-trip the exact keys. The preference only
     # applies to inherited models; keep it once explicitly supplied in either mode.
     if settings["mode"] == "custom" and "prefer_fast_model" not in payload:
         settings.pop("prefer_fast_model")
-    for key in ("profile_id", "model"):
+    for key in ("profile_id", "model", "qa_profile_id", "qa_model"):
         value = settings[key]
         if not isinstance(value, str) or (value and not value.isprintable()):
             raise ValueError(f"{key} 必须为不含控制字符的字符串。")
         settings[key] = value.strip()
+    if settings["qa_mode"] == "custom" and not settings["qa_model"]:
+        raise ValueError("自定义问答模型时 qa_model 不能为空。")
     return settings
 
 
 class LiteratureLibraryStore:
     def __init__(self, library_dir: Path):
         self.library_dir = Path(library_dir).resolve()
-        self.root = self.library_dir
-        self.ai_settings_path = self.root / "ai-settings.json"
+        self.root = self.library_dir.parent if self.library_dir.name == LIBRARY_DIR_NAME else self.library_dir
+        self.ai_settings_path = self.library_dir / "ai-settings.json"
+        self.reader_tabs_path = self.library_dir / "reader-tabs.json"
         self.path = self.library_dir / "library.sqlite"
         self.attachments_dir = self.library_dir / "attachments"
         self.secrets_path = self.library_dir / "secrets.json"
@@ -184,6 +216,19 @@ class LiteratureLibraryStore:
                     item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
                     hashes_json TEXT NOT NULL DEFAULT '{}'
                 );
+                CREATE TABLE IF NOT EXISTS source_outbox (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL DEFAULT '',
+                    external_key TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    detail_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_source_outbox_status
+                    ON source_outbox(source_id,status,updated_at DESC);
                 CREATE TABLE IF NOT EXISTS pdf_translations (
                     id TEXT PRIMARY KEY,
                     attachment_id TEXT NOT NULL,
@@ -214,6 +259,23 @@ class LiteratureLibraryStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pdf_annotations_att_page
                     ON pdf_annotations(attachment_id, page_number);
+                CREATE TABLE IF NOT EXISTS pdf_glossary (
+                    id TEXT PRIMARY KEY,
+                    item_id TEXT NOT NULL,
+                    attachment_id TEXT NOT NULL DEFAULT '',
+                    abbr TEXT NOT NULL,
+                    full_en TEXT NOT NULL DEFAULT '',
+                    meaning_zh TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    page_number INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_pdf_glossary_item_abbr
+                    ON pdf_glossary(item_id, abbr COLLATE NOCASE);
+                CREATE TRIGGER IF NOT EXISTS items_delete_glossary AFTER DELETE ON items BEGIN
+                    DELETE FROM pdf_glossary WHERE item_id=old.id;
+                END;
                 CREATE TRIGGER IF NOT EXISTS attachments_delete_translations AFTER DELETE ON attachments BEGIN
                     DELETE FROM pdf_translations WHERE attachment_id=old.id;
                 END;
@@ -312,9 +374,77 @@ class LiteratureLibraryStore:
             raise ValueError("文献 AI 配置必须为对象。")
         with _path_lock(self.ai_settings_path):
             current = self.get_ai_settings() if self.ai_settings_path.exists() else {}
+            if payload.get("qa_mode") == "inherit_writing":
+                current.update(qa_profile_id="", qa_model="")
             settings = _ai_settings({**current, **payload})
             _write_json_atomic(self.ai_settings_path, settings)
             return settings
+
+    def _reader_tabs(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or not isinstance(payload.get("tabs", []), list):
+            raise ValueError("阅读器状态必须为对象，tabs 必须为列表。")
+        candidates = {}
+        for tab in payload.get("tabs", []):
+            attachment_id = tab.get("attachment_id") if isinstance(tab, dict) else None
+            if not isinstance(attachment_id, str) or not attachment_id.strip():
+                continue
+            candidates.setdefault(attachment_id.strip(), tab)
+            if len(candidates) == 12:
+                break
+
+        # Refresh metadata in one query, then restore the original tab order.
+        attachments = {}
+        if candidates:
+            placeholders = ",".join("?" for _ in candidates)
+            rows = self.db.execute(
+                f"""SELECT a.id,a.item_id,a.filename,a.file_path,a.mime_type,i.title AS item_title
+                FROM attachments a JOIN items i ON i.id=a.item_id
+                WHERE i.trashed=0 AND a.link_mode!='external_url' AND a.id IN ({placeholders})""",
+                tuple(candidates),
+            )
+            attachments = {row["id"]: row for row in rows}
+
+        tabs = []
+        for attachment_id, tab in candidates.items():
+            row = attachments.get(attachment_id)
+            if not row:
+                continue
+            path = Path(row["file_path"])
+            if not (path.suffix.lower() == ".pdf" or row["mime_type"] == "application/pdf"
+                    or is_docx_path(path, row["mime_type"])):
+                continue
+            try:
+                if not path.is_file():
+                    continue
+            except (OSError, ValueError):
+                continue
+            mode = tab.get("mode")
+            zoom = _reader_number(tab.get("zoom"))
+            tabs.append({
+                "attachment_id": attachment_id, "item_id": row["item_id"], "item_title": row["item_title"],
+                "file_name": row["filename"] or path.name, "file_path": row["file_path"],
+                "page": max(1, int(_reader_number(tab.get("page")))),
+                "mode": mode if mode in ("original", "bilingual", "translated") else "original",
+                "zoom": min(4.0, max(0.2, zoom)) if zoom > 0 else 0.0,
+                "scroll_top": min(1.0, max(0.0, _reader_number(tab.get("scroll_top")))),
+            })
+
+        active_id = payload.get("active_id")
+        if not any(tab["attachment_id"] == active_id for tab in tabs):
+            active_id = tabs[-1]["attachment_id"] if tabs else ""
+        return {"tabs": tabs, "active_id": active_id, "reader_open": bool(tabs) and payload.get("reader_open") is True}
+
+    def get_reader_tabs(self) -> dict:
+        try:
+            return self._reader_tabs(json.loads(self.reader_tabs_path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, RecursionError):
+            return {"tabs": [], "active_id": "", "reader_open": False}
+
+    def save_reader_tabs(self, payload: dict) -> dict:
+        state = self._reader_tabs(payload)
+        with _path_lock(self.reader_tabs_path):
+            _write_json_atomic(self.reader_tabs_path, state)
+        return state
 
     def _secrets(self) -> dict:
         try:
@@ -392,7 +522,13 @@ class LiteratureLibraryStore:
 
     def list_sources(self) -> list[dict]:
         secrets = self._secrets()
-        return [self._source(row, secrets) for row in self.db.execute("SELECT * FROM sources ORDER BY rowid")]
+        sources = [self._source(row, secrets) for row in self.db.execute("SELECT * FROM sources ORDER BY rowid")]
+        for source in sources:
+            source["pending_outbox_count"] = self.db.execute(
+                "SELECT COUNT(*) FROM source_outbox WHERE source_id=? AND status='pending'",
+                (source["id"],),
+            ).fetchone()[0]
+        return sources
 
     def update_source_sync_status(self, source_id: str, *, status: str, error: str = "",
                                   item_count: int | None = None, synced_at: str | None = None) -> dict | None:
@@ -476,11 +612,200 @@ class LiteratureLibraryStore:
             raise ValueError("文献或分类不存在。") from None
         return ids
 
-    def set_item_collections(self, item_id: str, collection_ids: list[str]) -> list[str]:
+    def set_item_collections(self, item_id: str, collection_ids: list[str] | str) -> list[dict]:
+        if isinstance(collection_ids, str):
+            collection_ids = [collection_ids]
         with transaction(self.db):
             if not self.db.execute("UPDATE items SET updated_at=? WHERE id=?", (utc_now(), item_id)).rowcount:
                 raise ValueError("文献不存在。")
-            return self._set_collections(item_id, collection_ids)
+            ids = self._set_collections(item_id, collection_ids)
+        self._record_collection_outbox(item_id)
+        return [self.get_item(item_id)] if ids is not None else []
+
+    def _endnote_source_for_item(self, item_id: str) -> dict | None:
+        row = self.db.execute(
+            """SELECT s.* FROM items i JOIN sources s ON s.id=i.source_id
+            WHERE i.id=? AND s.source_type='endnote_local'""", (item_id,),
+        ).fetchone()
+        return self._source(row, self._secrets()) if row else None
+
+    def _endnote_sources_for_item(self, item_id: str) -> list[dict]:
+        rows = self.db.execute(
+            """SELECT DISTINCT s.* FROM item_collections ic
+            JOIN collections c ON c.id=ic.collection_id
+            JOIN sources s ON s.id=c.source_id
+            WHERE ic.item_id=? AND s.source_type='endnote_local'""", (item_id,),
+        )
+        secrets = self._secrets()
+        return [self._source(row, secrets) for row in rows]
+
+    def record_endnote_add(self, item_id: str) -> list[dict]:
+        item = self.get_item(item_id)
+        if not item:
+            raise ValueError("文献不存在。")
+        sources = self._endnote_sources_for_item(item_id)
+        if item.get("source_id"):
+            source = self.get_source(item["source_id"])
+            if source and source["source_type"] == "endnote_local" and all(
+                    entry["id"] != source["id"] for entry in sources):
+                sources.append(source)
+        rows = []
+        for source in sources:
+            rows.append(self.record_outbox(
+                source["id"], "add", item_id=item_id, external_key=item.get("external_key", ""),
+                detail={"title": item.get("title", ""), "year": item.get("year"),
+                        "doi": item.get("doi", "")},
+            ))
+        return rows
+
+    def _collection_names(self, collection_ids: list[str]) -> list[str]:
+        if not collection_ids:
+            return []
+        placeholders = ",".join("?" for _ in collection_ids)
+        rows = self.db.execute(
+            f"SELECT id,name FROM collections WHERE id IN ({placeholders})", collection_ids,
+        )
+        by_id = {row["id"]: row["name"] for row in rows}
+        return [by_id[key] for key in collection_ids if key in by_id]
+
+    def _sync_baseline(self, item_id: str) -> dict:
+        row = self.db.execute("SELECT hashes_json FROM sync_fields WHERE item_id=?", (item_id,)).fetchone()
+        try:
+            return json.loads(row["hashes_json"] or "{}") if row else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def _record_collection_outbox(self, item_id: str) -> None:
+        source = self._endnote_source_for_item(item_id)
+        if not source:
+            return
+        item = self.get_item(item_id)
+        if not item:
+            return
+        target_names = self._collection_names(item.get("collection_ids") or [])
+        baseline = self._sync_baseline(item_id)
+        baseline_names = baseline.get("__collections_names") or []
+        detail = {
+            "target_collection_names": target_names,
+            "previous_endnote_collection_names": baseline_names,
+        }
+        if target_names == baseline_names:
+            self.resolve_outbox_for_item(source["id"], item_id=item_id, actions=("move",))
+        else:
+            self.record_outbox(source["id"], "move", item_id=item_id,
+                               external_key=item.get("external_key", ""), detail=detail)
+
+    def record_outbox(self, source_id: str, action: str, *, item_id: str = "",
+                      external_key: str = "", detail: dict | None = None) -> dict:
+        if action not in {"add", "move", "trash"}:
+            raise ValueError("EndNote 队列动作无效。")
+        if not isinstance(detail, dict):
+            detail = {}
+        now = utc_now()
+        with transaction(self.db):
+            row = self.db.execute(
+                """SELECT id,created_at FROM source_outbox
+                WHERE source_id=? AND item_id=? AND action=? AND status='pending'
+                ORDER BY updated_at DESC LIMIT 1""", (source_id, item_id, action),
+            ).fetchone()
+            if row:
+                self.db.execute(
+                    """UPDATE source_outbox SET external_key=?,detail_json=?,updated_at=?
+                    WHERE id=?""", (external_key or "", json_text(detail), now, row["id"]),
+                )
+                outbox_id = row["id"]
+            else:
+                outbox_id = uuid4().hex
+                self.db.execute(
+                    """INSERT INTO source_outbox(
+                    id,source_id,item_id,external_key,action,detail_json,status,created_at,updated_at)
+                    VALUES (?,?,?,?,?,'{}','pending',?,?)""",
+                    (outbox_id, source_id, item_id or "", external_key or "", action, now, now),
+                )
+                if detail:
+                    self.db.execute("UPDATE source_outbox SET detail_json=? WHERE id=?",
+                                    (json_text(detail), outbox_id))
+            return self._outbox_row(outbox_id)
+
+    def _outbox_row(self, outbox_id: str) -> dict:
+        row = self.db.execute(
+            """SELECT o.*,i.title,i.title_zh,i.authors_json,i.first_author,i.year,i.doi,i.trashed,
+                   s.name AS source_name
+            FROM source_outbox o
+            LEFT JOIN items i ON i.id=o.item_id
+            LEFT JOIN sources s ON s.id=o.source_id
+            WHERE o.id=?""", (outbox_id,),
+        ).fetchone()
+        if not row:
+            return {}
+        result = dict(row)
+        try:
+            result["detail"] = json.loads(result.pop("detail_json") or "{}")
+        except (TypeError, ValueError):
+            result["detail"] = {}
+        try:
+            result["authors"] = json.loads(result.pop("authors_json") or "[]")
+        except (TypeError, ValueError):
+            result["authors"] = []
+        result["trashed"] = bool(result.get("trashed"))
+        result["collection_names"] = self._collection_names(
+            [row["collection_id"] for row in self.db.execute(
+                "SELECT collection_id FROM item_collections WHERE item_id=? ORDER BY rowid",
+                (result.get("item_id") or "",),
+            )]
+        ) if result.get("item_id") else []
+        return result
+
+    def resolve_outbox_for_item(self, source_id: str, *, item_id: str = "",
+                                external_key: str = "", actions: tuple[str, ...] = ()) -> int:
+        clauses = ["source_id=?", "status='pending'"]
+        params: list = [source_id]
+        if item_id:
+            clauses.append("item_id=?")
+            params.append(item_id)
+        elif external_key:
+            clauses.append("external_key=?")
+            params.append(external_key)
+        if actions:
+            clauses.append("action IN (" + ",".join("?" for _ in actions) + ")")
+            params.extend(actions)
+        with transaction(self.db):
+            return self.db.execute(
+                "UPDATE source_outbox SET status='sent',updated_at=? WHERE " + " AND ".join(clauses),
+                [utc_now(), *params],
+            ).rowcount
+
+    def list_outbox(self, *, source_id: str = "", status: str = "pending") -> list[dict]:
+        clauses, params = [], []
+        if source_id:
+            clauses.append("o.source_id=?")
+            params.append(source_id)
+        if status:
+            clauses.append("o.status=?")
+            params.append(status)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        ids = [row["id"] for row in self.db.execute(
+            "SELECT o.id FROM source_outbox o" + where + " ORDER BY o.updated_at DESC,o.rowid DESC", params,
+        )]
+        return [self._outbox_row(outbox_id) for outbox_id in ids]
+
+    def mark_outbox_status(self, outbox_ids: list[str] | str, status: str) -> int:
+        if status not in {"sent", "dismissed"}:
+            raise ValueError("EndNote 队列状态无效。")
+        if isinstance(outbox_ids, str):
+            outbox_ids = [outbox_ids] if outbox_ids else []
+        ids = list(dict.fromkeys(string_list(outbox_ids)))
+        with transaction(self.db):
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                return self.db.execute(
+                    f"UPDATE source_outbox SET status=?,updated_at=? WHERE id IN ({placeholders})",
+                    [status, utc_now(), *ids],
+                ).rowcount
+            return self.db.execute(
+                "UPDATE source_outbox SET status=?,updated_at=? WHERE status='pending'",
+                (status, utc_now()),
+            ).rowcount
 
     def _save_item(self, fields: dict, old: dict | None = None, *, enrich: bool = True) -> str:
         """Write one row and its FTS entry inside the caller's transaction."""
@@ -526,11 +851,11 @@ class LiteratureLibraryStore:
                 corresponding_author=item.get("corresponding_author") or parsed["corresponding_author"],
             )
             item.update(roles)
-        if enrich and (not old or "journal" in fields):
+        if enrich and (not old or "journal" in fields or "issn" in fields):
             missing = [key for key in METRIC_FIELDS if not item.get(key) and (not old or key not in fields)]
             if missing:
                 metrics = lookup_journal_metrics(item.get("journal", ""), issn=item.get("issn", ""),
-                                                 extra=extra, tags=tags)
+                                                 extra=extra, tags=tags, data_root=self.root)
                 for key in missing:
                     item[key] = metrics[key]
 
@@ -581,7 +906,24 @@ class LiteratureLibraryStore:
             self._save_item(fields, decode_row(row))
             if ids is not None:
                 self._set_collections(item_id, ids)
-            return self.get_item(item_id)
+            result = self.get_item(item_id)
+        if ids is not None:
+            self._record_collection_outbox(item_id)
+        return result
+
+    def update_item_metrics(self, updates: dict[str, dict]) -> int:
+        """Apply a refresh in one transaction, retaining the normal FTS maintenance."""
+        count = 0
+        with transaction(self.db):
+            for item_id, values in updates.items():
+                row = self.db.execute("SELECT * FROM items WHERE id=? AND trashed=0", (item_id,)).fetchone()
+                if row is None:
+                    continue
+                changes = {k: values[k] for k in METRIC_FIELDS if values.get(k) and row[k] != values[k]}
+                if changes:
+                    self._save_item(changes, decode_row(row), enrich=False)
+                    count += 1
+        return count
 
     def _with_details(self, rows) -> list[dict]:
         items = {}
@@ -609,7 +951,7 @@ class LiteratureLibraryStore:
                    query: str = "", journal: str = "", quartile: str = "", project_id: str = "",
                    limit: int = 200, offset: int = 0) -> list[dict]:
         if view not in VIEWS:
-            raise ValueError("文献视图必须为 all、recent、unfiled 或 trash。")
+            raise ValueError("文献视图必须为 all、recent、read、unread、unfiled 或 trash。")
         clauses, params = [VIEWS[view]], []
         for field, value in (("source_id", source_id), ("project_id", project_id)):
             if value:
@@ -661,6 +1003,33 @@ class LiteratureLibraryStore:
             self.db.execute("UPDATE items SET is_read=1,last_opened_at=?,updated_at=? WHERE id=?", (now, now, item_id))
             return self.get_item(item_id)
 
+    def record_opened(self, item_id: str) -> dict | None:
+        with transaction(self.db):
+            now = utc_now()
+            self.db.execute("UPDATE items SET last_opened_at=?,updated_at=? WHERE id=?", (now, now, item_id))
+            return self.get_item(item_id)
+
+    def set_read_status(self, item_ids: list[str] | str, is_read: bool) -> dict:
+        ids = list(dict.fromkeys(string_list([item_ids] if isinstance(item_ids, str) else item_ids)))
+        saved = {}
+        now = utc_now()
+        if ids:
+            with transaction(self.db):
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    self.db.execute(
+                        f"UPDATE items SET is_read=?,updated_at=? WHERE id IN ({placeholders})",
+                        [bool(is_read), now, *batch],
+                    )
+                    rows = self.db.execute(_ITEM_SELECT + f" WHERE i.id IN ({placeholders})", batch)
+                    saved.update((item["id"], item) for item in self._with_details(rows))
+        items = [saved[key] for key in ids if key in saved]
+        result = {"updated": len(items), "is_read": bool(is_read), "items": items}
+        if len(ids) == 1:
+            result["item"] = saved.get(ids[0])
+        return result
+
     def _set_trashed(self, item_id: str, trashed: bool) -> bool:
         with transaction(self.db):
             now = utc_now()
@@ -670,10 +1039,24 @@ class LiteratureLibraryStore:
             ).rowcount)
 
     def trash_item(self, item_id: str) -> bool:
-        return self._set_trashed(item_id, True)
+        changed = self._set_trashed(item_id, True)
+        if changed:
+            source = self._endnote_source_for_item(item_id)
+            item = self.get_item(item_id)
+            if source and item:
+                self.record_outbox(
+                    source["id"], "trash", item_id=item_id, external_key=item.get("external_key", ""),
+                    detail={"reason": "local_trash", "trashed": True},
+                )
+        return changed
 
     def restore_item(self, item_id: str) -> bool:
-        return self._set_trashed(item_id, False)
+        changed = self._set_trashed(item_id, False)
+        if changed:
+            source = self._endnote_source_for_item(item_id)
+            if source:
+                self.resolve_outbox_for_item(source["id"], item_id=item_id, actions=("trash",))
+        return changed
 
     def _managed_files(self, where: str, params: tuple) -> list:
         return self.db.execute(
@@ -695,7 +1078,17 @@ class LiteratureLibraryStore:
         return count
 
     def delete_item_permanently(self, item_id: str) -> bool:
-        return bool(self._delete_items("id=?", (item_id,)))
+        item = self.get_item(item_id)
+        deleted = bool(self._delete_items("id=?", (item_id,)))
+        if deleted and item and item.get("source_id") and item.get("external_key"):
+            source = self.get_source(item["source_id"])
+            if source and source["source_type"] == "endnote_local":
+                self.record_outbox(
+                    source["id"], "trash", external_key=item["external_key"],
+                    detail={"reason": "local_delete", "title": item.get("title", ""),
+                            "year": item.get("year"), "trashed": True},
+                )
+        return deleted
 
     def empty_trash(self) -> int:
         return self._delete_items("trashed=1", ())
@@ -925,6 +1318,54 @@ class LiteratureLibraryStore:
             "SELECT COUNT(*) FROM pdf_annotations WHERE attachment_id=?", (attachment_id,)
         ).fetchone()[0])
 
+    def list_glossary(self, item_id: str) -> list[dict]:
+        return [dict(row) for row in self.db.execute(
+            "SELECT * FROM pdf_glossary WHERE item_id=? ORDER BY abbr COLLATE NOCASE",
+            (_required(item_id, "item_id"),),
+        )]
+
+    def get_glossary_term(self, term_id: str) -> dict | None:
+        row = self.db.execute("SELECT * FROM pdf_glossary WHERE id=?", (term_id,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_glossary_term(self, item_id: str, abbr: str, *, full_en: str = "", meaning_zh: str = "",
+                             note: str = "", page_number: int | None = None, attachment_id: str = "") -> dict:
+        item_id = _required(item_id, "item_id")
+        abbr = _required(abbr, "缩写")
+        for value, label, limit in ((abbr, "缩写", 40), (full_en, "英文全称", 500),
+                                    (meaning_zh, "中文释义", 500), (note, "备注", 2000),
+                                    (attachment_id, "附件 ID", 128)):
+            if not isinstance(value, str) or len(value.strip()) > limit:
+                raise ValueError(f"{label}必须为不超过 {limit} 个字符的字符串。")
+        if not (full_en.strip() or meaning_zh.strip()):
+            raise ValueError("请填写英文全称或中文释义。")
+        if page_number is not None and (type(page_number) is not int or page_number < 1):
+            raise ValueError("页码必须为大于等于 1 的整数。")
+        attachment_id = attachment_id.strip()
+        with transaction(self.db):
+            if not self.db.execute("SELECT 1 FROM items WHERE id=?", (item_id,)).fetchone():
+                raise ValueError("文献不存在。")
+            if attachment_id and not self.db.execute(
+                "SELECT 1 FROM attachments WHERE id=? AND item_id=?", (attachment_id, item_id)
+            ).fetchone():
+                raise ValueError("附件不属于该文献。")
+            now = utc_now()
+            row = self.db.execute(
+                """INSERT INTO pdf_glossary(id,item_id,attachment_id,abbr,full_en,meaning_zh,note,
+                page_number,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(item_id,abbr COLLATE NOCASE) DO UPDATE SET
+                attachment_id=excluded.attachment_id,abbr=excluded.abbr,full_en=excluded.full_en,
+                meaning_zh=excluded.meaning_zh,note=excluded.note,page_number=excluded.page_number,
+                updated_at=excluded.updated_at RETURNING *""",
+                (uuid4().hex, item_id, attachment_id, abbr, full_en.strip(), meaning_zh.strip(),
+                 note.strip(), page_number, now, now),
+            ).fetchone()
+            return dict(row)
+
+    def delete_glossary_term(self, term_id: str) -> bool:
+        with transaction(self.db):
+            return bool(self.db.execute("DELETE FROM pdf_glossary WHERE id=?", (term_id,)).rowcount)
+
     def get_pdf_translation(self, attachment_id: str, page_number: int, *, source_hash: str = "") -> dict | None:
         sql = "SELECT * FROM pdf_translations WHERE attachment_id=? AND page_number=?"
         params = [attachment_id, page_number]
@@ -1073,18 +1514,21 @@ class LiteratureLibraryStore:
         return item_id
 
     def sync_external_snapshot(self, source_id: str, *, collections: list[dict], items: list[dict],
-                               remove_missing: bool = False) -> dict:
+                               remove_missing: bool = False, source_signature: str | None = None) -> dict:
         added = updated = attachments = 0
         with transaction(self.db):
-            if not self.db.execute("SELECT 1 FROM sources WHERE id=?", (source_id,)).fetchone():
+            source = self.db.execute("SELECT config_json,source_type FROM sources WHERE id=?", (source_id,)).fetchone()
+            if not source:
                 raise ValueError("文献源不存在。")
             ids = self._sync_collections(source_id, collections, remove_missing)
             seen = set()
+            snapshot_entries = []
             for entry in items:
                 key = _required(entry.get("external_key"), "文献外部标识")
                 if key in seen:
                     raise ValueError("同一快照中的文献外部标识不能重复。")
                 seen.add(key)
+                snapshot_entries.append(entry)
                 row = self.db.execute(
                     """SELECT i.*,sf.hashes_json FROM items i LEFT JOIN sync_fields sf ON sf.item_id=i.id
                     WHERE i.source_id=? AND i.external_key=?""", (source_id, key),
@@ -1102,16 +1546,87 @@ class LiteratureLibraryStore:
                         and field not in ("last_opened_at", "is_read", "project_id", "trashed_at")}
                 if entry.get("last_opened_at") and (not old or entry["last_opened_at"] > old["last_opened_at"]):
                     data["last_opened_at"] = entry["last_opened_at"]
-                if entry.get("is_read") or data.get("last_opened_at"):
-                    data["is_read"] = True
-                data.update(source_id=source_id, external_key=key, trashed=bool(entry.get("trashed")))
+                # Import an initial flag only. Reading history never changes a local decision.
+                if not old and "is_read" in entry:
+                    data["is_read"] = bool(entry["is_read"])
+                collection_names_by_key = {
+                    str(collection.get("external_key") or ""): str(collection.get("name") or "")
+                    for collection in collections
+                }
+                collection_present = "collection_external_keys" in entry or remove_missing
+                external_keys = list(dict.fromkeys(string_list(entry.get("collection_external_keys") or [])))
+                collection_digest = hashlib.sha256(json_text(external_keys).encode("utf-8")).hexdigest()
+                external_names = [collection_names_by_key[key] for key in external_keys if collection_names_by_key.get(key)]
+                if not collection_present and old is not None:
+                    collection_digest = previous.get("__collections", collection_digest)
+                    external_names = previous.get("__collections_names") or []
+                external_trashed = bool(entry.get("trashed"))
+                if old and "__trashed" in previous and str(int(external_trashed)) == str(previous["__trashed"]):
+                    effective_trashed = bool(old["trashed"])
+                else:
+                    effective_trashed = external_trashed
+                data.update(source_id=source_id, external_key=key, trashed=effective_trashed)
                 item_id = self._merge_external(data, old, previous)
-                if "collection_external_keys" in entry or remove_missing:
-                    keys = entry.get("collection_external_keys") or []
-                    self._set_collections(item_id, [ids[k] for k in keys if k in ids], source_id=source_id)
+                if old is None or (collection_present and collection_digest != previous.get("__collections")):
+                    self._set_collections(item_id, [ids[k] for k in external_keys if k in ids], source_id=source_id)
+                hashes_row = self.db.execute("SELECT hashes_json FROM sync_fields WHERE item_id=?", (item_id,)).fetchone()
+                hashes = json.loads(hashes_row["hashes_json"] or "{}") if hashes_row else {}
+                hashes["__collections"] = collection_digest
+                hashes["__collections_names"] = external_names
+                hashes["__trashed"] = "1" if external_trashed else "0"
+                self.db.execute(
+                    """INSERT INTO sync_fields(item_id,hashes_json) VALUES (?,?)
+                    ON CONFLICT(item_id) DO UPDATE SET hashes_json=excluded.hashes_json""",
+                    (item_id, json_text(hashes)),
+                )
                 if "attachments" in entry or remove_missing:
                     attachments += self._sync_attachments(source_id, item_id, entry.get("attachments") or [], remove_missing)
             now = utc_now()
+            if source["source_type"] == "endnote_local":
+                pending = self.db.execute(
+                    """SELECT id,item_id,external_key,action,detail_json FROM source_outbox
+                    WHERE source_id=? AND status='pending'""", (source_id,),
+                ).fetchall()
+                snapshot_by_key = {str(entry.get("external_key") or ""): entry for entry in snapshot_entries}
+                snapshot_dois = {
+                    str(entry.get("doi") or "").strip().casefold(): entry
+                    for entry in snapshot_entries if entry.get("doi")
+                }
+                snapshot_titles = {
+                    " ".join(str(entry.get("title") or "").casefold().split()): entry
+                    for entry in snapshot_entries if entry.get("title")
+                }
+                for outbox in pending:
+                    try:
+                        detail = json.loads(outbox["detail_json"] or "{}")
+                    except (TypeError, ValueError):
+                        detail = {}
+                    entry = snapshot_by_key.get(outbox["external_key"])
+                    if entry is None and outbox["item_id"]:
+                        item_row = self.db.execute(
+                            "SELECT doi,title FROM items WHERE id=?", (outbox["item_id"],)
+                        ).fetchone()
+                        if item_row:
+                            entry = (snapshot_dois.get(str(item_row["doi"] or "").strip().casefold())
+                                     or snapshot_titles.get(" ".join(str(item_row["title"] or "").casefold().split())))
+                    resolved = False
+                    if outbox["action"] == "add":
+                        resolved = entry is not None
+                    elif outbox["action"] == "move" and entry is not None:
+                        target = set(detail.get("target_collection_names") or [])
+                        current = {
+                            str(c.get("name") or "") for c in collections
+                            if c.get("external_key") in (entry.get("collection_external_keys") or [])
+                        }
+                        resolved = ("collection_external_keys" in entry
+                                    and ((not target and not current) or target.issubset(current)))
+                    elif outbox["action"] == "trash":
+                        resolved = entry is None or bool(entry.get("trashed"))
+                    if resolved:
+                        self.db.execute(
+                            "UPDATE source_outbox SET status='sent',updated_at=? WHERE id=?",
+                            (now, outbox["id"]),
+                        )
             if remove_missing:
                 # Treat absence as a reversible deletion. Managed copies survive until the trash is emptied.
                 missing = [row["id"] for row in self.db.execute(
@@ -1122,9 +1637,12 @@ class LiteratureLibraryStore:
                                     [(now, now, key) for key in missing])
             total = self.db.execute("SELECT COUNT(*) FROM items WHERE source_id=? AND trashed=0",
                                     (source_id,)).fetchone()[0]
+            config = source["config_json"]
+            if source_signature:
+                config = json_text({**json.loads(config), "last_source_signature": source_signature})
             self.db.execute(
                 """UPDATE sources SET item_count=?,last_synced_at=?,last_sync_status='ok',
-                last_sync_error='',updated_at=? WHERE id=?""", (total, now, now, source_id),
+                last_sync_error='',updated_at=?,config_json=? WHERE id=?""", (total, now, now, config, source_id),
             )
         return {"added": added, "updated": updated, "collections": len(collections),
                 "attachments": attachments, "total_items": total}
@@ -1132,13 +1650,48 @@ class LiteratureLibraryStore:
     def export_state(self, *, view: str = "all", collection_id: str = "", source_id: str = "",
                      query: str = "", limit: int = 300) -> dict:
         filters = {"view": view, "collection_id": collection_id, "source_id": source_id, "query": query, "limit": limit}
-        counts = {name: self.db.execute("SELECT COUNT(*) FROM items i WHERE " + where).fetchone()[0]
-                  for name, where in VIEWS.items()}
+        counts = _ViewCounts({name: self.db.execute("SELECT COUNT(*) FROM items i WHERE " + where).fetchone()[0]
+                              for name, where in VIEWS.items()})
+        sources = self.list_sources()
+        counts["endnote_pending"] = self.db.execute(
+            """SELECT COUNT(*) FROM source_outbox o JOIN sources s ON s.id=o.source_id
+            WHERE s.source_type='endnote_local' AND o.status='pending'"""
+        ).fetchone()[0]
         return {
-            "counts": counts, "sources": self.list_sources(), "collections": self.list_collections(),
+            "counts": counts, "sources": sources, "collections": self.list_collections(),
             "items": self.list_items(**filters), "filter": filters,
         }
 
 
 def open_library_store(data_root: Path) -> LiteratureLibraryStore:
     return LiteratureLibraryStore(Path(data_root) / LIBRARY_DIR_NAME)
+
+
+def _local_source_rows(path: Path, mode: str):
+    with closing(sqlite3.connect(path.as_uri() + "?" + mode, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute(
+            """SELECT id,source_type,location,config_json FROM sources
+            WHERE enabled=1 AND source_type IN ('endnote_local','zotero_local') ORDER BY rowid"""
+        ).fetchall()
+
+
+@lru_cache(maxsize=1)
+def _checkpointed_sources(path: Path, mtime_ns: int, size: int):
+    # Plain mode=ro can create new -wal/-shm files even for a checkpointed database.
+    return _local_source_rows(path, "mode=ro&immutable=1")
+
+
+def list_enabled_local_sources(data_root: Path) -> list[dict]:
+    """Poll only the source registry, without creating or migrating a library."""
+    path = Path(data_root).absolute() / LIBRARY_DIR_NAME / "library.sqlite"
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return []
+    # A live WAL may contain new source settings even if the main file is unchanged.
+    if Path(str(path) + "-wal").exists():
+        rows = _local_source_rows(path, "mode=ro")
+    else:
+        rows = _checkpointed_sources(path, info.st_mtime_ns, info.st_size)
+    return [decode_row(row) for row in rows]

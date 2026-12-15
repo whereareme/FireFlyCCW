@@ -18,10 +18,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
-from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QTimer, Qt
-from PySide6.QtGui import QImage
+import pytest
+from docx import Document
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QPoint, QTimer, Qt, QUrl
+from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -29,15 +31,19 @@ from fireflyccw import thinking
 from fireflyccw.api_profiles import ApiProfiles
 from fireflyccw.conversation import window
 from fireflyccw.conversation.store import ConversationStore
+from fireflyccw.settings import SettingsBridge
 from fireflyccw.smoke import OfflineModel
 from fireflyccw.writing import (
-    journal_metrics, library_ai, library_bridge, library_connectors as connectors, literature, pdf_layout,
+    journal_metrics, journal_metrics_db, library_ai, library_bridge, library_connectors as connectors, literature,
+    pdf_layout,
 )
 from fireflyccw.writing.journal_metrics import (
     BUILTIN_JOURNALS, clean_scientific_markup, extract_author_roles, lookup_journal_metrics, parse_metrics_from_text,
 )
 from fireflyccw.writing.library_store import open_library_store
 from fireflyccw.writing.library_tools import library_tools
+from fireflyccw.writing.literature_settings import LiteratureSettings
+from fireflyccw.writing.word_reader import parse_docx_document
 from tests.test_code_ui import ConsolePage
 from tests.test_memory_bridge_and_ui import Page
 from tests.test_paper_fulltext import make_pdf
@@ -45,12 +51,38 @@ from tests.test_paper_fulltext import make_pdf
 
 WEB = Path(window.__file__).parent / "web"
 DOI = "10.1234/soil.42"
+NATURE_DOI = "10.1038/s41467-025-66869-4"
+JGR_DOI = "10.1029/2024jg008162"
 TITLE = "Permafrost & carbon <flux>"
 TRANSLATION = "多年冻土碳通量"
 CAS = "中科院 环境科学与生态学3区"
 METRICS = {"impact_factor": "3.7", "jcr_quartile": "SCI Q2", "cas_partition": CAS}
+# Small, synthetic rows with distinct values from the built-in journal table.
+LOCAL_CAS = "中科院 综合性期刊2区"
+XR = "新锐 综合性期刊1区 Top"
+SHOW_JCR = {
+    "JCR2025-UTF8.csv": (
+        "Journal,ISSN,EISSN,Web of Science,2024 IF,2025 IF,JIF Quartile,JIF Quartile\n"
+        "Nature Communications,1234-567X,2041-1723,SCIE,12.3,16.7,Q2,Q1\n"
+        "Marsh Reports,2345-6789,,ESCI,1.2,2.6,Q1,\n"
+    ),
+    "FQBJCR2025-UTF8.csv": (
+        "Journal,刊名,ISSN/EISSN,大类中文名,大类分区,Top期刊\n"
+        "Nature Communications Journal,自然通讯,1234-567X/2041-1723,综合性期刊,2,否\n"
+    ),
+    "XR2026-UTF8.csv": (
+        "Journal,ISSN/EISSN,大类中文名,大类新锐分区,Top期刊\n"
+        "Nature Communications,1234-567X/2041-1723,综合性期刊,1,是\n"
+    ),
+}
+ES_KEY = "offline+EasyScholar/key="
+ES_RANKS = {"sciif": "16.7", "sci": "Q1", "sciUp": "综合性期刊2区", "xinRui": "综合性期刊1区", "xinRuiTop": "是"}
 KEY = "offlineZoteroTestKey42"
-CUSTOM = {"mode": "custom", "profile_id": "local", "model": "translator", "overwrite_zotero_zh": False}
+CUSTOM = {
+    "mode": "custom", "profile_id": "local", "model": "translator", "overwrite_zotero_zh": False,
+    "qa_mode": "inherit_writing", "qa_profile_id": "", "qa_model": "", "qa_web_search": True,
+}
+WEB_SOURCE = {"title": "Methane flux", "url": "https://example.org/flux", "summary": "Seasonal observations."}
 PAGE_ONE = "Methods: We collected soil samples from ten sites."
 PAGE_TWO = "Results: Methane emissions decreased by 23 percent."
 PAGE_ZH = "方法：我们从十个地点采集了土壤样品。"
@@ -63,12 +95,24 @@ WEIGH = "Each sample was weighed twice."
 TABLE = "Table 1. Carbon by site"
 CAPTION = "Figure 1. Carbon flux by month."
 LABEL = "Soil carbon"
+# PDF.js moves all runs in the top 10% of the page ahead of the body, including LABEL at y=78.
+PDFJS_CONTEXT_START = f"<context>\n{HEADER} Methods {LABEL} {SAMPLE} {WEIGH}"
 CONTROL = "The controls showed no change."
 LAYOUT_ZH = {
     "heading": "方法", "paragraph": "采样记录", "table": "表 1. 各站点碳含量",
     "figure_caption": "图 1. 月碳通量", "figure_label": "土壤碳",
 }
 FIGURE_ZH = "图 1 展示了逐月碳通量。"
+SOC = {"abbr": "SOC", "full_en": "soil organic carbon", "page_number": 1}
+DOC = {"abbr": "DOC", "full_en": "dissolved organic carbon", "page_number": 2}
+WORD_TEXT = "We measured soil organic carbon (SOC)."
+WORD_ZH = "我们测量了土壤有机碳（SOC）。"
+WORD_ROWS = [["Site", "Carbon"], ["North", "12 mg"]]
+WORD_ROWS_ZH = [["站点", "碳含量"], ["北侧", "12 mg"]]
+SPLIT_SENTENCE = (
+    "We measured soil organic carbon (SOC), not XSOC or SOC2, across all plots and found that",
+    "the SOC tracked dissolved organic carbon (DOC) in spring.",
+)
 
 
 def model_profiles(*, fast=False):
@@ -93,7 +137,38 @@ def add_pdf(store, title="CO<sub>2</sub> flux", filename="soil.pdf", pages=(PAGE
     return item_id, attachment
 
 
-def layout_pdf(second_size=(612, 792), *, extra_paragraphs=0):
+def add_docx(store, tmp_path):
+    doc = Document()
+    doc.add_heading("Methods", level=1)
+    doc.add_paragraph(WORD_TEXT)
+    table = doc.add_table(rows=2, cols=2)
+    for row, values in zip(table.rows, WORD_ROWS, strict=True):
+        for cell, text in zip(row.cells, values, strict=True):
+            cell.text = text
+    for fmt, width, color in (("png", 96, "blue"), ("tiff", 128, "green")):
+        image = QImage(width, 64, QImage.Format.Format_RGB32)
+        image.fill(color)
+        path = tmp_path / f"plot.{fmt}"
+        assert image.save(str(path)), fmt
+        doc.add_picture(str(path))
+    path = tmp_path / "study.docx"
+    doc.save(path)
+    item = store.add_item("Soil study")
+    return store.add_attachment(item["id"], str(path), copy_file=False)
+
+
+def word_reply(messages):
+    translations = {"heading": "方法", "paragraph": WORD_ZH}
+    blocks = []
+    for row in json.loads(messages[-1].content):
+        if row["kind"] == "table":
+            blocks.append({"id": row["id"], "rows_zh": WORD_ROWS_ZH})
+        else:
+            blocks.append({"id": row["id"], "translation": translations[row["kind"]]})
+    return json.dumps({"blocks": blocks})
+
+
+def layout_pdf(second_size=(612, 792), *, extra_paragraphs=0, references=False, figure=False):
     """Positioned Type 1 text, independent of installed fonts."""
     pages = [
         [(40, 22, HEADER), (40, 65, "Methods"), (40, 90, SAMPLE), (40, 104, WEIGH),
@@ -102,8 +177,19 @@ def layout_pdf(second_size=(612, 792), *, extra_paragraphs=0):
         [(40, 65, "Results"), (40, 90, PAGE_TWO), (40, 126, CONTROL),
          (340, 78, "Discussion"), (340, 116, "The ice melted."), (340, 152, "The soil dried.")],
     ]
+    if figure:
+        pages[0] = [(40, 22, HEADER), (40, 65, "Methods"), (40, 90, SAMPLE), (40, 290, CAPTION)]
     # Space independent paragraphs below the two columns to force multiple layout requests.
     pages[0].extend((40, 205 + 29 * i, f"Additional soil observation {i}.") for i in range(extra_paragraphs))
+    if references:
+        # Emit the header last. Only the first citation has a PDF link annotation.
+        header = pages[0].pop(0)
+        pages[0].extend([(40, 210, "[1]"), (40, 240, "[2]"), header])
+        pages[1].extend([(40, 220, "References"), (40, 245, "[1] Field data."), (40, 280, "[2] Soil survey.")])
+    return positioned_pdf(pages, second_size, references=references, figure=figure)
+
+
+def positioned_pdf(pages, second_size=(612, 792), *, references=False, figure=False):
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>",
@@ -111,8 +197,17 @@ def layout_pdf(second_size=(612, 792), *, extra_paragraphs=0):
     ]
     for lines, (width, height) in zip(pages, [(612, 792), second_size], strict=True):
         stream = "".join(f"BT /F1 10 Tf {x} {height-y} Td ({text}) Tj ET\n" for x, y, text in lines).encode("ascii")
+        if figure and lines is pages[0]:
+            # Vector plot at (68, 124)–(280, 264) in top-left page points.
+            stream += (b"q 2 w 68 528 212 140 re S 0.2 g "
+                       b"88 528 36 60 re f 156 528 36 110 re f 224 528 36 85 re f Q\n")
+        annotations = ""
+        if references and lines is pages[0]:
+            stream += b"BT /F1 10 Tf 0 1 -1 0 15 300 Tm (VERTICAL WATERMARK) Tj ET\n"
+            annotations = ("/Annots [<< /Type /Annot /Subtype /Link /Rect [39 580 54 592] "
+                           "/Border [0 0 0] /Dest [6 0 R /XYZ 40 547 null] >>] ")
         objects.extend([
-            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] {annotations}"
              f"/Resources << /Font << /F1 3 0 R >> >> /Contents {len(objects)+2} 0 R >>").encode(),
             f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream",
         ])
@@ -130,17 +225,17 @@ def layout_pdf(second_size=(612, 792), *, extra_paragraphs=0):
     return bytes(data)
 
 
-def add_layout_pdf(store, *, extra_paragraphs=0):
+def add_layout_pdf(store, *, extra_paragraphs=0, figure=False):
     path = store.library_dir / "soil.pdf"
-    path.write_bytes(layout_pdf(extra_paragraphs=extra_paragraphs))
+    path.write_bytes(layout_pdf(extra_paragraphs=extra_paragraphs, figure=figure))
     item = store.add_item("Soil study")
     return store.add_attachment(item["id"], str(path), copy_file=False)
 
 
-def layout_reply(messages):
+def layout_reply(messages, translations=LAYOUT_ZH):
     # Deliberately return IDs out of order to exercise placement by ID.
     rows = json.loads(messages[-1].content)
-    return json.dumps({"blocks": [{"id": r["id"], "translation": LAYOUT_ZH[r["kind"]]}
+    return json.dumps({"blocks": [{"id": r["id"], "translation": translations[r["kind"]]}
                                   for r in reversed(rows)]})
 
 
@@ -149,6 +244,19 @@ def response(data, *, total=None):
     stream = io.BytesIO(body)
     stream.headers = {} if total is None else {"Total-Results": str(total)}
     return stream
+
+
+def easyscholar_response(ranks=ES_RANKS):
+    return response({"code": 200, "data": {"officialRank": {"all": ranks}}})
+
+
+def metrics_files(tmp_path):
+    paths = []
+    for name, csv in SHOW_JCR.items():
+        path = tmp_path / name
+        path.write_text(csv, encoding="utf-8-sig")
+        paths.append(str(path))
+    return paths
 
 
 def create_zotero(db, root):
@@ -202,12 +310,20 @@ def create_zotero(db, root):
 
 
 class OfflineTest(unittest.TestCase):
+    @pytest.fixture
+    def library_tmp_path(self, tmp_path):
+        self.root = tmp_path
+
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        if not hasattr(self, "root"):
+            self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         # Local reads otherwise consult the real desktop profile for linked-file paths.
         self.enterContext(patch.object(connectors, "_zotero_profiles", return_value=()))
         self.enterContext(patch.object(library_bridge, "detect_all_managers", return_value={}))
-        for module in (journal_metrics, connectors, literature):
+        self.search = self.enterContext(patch("fireflyccw.web_search.execute_search", return_value={"results": []}))
+        # Even implicit OpenAlex cache writes must stay inside this test's temporary directory.
+        self.enterContext(patch.object(journal_metrics_db, "default_data_root", return_value=self.root))
+        for module in (journal_metrics, journal_metrics_db, connectors, literature):
             blocked = self.enterContext(patch.object(module, "urlopen", side_effect=AssertionError("Unexpected HTTP")))
             self.addCleanup(blocked.assert_not_called)
 
@@ -227,6 +343,86 @@ class OfflineTest(unittest.TestCase):
 
 
 class JournalMetricsTests(OfflineTest):
+    def test_metrics_csv_and_json_merge_by_issn_and_alias(self):
+        paths = metrics_files(self.root)
+        xr = self.root / "journal_xr_2026.csv"
+        xr.write_text("journal,issn,eissn,category,journal_ranking,top\n"
+                      "Marsh Reports,2345-6789,,地球科学,3,0\n", encoding="utf-8")
+        custom = self.root / "custom.json"
+        custom.write_text(json.dumps({
+            "Marsh Reports": {"aliases": ["沼泽学报"], "cas_2025": CAS},
+        }), encoding="utf-8")
+        for path, kind, rows in zip([*paths, xr, custom], ["jcr", "cas_2025", "xr_2026", "xr_2026", "cas_2025"],
+                                    [2, 1, 1, 1, 1], strict=True):
+            with self.subTest(file=Path(path).name):
+                self.assertFields(journal_metrics_db.import_metrics_file(path, data_root=self.root),
+                                  kind=kind, rows=rows)
+        status = journal_metrics_db.get_metrics_db_status(self.root)
+        self.assertFields(status, total_journals=2, jcr_count=2, cas_2025_count=2, xr_2026_count=2,
+                          jcr_label="JCR 2026 (2025年度数据)", partition_scheme="cas_2025")
+        for journal, issn in [("", "1234567x"), ("", "2041-1723"), ("Nat Commun", ""), ("自然通讯", "")]:
+            with self.subTest(journal=journal, issn=issn):
+                self.assertFields(lookup_journal_metrics(journal, issn=issn, data_root=self.root),
+                                  source="local_db", impact_factor="16.7", jcr_quartile="SCI Q1",
+                                  cas_partition=LOCAL_CAS)
+        self.assertFields(journal_metrics_db.lookup_local_journal("沼泽学报", data_root=self.root),
+                          impact_factor="2.6", jcr_quartile="ESCI Q1", cas_2025=CAS, xr_2026="新锐 地球科学3区")
+
+    def test_partition_scheme_round_trip_without_builtin_cas_in_xr(self):
+        for path in metrics_files(self.root):
+            journal_metrics_db.import_metrics_file(path, data_root=self.root)
+        for scheme, partition in [("cas_2025", LOCAL_CAS), ("xr_2026", XR), ("cas_2025", LOCAL_CAS)]:
+            with self.subTest(scheme=scheme):
+                journal_metrics_db.set_partition_scheme(scheme, self.root)
+                self.assertEqual(journal_metrics_db.get_partition_scheme(self.root), scheme)
+                self.assertFields(lookup_journal_metrics("Nat Commun", data_root=self.root),
+                                  impact_factor="16.7", jcr_quartile="SCI Q1", cas_partition=partition,
+                                  source="local_db")
+                # Nature has built-in CAS data but no imported XR row.
+                fallback = lookup_journal_metrics("Nature", data_root=self.root)
+                self.assertFields(fallback, source="builtin", cas_partition=(
+                    "" if scheme == "xr_2026" else BUILTIN_JOURNALS["Nature"]["cas_partition"]))
+
+    def test_search_enriches_journal_metrics_and_doi_links_offline(self):
+        journals = (
+            ("Nature Communications", NATURE_DOI, "18.1", "SCI Q1", "中科院 综合性期刊1区 Top"),
+            ("Ecological Indicators", "10.1234/eco", "8.7", "SCI Q1", "中科院 环境科学与生态学1区 Top"),
+            ("Permafrost and Periglacial Processes", "10.1234/ppp", "4.2", "SCI Q1", "中科院 地球科学3区"),
+            ("Journal of Geophysical Research: Biogeosciences", JGR_DOI, "3.7", "SCI Q2", CAS),
+        )
+        papers = [literature._paper(title=TITLE, venue=venue, doi=doi, work_type="journal")
+                  for venue, doi, *_ in journals]
+        papers.append(literature._paper(title=TITLE, venue="Nature Communications", work_type="preprint"))
+        with patch.object(literature, "search_openalex", return_value=papers):
+            result = literature.execute_literature_search("permafrost", source="openalex", config={})
+        self.assertTrue(result["ok"], result)
+        text = literature._tool_text(result)
+        for paper, (venue, doi, factor, quartile, partition) in zip(result["results"][:-1], journals, strict=True):
+            with self.subTest(venue=venue):
+                self.assertFields(paper, venue=venue, impact_factor=factor, jcr_quartile=quartile,
+                                  cas_partition=partition)
+                self.assertIn(f"[DOI](https://doi.org/{doi})\n期刊指标：IF {factor} | {quartile} | {partition}", text)
+        preprint = result["results"][-1]
+        self.assertEqual(preprint["work_type"], "preprint")
+        self.assertFalse(any(preprint.get(field) for field in METRICS))
+        self.assertEqual(text.count("期刊指标："), len(journals))
+
+    def test_citation_verify_enriches_journals_but_skips_preprints(self):
+        for kind in ("journal", "preprint"):
+            paper = literature._paper(title=TITLE, venue="Journal of Geophysical Research: Biogeosciences",
+                                      doi=JGR_DOI, work_type=kind)
+            with self.subTest(kind=kind), patch.object(literature, "lookup_crossref", return_value=paper):
+                result = literature.execute_citation_verify(doi=JGR_DOI, config={})
+                self.assertFields(result, ok=True, status="verified", is_preprint=kind == "preprint")
+                text = literature._tool_text(result)
+                self.assertIn(f"[DOI](https://doi.org/{JGR_DOI})", text)
+                if kind == "journal":
+                    self.assertFields(result["paper"], **METRICS)
+                    self.assertIn(f"期刊指标：IF 3.7 | SCI Q2 | {CAS}", text)
+                else:
+                    self.assertFalse(any(result["paper"].get(field) for field in METRICS))
+                    self.assertNotIn("期刊指标：", text)
+
     def test_scientific_markup_and_truncated_zotero_tags(self):
         for raw, clean in [
             ("CO<sub>2</sub>", "CO₂"),
@@ -316,10 +512,106 @@ class JournalMetricsTests(OfflineTest):
                           first_author="B", corresponding_author="A")
 
 
+class EasyScholarTests(OfflineTest):
+    def test_easyscholar_settings_reopen_keep_clear_and_env_fallback(self):
+        path = self.root / "literature-settings.json"
+        env = {"EASYSCHOLAR_SECRET_KEY": "offline-env-secret"}
+
+        def check(source, secret, auto):
+            settings = LiteratureSettings(path, env)
+            self.assertFields(settings.effective_config()["easyscholar"], secret_key=secret, auto_lookup=auto)
+            public = settings.snapshot()
+            self.assertEqual(public["easyscholar"],
+                             {"key_source": source, "has_key": bool(secret), "auto_lookup": auto})
+            for value in (ES_KEY, "offline-env-secret", "secret_key"):
+                self.assertNotIn(value, json.dumps(public))
+            return settings
+
+        settings = check("env", "offline-env-secret", True)
+        settings.save({"easyscholar": {"secret_key": ES_KEY, "auto_lookup": False}})
+        settings = check("saved", ES_KEY, False)
+        opener = Mock()
+        lookup_journal_metrics("Marsh Reports", data_root=self.root, allow_easyscholar=True,
+                               easyscholar_opener=opener)
+        opener.assert_not_called()
+        settings.save({"easyscholar": {"secret_key": "", "auto_lookup": True}})
+        settings = check("saved", ES_KEY, True)
+        settings.save({"easyscholar": {"clear_key": True}})
+        check("env", "offline-env-secret", True)
+        env.clear()
+        check("none", "", True)
+
+    def test_easyscholar_dict_and_list_ranks(self):
+        entries = [
+            {"name": "影响因子", "value": 16.7}, {"code": "ESCI", "rank": "Q1"},
+            {"name": "中科院分区", "rank": "综合性期刊2区"}, {"name": "新锐分区", "rank": "综合性期刊1区 Top"},
+        ]
+        for ranks, quartile in [(ES_RANKS, "SCI Q1"), (entries, "ESCI Q1")]:
+            with self.subTest(quartile=quartile):
+                opener = Mock(return_value=easyscholar_response(ranks))
+                result = journal_metrics.query_easyscholar("Marsh & Ice", ES_KEY, opener=opener)
+                self.assertFields(result, source="easyscholar", impact_factor="16.7", jcr_quartile=quartile,
+                                  cas_2025=LOCAL_CAS, cas_partition=LOCAL_CAS, xr_2026=XR)
+                self.assertEqual(parse_qs(urlsplit(opener.call_args.args[0]).query),
+                                 {"publicationName": ["Marsh & Ice"], "secretKey": [ES_KEY]})
+
+    def test_easyscholar_errors_redact_raw_and_encoded_key(self):
+        encoded = quote(ES_KEY, safe="")
+        detail = f"rejected {ES_KEY} / ?secretKey={encoded}"
+        for reply, message in [(response({"code": 401, "msg": detail}), "密钥"),
+                               (HTTPError(detail, 429, detail, {}, None), "额度"),
+                               (OSError(detail), "无法连接")]:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(journal_metrics.EasyScholarError, message) as err:
+                    journal_metrics.query_easyscholar("Nature", ES_KEY, opener=Mock(side_effect=[reply]))
+                self.assertNotIn(ES_KEY, str(err.exception))
+                self.assertNotIn(encoded, str(err.exception))
+
+    def test_easyscholar_caches_both_partitions_in_sqlite(self):
+        opener = Mock(return_value=easyscholar_response())
+        options = dict(data_root=self.root, allow_easyscholar=True, easyscholar_key=ES_KEY, easyscholar_opener=opener)
+        first = lookup_journal_metrics("Marsh Reports", **options)
+        self.assertFields(first, source="easyscholar", impact_factor="16.7", jcr_quartile="SCI Q1",
+                          cas_partition=LOCAL_CAS)
+        opener.assert_called_once()
+        path = self.root / "library" / "journal_metrics.db"
+        self.assertTrue(path.is_file())
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT title, cas_2025, xr_2026 FROM journals").fetchall(),
+                             [("Marsh Reports", LOCAL_CAS, XR)])
+        self.assertEqual(lookup_journal_metrics("Marsh Reports", **options), dict(first, source="local_db"))
+        self.assertEqual(lookup_journal_metrics("Marsh Reports", partition_scheme="xr_2026", **options),
+                         dict(first, source="local_db", cas_partition=XR))
+        opener.assert_called_once()
+
+
 class LiteratureLibraryStoreTests(OfflineTest):
     def setUp(self):
         super().setUp()
         self.store = self.enterContext(open_library_store(self.root))
+
+    def test_pdf_glossary_upsert_scope_persistence_and_delete(self):
+        store = self.store
+        item, att = add_pdf(store)
+        other, _ = add_pdf(store, "Control", "control.pdf")
+        term = store.upsert_glossary_term(item, "soc", meaning_zh="有机碳")
+        updated = store.upsert_glossary_term(item, **SOC, attachment_id=att["id"],
+                                             meaning_zh="土壤有机碳", note="表层")
+        self.assertFields(updated, id=term["id"], item_id=item, attachment_id=att["id"],
+                          **SOC, meaning_zh="土壤有机碳", note="表层")
+        with self.assertRaises(ValueError):
+            store.upsert_glossary_term(other, **DOC, attachment_id=att["id"])
+        with self.assertRaises(ValueError):
+            store.upsert_glossary_term(item, "DOC")
+        independent = store.upsert_glossary_term(other, **SOC)
+        with open_library_store(self.root) as reopened:
+            self.assertEqual(reopened.list_glossary(item), [updated])
+            self.assertEqual(reopened.get_glossary_term(term["id"]), updated)
+            self.assertTrue(reopened.delete_glossary_term(term["id"]))
+            self.assertFalse(reopened.delete_glossary_term(term["id"]))
+        self.assertIsNone(store.get_glossary_term(term["id"]))
+        self.assertEqual(store.list_glossary(item), [])
+        self.assertEqual(store.list_glossary(other), [independent])
 
     def test_legacy_migration_preserves_snapshot_and_indexes_translated_fields(self):
         store = self.store
@@ -443,7 +735,8 @@ class LiteratureLibraryStoreTests(OfflineTest):
         self.assertFields(store.get_ai_settings(), mode="inherit_writing", overwrite_zotero_zh=True)
         store.save_ai_settings({"mode": "custom", "profile_id": " local ", "model": "translator", "api_key": KEY})
         self.assertEqual(store.save_ai_settings({"overwrite_zotero_zh": False}), CUSTOM)
-        for bad in ([], {"mode": "other"}, {"profile_id": 12}, {"model": "a\nb"}, {"overwrite_zotero_zh": 1}):
+        for bad in ([], {"mode": "other"}, {"profile_id": 12}, {"model": "a\nb"}, {"overwrite_zotero_zh": 1},
+                    {"qa_mode": "other"}, {"qa_mode": "custom", "qa_model": ""}, {"qa_web_search": 1}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 store.save_ai_settings(bad)
         with open_library_store(self.root) as reopened:
@@ -1028,11 +1321,97 @@ class QtLibraryTest(OfflineTest):
             self.assertTrue(0 <= rect["y"] < rect["y"] + rect["h"] <= 1, rect)
 
 
+class ExternalLinkTests(QtLibraryTest):
+    def test_bridge_external_url_validation_and_browser_failure(self):
+        opened = []
+        bridge = window.ConversationBridge(None, root=self.root, open_external_url=opened.append)
+        self.addCleanup(bridge.store.close)
+        self.addCleanup(bridge.stop_memory)
+        urls = [f"https://doi.org/{NATURE_DOI}", "http://example.com/a?b=1"]
+        for url in urls:
+            self.assertEqual(self.success(bridge.openExternalUrl(url))["url"], url)
+        self.assertEqual(opened, [QUrl(url) for url in urls])
+        opened.clear()
+        for url in ("javascript:alert(1)", "file:///C:/Windows/win.ini", "data:text/html,hi", "qrc:/foo",
+                    "https://example.org/a\nb", "http://example.org/%0D%0A", "https:///missing", "http://"):
+            with self.subTest(url=url):
+                self.assertIs(json.loads(bridge.openExternalUrl(url))["ok"], False)
+                self.assertEqual(opened, [])
+        bridge.open_external_url = Mock(return_value=False)
+        failure = json.loads(bridge.openExternalUrl(urls[0]))
+        bridge.open_external_url.assert_called_once_with(QUrl(urls[0]))
+        self.assertIs(failure["ok"], False)
+        self.assertIn("未能打开浏览器", failure["error"])
+
+    def test_local_page_navigation_and_single_use_popup(self):
+        opened = []
+        page = window.LocalPage(open_external_url=opened.append)
+        self.addCleanup(page.deleteLater)
+        clicked = page.NavigationType.NavigationTypeLinkClicked
+        other = page.NavigationType.NavigationTypeOther
+        url = QUrl(f"https://doi.org/{NATURE_DOI}")
+        self.assertTrue(page.acceptNavigationRequest(QUrl.fromLocalFile(str(WEB / "index.html")), other, True))
+        for blocked in (QUrl.fromLocalFile(str(self.root / "index.html")), QUrl.fromLocalFile(str(WEB / "app.js")),
+                        QUrl("javascript:alert(1)"), QUrl("qrc:/foo"), QUrl("https://example.org/%0a")):
+            self.assertFalse(page.acceptNavigationRequest(blocked, clicked, True))
+        self.assertFalse(page.acceptNavigationRequest(url, other, True))
+        self.assertEqual(opened, [])
+        self.assertFalse(page.acceptNavigationRequest(url, clicked, True))
+        self.assertEqual(opened, [url])
+        opened.clear()
+        popup = page.createWindow(page.WebWindowType.WebBrowserTab)
+        self.assertIn(popup, page._external_pages)
+        self.assertFalse(popup.acceptNavigationRequest(url, other, True))
+        self.assertFalse(popup.acceptNavigationRequest(url, other, True))
+        self.assertEqual(opened, [url])
+        self.assertFalse(page._external_pages)
+
+
 class PdfLayoutTests(QtLibraryTest):
     def setUp(self):
         super().setUp()
         self.path = self.root / "columns.pdf"
         self.path.write_bytes(layout_pdf())
+
+    def test_cross_page_context_only_connects_unfinished_sentences(self):
+        self.path.write_bytes(make_pdf(*SPLIT_SENTENCE, CONTROL))
+        tail, head = SPLIT_SENTENCE
+        first, second = [pdf_layout.extract_pdf_page_layout(self.path, n, include_image=False)["blocks"][0]
+                         for n in (1, 2)]
+        empty = dict(prev_page_tail="", next_page_head="", first_block_id="", last_block_id="")
+        self.assertEqual(pdf_layout.extract_cross_page_context(self.path, 1),
+                         dict(empty, next_page_head=head, last_block_id=first["id"]))
+        self.assertEqual(pdf_layout.extract_cross_page_context(self.path, 2),
+                         dict(empty, prev_page_tail=tail, first_block_id=second["id"]))
+        self.assertEqual(pdf_layout.extract_cross_page_context(self.path, 3), empty)
+
+    def test_pdf_abbreviation_scan_deduplicates_and_stops_at_references(self):
+        self.path.write_bytes(make_pdf(*SPLIT_SENTENCE, "Soil organic carbon (SOC) in samples (2024).",
+                                       "References", "Total nitrogen (TN)."))
+        self.assertEqual(pdf_layout.extract_pdf_abbreviations(self.path, max_pages=1), [SOC])
+        self.assertEqual(pdf_layout.extract_pdf_abbreviations(self.path), [SOC, DOC])
+
+    def test_caption_detects_vector_plot_and_crops_high_resolution_ink(self):
+        self.path.write_bytes(layout_pdf(figure=True))
+        page = pdf_layout.extract_pdf_page_layout(self.path, 1, include_image=False)
+        plot, = page["figures"]
+        caption = next(b for b in page["blocks"] if b["text"] == CAPTION)
+        self.assertFields(plot, kind="figure", label="Figure 1", caption=CAPTION, caption_block_id=caption["id"])
+        x, y, w, h = (plot[k] for k in "xywh")
+        for edge, expected in zip((612*x, 792*y, 612*(x+w), 792*(y+h)), (68, 124, 280, 264), strict=True):
+            self.assertAlmostEqual(edge, expected, delta=8)
+        self.assertEqual(pdf_layout.extract_pdf_page_layout(self.path, 2, include_image=False)["figures"], [])
+        crop = pdf_layout.render_pdf_region(self.path, 1, x, y, w, h)
+        header, payload = crop["image_data_url"].split(",", 1)
+        self.assertIn(header, ("data:image/png;base64", "data:image/jpeg;base64"))
+        image = QImage.fromData(base64.b64decode(payload, validate=True))
+        self.assertFields(crop, page_number=1, width=image.width(), height=image.height())
+        self.assertGreater(image.width(), 1200)
+        self.assertAlmostEqual(image.height(), image.width() * (792 * h) / (612 * w), delta=2)
+        self.assertLess(image.pixelColor(image.width() // 2, image.height() // 2).red(), 100)
+        for coords in ((-1, y, w, h), (x, 1, w, h), (x, y, 0, h), (x, y, w, float("nan"))):
+            with self.subTest(coords=coords), self.assertRaisesRegex(pdf_layout.PdfLayoutError, "裁剪区域无效"):
+                pdf_layout.render_pdf_region(self.path, 1, *coords)
 
     def test_all_page_sizes_and_default_high_resolution_jpeg(self):
         self.path.write_bytes(layout_pdf(second_size=(792, 612)))
@@ -1103,7 +1482,157 @@ class PdfLayoutTests(QtLibraryTest):
         self.assertFields(second, page_number=2, page_count=2, image_data_url="")
         self.assertIn(PAGE_TWO, second["paragraphs"])
         self.assertNotEqual(page["source_hash"], second["source_hash"])
-        self.assertRegex(page["source_hash"], r"^v2:[0-9a-f]{24}$")
+        self.assertRegex(page["source_hash"], r"^v5:[0-9a-f]{24}$")
+
+    def layout_blocks(self, rows):
+        # Fix the ink bounds independently of QtPdf's font metrics and line splitting.
+        lines = []
+        offset = 0
+        for x, y, w, h, text in rows:
+            lines.append(dict(x=x, y=y, w=w, h=h, text=text, start_idx=offset, end_idx=offset + len(text)))
+            offset += len(text) + 1
+        groups = [pdf_layout._merge_fragments(group, 612) for group in pdf_layout._column_groups(lines)]
+        return pdf_layout._cluster_blocks(groups)
+
+    def test_cover_table_preserves_rows_merges_abstract_and_centers_banner(self):
+        blocks = self.layout_blocks([
+            (.415, .129, .170, .014, "--Manuscript Draft--"),
+            (.075, .163, .165, .011, "Manuscript Number:"),
+            (.359, .163, .120, .011, "CATENA44666"),
+            (.075, .186, .110, .011, "Article Type:"),
+            (.359, .186, .135, .011, "Research Paper"),
+            (.075, .209, .095, .011, "Keywords:"),
+            (.359, .209, .540, .011, "Hillslope thermokarst; Retrogressive thaw slump;"),
+            (.359, .222, .262, .011, "Elemental profile; Qinghai-Tibet Plateau"),
+            (.075, .245, .085, .011, "Abstract:"),
+            (.358, .245, .539, .011, "Retrogressive thaw slumps expose permafrost soil"),
+            (.358, .259, .565, .011, "along alpine hillslopes across the plateau."),
+        ])
+        by_text = {block["text"]: block for block in blocks}
+        self.assertEqual(by_text["--Manuscript Draft--"]["align"], "center")
+        self.assertIn("Manuscript Number:", by_text)
+        self.assertIn("CATENA44666", by_text)
+        self.assertIn("Article Type:", by_text)
+        self.assertIn("Research Paper", by_text)
+        self.assertIn("Hillslope thermokarst; Retrogressive thaw slump; Elemental profile; Qinghai-Tibet Plateau", by_text)
+        self.assertIn("Abstract:", by_text)
+        self.assertIn(
+            "Retrogressive thaw slumps expose permafrost soil along alpine hillslopes across the plateau.",
+            by_text,
+        )
+
+    def test_double_spaced_manuscript_isolates_line_numbers_and_merges_paragraphs(self):
+        blocks = self.layout_blocks([
+            (.080, .100, .022, .011, "306"),
+            (.152, .100, .695, .011, "Total nitrogen displayed a depth pattern similar to carbon"),
+            (.080, .137, .022, .011, "307"),
+            (.152, .137, .695, .011, "across all disturbed profiles in the study region and"),
+            (.080, .174, .022, .011, "308"),
+            (.152, .174, .320, .011, "remained lower than controls."),
+            (.080, .211, .022, .011, "309"),
+            (.152, .211, .695, .011, "In contrast, inorganic carbon showed minimal difference"),
+            (.080, .248, .022, .011, "310"),
+            (.152, .248, .510, .011, "between disturbed and undisturbed soils."),
+        ])
+        translatable = [block for block in blocks if block["translatable"]]
+        self.assertEqual(len(translatable), 2)
+        self.assertTrue(translatable[0]["text"].startswith("Total nitrogen"))
+        self.assertTrue(translatable[0]["text"].endswith("lower than controls."))
+        self.assertTrue(translatable[1]["text"].startswith("In contrast"))
+        self.assertTrue(translatable[1]["text"].endswith("undisturbed soils."))
+        self.assertFalse(any("306" in block["text"] or "309" in block["text"] for block in translatable))
+
+    def test_raised_first_line_of_justified_body_does_not_start_a_title_pair(self):
+        for height, first in [
+            (.014, "Abstract Permafrost soils store large amounts of carbon"),
+            (.013, "Plain Language Summary Frozen soils store carbon"),
+            (.014, "Soils in the north store 10¹⁵ grams of carbon"),
+        ]:
+            with self.subTest(first=first):
+                parts = [first, "that can be released as temperatures rise", "and the ground thaws."]
+                block, = self.layout_blocks([
+                    (.28, .100, .66, height, parts[0]),
+                    (.28, .118, .66, .010, parts[1]),
+                    (.28, .134, .42, .010, parts[2]),
+                ])
+                self.assertFields(block, kind="paragraph", text=" ".join(parts))
+                self.assertEqual(len(block["line_rects"]), 3)
+
+    def test_centered_two_line_cover_title_merges_across_different_indents(self):
+        # The gap exceeds the normal left-aligned heading threshold; both rows center on x=.5.
+        title, = self.layout_blocks([
+            (.12, .100, .76, .024, "Soil Organic Carbon Across"),
+            (.27, .150, .46, .024, "Arctic Landscapes"),
+        ])
+        self.assertFields(title, kind="heading", align="center", translatable=True,
+                          text="Soil Organic Carbon Across Arctic Landscapes", x=.12, w=.76, h=.074)
+        self.assertEqual([line["x"] for line in title["line_rects"]], [.12, .27])
+
+    def test_asymmetric_sidebar_does_not_split_multiline_title_or_abstract(self):
+        sidebar = [
+            "We sampled frozen soils", "at three northern sites", "during the spring thaw",
+            "and measured carbon", "release under controlled", "conditions throughout",
+            "the incubation period.",
+        ]
+        title = ["Abrupt Permafrost Thaw Accelerates", "Carbon Release From Arctic Soils"]
+        abstract = [
+            "Abstract Abrupt permafrost thaw accelerates carbon release from frozen soils.",
+            "We compared emissions from intact and thawed soil cores collected",
+            "across a range of sites and found that warming increased carbon losses.",
+        ]
+        # The sidebar interleaves both right-column blocks in vertical order.
+        rows = [(.05, .106 + i * .016, .19, .010, text) for i, text in enumerate(sidebar)]
+        rows.extend([
+            (.28, .100, .66, .019, title[0]),
+            (.28, .126, .56, .019, title[1]),
+            (.28, .166, .66, .010, abstract[0]),
+            (.28, .182, .66, .016, abstract[1]),  # One tall selection must not inflate the body font.
+            (.28, .204, .62, .010, abstract[2]),
+        ])
+        blocks = self.layout_blocks(sorted(rows, key=lambda row: row[1]))
+        self.assertEqual(len(blocks), 3)
+        for block, kind, pieces, x, width in [
+            (blocks[0], "paragraph", sidebar, .05, .19),
+            (blocks[1], "heading", title, .28, .66),
+            (blocks[2], "paragraph", abstract, .28, .66),
+        ]:
+            self.assertFields(block, kind=kind, text=" ".join(pieces), x=x, w=width, align="left")
+            self.assertEqual(len(block["line_rects"]), len(pieces))
+        self.assertEqual(blocks[2]["font_size_norm"], .010)
+
+    def test_numbered_heading_flush_with_asymmetric_main_column_stays_left(self):
+        title = "3.1. Soil Carbon Release After Thaw"
+        # The heading's midpoint is exactly page centre, but its left edge is
+        # flush with the main column (.278 to .949), beside a narrow sidebar.
+        blocks = self.layout_blocks([
+            (.050, .100, .190, .010, "Samples were taken"),
+            (.050, .116, .190, .010, "from three sites."),
+            (.278, .100, .444, .012, title),
+            (.278, .130, .671, .010, SAMPLE),
+            (.278, .146, .671, .010, WEIGH),
+            (.514, .180, .199, .012, "Discussion"),
+        ])
+        heading, centered = [b for b in blocks if b["kind"] == "heading"]
+        self.assertFields(heading, text=title, x=.278, align="left")
+        self.assertFields(centered, text="Discussion", align="center")
+
+    def test_numeric_phrases_and_run_in_abstract_stay_in_the_paragraph(self):
+        blocks = self.layout_blocks([
+            (.28, .100, .22, .010, "2. Methods"),
+            (.28, .130, .66, .016, "12 years (middle) and 24 years (late) after thaw"),
+            (.28, .152, .66, .010, "we collected soil cores and incubated them for"),
+            (.28, .168, .66, .010, "189 days. The incubation showed greater carbon loss"),
+            (.28, .184, .42, .010, "in the freshly thawed samples."),
+            (.28, .220, .66, .016, "Abstract Abrupt permafrost thaw accelerates"),
+            (.28, .242, .50, .010, "carbon release from frozen soils."),
+        ])
+        self.assertEqual([(b["kind"], b["text"]) for b in blocks], [
+            ("heading", "2. Methods"),
+            ("paragraph", "12 years (middle) and 24 years (late) after thaw we collected soil cores "
+                          "and incubated them for 189 days. The incubation showed greater carbon loss "
+                          "in the freshly thawed samples."),
+            ("paragraph", "Abstract Abrupt permafrost thaw accelerates carbon release from frozen soils."),
+        ])
 
     def test_lru_hit_refreshes_recency_and_separates_render_options(self):
         with patch.object(pdf_layout, "_PAGE_CACHE", pdf_layout._PAGE_CACHE.copy()) as cache, \
@@ -1346,6 +1875,28 @@ class LibraryAiTests(QtLibraryTest):
         self.assertEqual(self.model.invoke.call_count, 2)
         self.assertEqual(self.store.get_pdf_translation(att["id"], 1)["translated_text"].split(), ["重译"] * len(rows))
 
+    def test_single_and_batch_layout_prompts_separate_context_and_glossary_from_source(self):
+        item, att = add_pdf(self.store, pages=SPLIT_SENTENCE)
+        path = att["file_path"]
+        pages = [pdf_layout.extract_pdf_page_layout(path, n, include_image=False) for n in (1, 2)]
+        contexts = {n: pdf_layout.extract_cross_page_context(path, n) for n in (1, 2)}
+        glossary = [self.store.upsert_glossary_term(item, **SOC, meaning_zh="土壤有机碳")]
+        self.model.invoke.side_effect = layout_reply
+        single = library_ai.translate_pdf_layout_blocks(
+            self.model, self.store, att, pages[1], cross_page_context=contexts[2], glossary=glossary)
+        self.assertEqual(single["translated_text"], LAYOUT_ZH["paragraph"])
+        batch = library_ai.batch_translate_pdf_pages(
+            self.model, self.store, att, pages, force=True, cross_page_map=contexts, glossary=glossary)
+        self.assertFields(batch, translated=2, failed=0, translated_pages=[1, 2])
+        for call, number in zip(self.model.invoke.call_args_list, (2, 1, 2), strict=True):
+            system, reference, source = call.args[0]
+            self.assertIn("跨页断句", system.content)
+            self.assertIn("缩写术语表", system.content)
+            self.assertIn("下一页开头" if number == 1 else "上一页末尾", reference.content)
+            self.assertIn(SPLIT_SENTENCE[2 - number], reference.content)
+            self.assertIn("SOC = soil organic carbon（土壤有机碳）", reference.content)
+            self.assertEqual([row["text"] for row in json.loads(source.content)], [SPLIT_SENTENCE[number - 1]])
+
     def test_parallel_layout_chunks_preserve_split_paragraph_and_block_order(self):
         att = add_layout_pdf(self.store)
         page = pdf_layout.extract_pdf_page_layout(att["file_path"], 1, include_image=False)
@@ -1413,6 +1964,26 @@ class LibraryAiTests(QtLibraryTest):
             with self.subTest(case=case), self.assertRaisesRegex(library_ai.LibraryAiError, "不支持图片识别.*支持视觉"):
                 library_ai.translate_figure_in_page_image(self.model, image, page_number=1)
 
+    def test_figure_question_optional_web_sources_and_offline_fallback(self):
+        att = add_layout_pdf(self.store, figure=True)
+        image = pdf_layout.render_pdf_region(att["file_path"], 1, .1, .15, .37, .2)["image_data_url"]
+        self.model.invoke.return_value = FIGURE_ZH
+        self.search.side_effect = [{"results": [WEB_SOURCE]}, TimeoutError("offline")]
+        for enabled, found in ((False, False), (True, True), (True, False)):
+            with self.subTest(enabled=enabled, found=found):
+                result = library_ai.answer_pdf_figure_question(
+                    self.model, image_data_url=image, question="如何理解回归结果？", label="Figure 1",
+                    caption=CAPTION, page_context=SAMPLE, use_web_search=enabled)
+                self.assertFields(result, answer=FIGURE_ZH, used_web_search=found,
+                                  web_sources=[WEB_SOURCE] if found else [],
+                                  search_note="已结合联网检索补充" if found else "")
+                text, picture = self.model.invoke.call_args.args[0][-1].content
+                self.assertEqual(picture, {"type": "image_url", "image_url": {"url": image}})
+                self.assertIn("图注：" + CAPTION, text["text"])
+                self.assertIn("本页上下文：" + SAMPLE, text["text"])
+                self.assertEqual(WEB_SOURCE["url"] in text["text"], found)
+        self.assertEqual(self.search.call_count, 2)
+
     def test_stream_selection_filters_split_think_tags_and_bounds_lru_at_128(self):
         cache = self.enterContext(patch.object(library_ai, "_SELECTION_CACHE", OrderedDict()))
         self.model.stream.return_value = ["<thi", "nk>hidden</th", "ink>土壤", "样品"]
@@ -1450,6 +2021,47 @@ class LibraryAiTests(QtLibraryTest):
                 self.assertIn(instruction, prompt)
                 self.assertIn(f"<context>\n{CAPTION}\n</context>\n<selection>\nflux\n</selection>", prompt)
 
+    def test_custom_qa_model_is_independent_of_translation_and_writing(self):
+        settings = self.store.save_ai_settings(dict(CUSTOM, qa_mode="custom", qa_profile_id="local",
+                                                    qa_model="offline-flash", qa_web_search=False))
+        owner = SimpleNamespace(api_profiles=model_profiles(fast=True), model_factory=Mock(return_value=self.model))
+        for task, expected in (("translate", "translator"), ("qa", "offline-flash")):
+            with self.subTest(task=task):
+                resolved = library_ai.resolve_library_model(owner, ai_settings=settings, task_kind=task)
+                self.assertEqual(resolved, (self.model, expected))
+                self.assertEqual(owner.model_factory.call_args.kwargs["settings"]["FIREFLY_MODEL"], expected)
+        self.assertEqual(self.store.save_ai_settings({"qa_mode": "inherit_writing"}), dict(CUSTOM, qa_web_search=False))
+
+    def test_qa_keeps_full_focus_page_with_and_without_web_evidence(self):
+        item, _ = add_pdf(self.store)
+        self.model.profile = {"max_input_tokens": 2048}
+        self.model.invoke.return_value = "本页结论 [第2页]"
+        long_page = "First observation. " + PAGE_TWO * 100 + " Final observation."
+        search = Mock(side_effect=[
+            {"results": [WEB_SOURCE, WEB_SOURCE, dict(WEB_SOURCE, url="javascript:void(0)")]},
+            TimeoutError("offline"),
+        ])
+        with patch.object(library_ai, "extract_pdf_pages", return_value=[PAGE_ONE, long_page, CONTROL]):
+            for found in (True, False):
+                result = library_ai.answer_library_question(
+                    self.model, self.store, [item], "What is methane?", focus_page=2,
+                    use_web_search=True, search_fn=search)
+                system, user = self.model.invoke.call_args.args[0]
+                self.assertIn("本文依据", system.content)
+                self.assertIn("概念解析与拓展", system.content)
+                payload = json.loads(user.content)
+                self.assertEqual(payload["当前阅读页"], 2)
+                self.assertIn("[第 2 页]\n" + long_page, payload["文献资料"][0]["资料"])
+                self.assertFields(result, answer="本页结论 [第2页]", used_web_search=found,
+                                  web_sources=[WEB_SOURCE] if found else [],
+                                  search_note="已结合联网检索补充" if found else "")
+                if found:
+                    self.assertEqual(payload["【联网检索参考资料】"], [WEB_SOURCE])
+                else:
+                    self.assertNotIn("【联网检索参考资料】", payload)
+        self.assertEqual(search.call_count, 2)
+        self.assertIn("methane", search.call_args.args[0])
+
     def test_qa_pdf_evidence_comparison_abstract_fallback_and_history(self):
         store = self.store
         first, _ = add_pdf(store)
@@ -1484,6 +2096,42 @@ class LibraryAiTests(QtLibraryTest):
             self.assertFields(single["qa"], sources=single["sources"], answer=single["answer"], model_label="writer")
 
 
+class EasyScholarSettingsBridgeTests(QtLibraryTest):
+    def test_easyscholar_test_missing_key_success_and_failure_never_save(self):
+        bridge = SettingsBridge(None, path=self.root / ".env", environ={})
+        self.addCleanup(bridge.shutdown)
+        completed = []
+        bridge.completed.connect(completed.append)
+
+        def request(key, ok):
+            bridge.request("easyscholar_test", json.dumps({"easyscholar": {"secret_key": key}}))
+            deadline = time.monotonic() + 3
+            while not completed and time.monotonic() < deadline:
+                time.sleep(.01)
+                self.app.processEvents()
+            self.assertEqual(len(completed), 1)
+            raw = completed.pop()
+            self.assertNotIn(ES_KEY, raw)
+            self.assertNotIn(quote(ES_KEY, safe=""), raw)
+            self.assertFalse(bridge.literature_settings.path.exists())
+            self.assertFalse(bridge.literature_settings.snapshot()["easyscholar"]["has_key"])
+            result = json.loads(raw)
+            self.assertFields(result, operation="easyscholar_test", ok=ok)
+            return result["message"]
+
+        with patch.object(journal_metrics, "urlopen", side_effect=[
+            easyscholar_response(), response({"code": 403, "msg": f"invalid secretKey={ES_KEY}"}),
+        ]) as opener:
+            self.assertIn("请先填写 EasyScholar SecretKey", request("", False))
+            opener.assert_not_called()
+            self.assertEqual(request(ES_KEY, True), f"EasyScholar 连接正常：Nature -> IF 16.7 | SCI Q1 | {LOCAL_CAS}")
+            self.assertIn("密钥无效", request(ES_KEY, False))
+            self.assertEqual(opener.call_count, 2)
+            for call in opener.call_args_list:
+                self.assertEqual(parse_qs(urlsplit(call.args[0]).query),
+                                 {"publicationName": ["Nature"], "secretKey": [ES_KEY]})
+
+
 class LibraryBridgeAndToolsTests(QtLibraryTest):
     def setUp(self):
         super().setUp()
@@ -1492,7 +2140,9 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.owner = SimpleNamespace(root=self.root, mode="writing", active_project=None, store=projects)
         self.open = Mock(return_value=True)
         self.reveal = Mock(return_value=True)
-        self.bridge = library_bridge.LibraryBridge(self.owner, open_path=self.open, reveal_path=self.reveal)
+        self.metrics_opener = Mock(side_effect=AssertionError("Unexpected metrics download"))
+        self.bridge = library_bridge.LibraryBridge(self.owner, open_path=self.open, reveal_path=self.reveal,
+                                                   metrics_opener=self.metrics_opener)
         self.addCleanup(self.bridge.stop_tasks)
         self.events = []
         self.bridge.changed.connect(self.events.append)
@@ -1503,12 +2153,186 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         task_id = self.success(raw)["task_id"]
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            QTest.qWait(10)
+            # Give Python download/SQLite workers the GIL between queued Qt signals.
+            time.sleep(.01)
+            self.app.processEvents()
             for event in self.progress:
-                if event["task_id"] == task_id and event["status"] not in ("progress", "delta", "partial"):
+                if event["task_id"] == task_id and event["status"] not in ("progress", "delta", "partial", "running"):
                     self.assertFields(event, kind=kind, status=status)
                     return event
         self.fail(f"No terminal aiProgress for {task_id}: {self.progress}")
+
+    def test_metrics_status_import_refresh_and_switch_existing_items(self):
+        bridge = self.bridge
+        self.assertFields(self.success(bridge.getJournalMetricsStatus()), partition_scheme="cas_2025",
+                          total_journals=0, syncing=False)
+        with open_library_store(self.root) as store:
+            paper = store.add_item(TITLE, journal="Nat Commun", auto_enrich_metrics=False)
+        result = self.success(bridge.importJournalMetricsFiles(json.dumps(metrics_files(self.root))))
+        self.assertEqual([entry["kind"] for entry in result["imported"]], ["jcr", "cas_2025", "xr_2026"])
+        self.assertFields(result["status"], total_journals=2, jcr_count=2, cas_2025_count=1, xr_2026_count=1)
+        self.assertFields(self.success(bridge.refreshAllJournalMetrics(False)), updated=1, total=1)
+        with open_library_store(self.root) as store:
+            self.assertFields(store.get_item(paper["id"]), impact_factor="16.7", jcr_quartile="SCI Q1",
+                              cas_partition=LOCAL_CAS)
+        changed = self.success(bridge.setJournalPartitionScheme("xr_2026", True))
+        self.assertFields(changed, partition_scheme="xr_2026", updated_items=1)
+        self.assertFields(self.success(bridge.getJournalMetricsStatus()), partition_scheme="xr_2026")
+        with open_library_store(self.root) as store:
+            self.assertFields(store.get_item(paper["id"]), impact_factor="16.7", jcr_quartile="SCI Q1",
+                              cas_partition=XR)
+        self.assertFields(self.success(bridge.refreshAllJournalMetrics(False)), updated=0, total=1)
+        self.metrics_opener.assert_not_called()
+
+    def test_metrics_sync_progress_and_full_library_refresh(self):
+        with open_library_store(self.root) as store:
+            first = store.add_item(TITLE, journal="Nat Commun")
+            second = store.add_item("Peat", journal="Marsh Reports")
+
+        def download(url, *, timeout):
+            name = urlsplit(url).path.rsplit("/", 1)[-1]
+            return response(SHOW_JCR[name].encode("utf-8"))
+
+        self.metrics_opener.side_effect = download
+        done = self.finish_task(self.bridge.syncOnlineJournalMetrics(True), "metrics_sync")
+        self.assertEqual(self.metrics_opener.call_count, 3)
+        self.assertFields(done, percent=100, synced=["jcr", "cas_2025", "xr_2026"], warnings=[], updated_items=2)
+        self.assertFields(done["metrics_status"], jcr_count=2, cas_2025_count=1, xr_2026_count=1)
+        running = [e for e in self.progress if e["task_id"] == done["task_id"] and e["status"] == "running"]
+        self.assertTrue(set(done["synced"]).issubset({e.get("stage") for e in running}))
+        percentages = [e["percent"] for e in running]
+        self.assertEqual(percentages, sorted(percentages))
+        self.assertLess(percentages[-1], 100)
+        self.assertFields(self.success(self.bridge.getJournalMetricsStatus()), total_journals=2, syncing=False)
+        self.assertIn("library", self.events)
+        with open_library_store(self.root) as store:
+            self.assertFields(store.get_item(first["id"]), impact_factor="16.7", jcr_quartile="SCI Q1",
+                              cas_partition=LOCAL_CAS)
+            self.assertFields(store.get_item(second["id"]), impact_factor="2.6", jcr_quartile="ESCI Q1")
+
+    def test_pdf_glossary_scan_save_list_and_delete_slots(self):
+        with open_library_store(self.root) as store:
+            item, att = add_pdf(store, pages=SPLIT_SENTENCE)
+        scan = self.success(self.bridge.scanPdfAbbreviations(att["id"]))
+        self.assertFields(scan, candidates=[SOC, DOC], existing=[])
+        payload = dict(scan["candidates"][1], attachment_id=att["id"], meaning_zh="溶解有机碳")
+        saved = self.success(self.bridge.savePdfGlossaryTerm(json.dumps(payload)))
+        term = saved["term"]
+        self.assertFields(term, **payload, item_id=item)
+        self.assertEqual(saved["terms"], [term])
+        self.assertEqual(self.success(self.bridge.listPdfGlossary(item))["terms"], [term])
+        self.assertEqual(self.success(self.bridge.scanPdfAbbreviations(att["id"]))["existing"], [term])
+        self.assertFields(self.success(self.bridge.deletePdfGlossaryTerm(term["id"])), deleted=True, terms=[])
+        self.assertEqual(self.success(self.bridge.listPdfGlossary(item))["terms"], [])
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_docx_reader_translation_figures_glossary_and_saved_tab(self):
+        bridge = self.bridge
+        model = Mock(model_name="writer")
+        self.owner.model_factory = Mock(return_value=model)
+        self.owner.api_profiles = model_profiles()
+        with open_library_store(self.root) as store:
+            att = add_docx(store, self.root)
+            tabs_path = store.library_dir / "reader-tabs.json"
+        aid = att["id"]
+        doc = parse_docx_document(att["file_path"])
+        self.assertFields(doc, doc_type="docx", page_count=1, outline=[{"title": "Methods", "level": 1, "page": 1}])
+        heading, paragraph, table, png, tiff = doc["blocks"]
+        self.assertFields(heading, kind="heading", text="Methods")
+        self.assertFields(paragraph, kind="paragraph", text=WORD_TEXT)
+        self.assertFields(table, kind="table", rows=WORD_ROWS)
+        for image, width in ((png, 96), (tiff, 128)):
+            self.assertFields(image, kind="image", width=width, height=64)
+            self.assertRegex(image["data_url"], r"^data:image/(png|jpeg);base64,")
+
+        info = self.success(bridge.getPdfInfo(aid))
+        self.assertFields(info, doc_type="docx", filename="study.docx", page_count=1, outline=doc["outline"])
+        page = self.success(bridge.getWordPage(aid, 1))
+        self.assertFields(page, doc_type="docx", blocks=doc["blocks"], translation=None)
+        self.assertFields(self.success(bridge.scanPdfAbbreviations(aid)), candidates=[SOC])
+
+        model.invoke.side_effect = word_reply
+        done = self.finish_task(bridge.translatePdfPage(aid, 1, False), "translate_pdf_page")
+        self.assertFields(done, cached=False, source_hash=page["source_hash"], translated_pages=[1])
+        translated = self.success(bridge.getWordPage(aid, 1))["translation"]
+        self.assertEqual(translated["blocks"], done["blocks"])
+        title_zh, text_zh, table_zh = translated["blocks"]
+        self.assertFields(title_zh, id=heading["id"], translation="方法")
+        self.assertFields(text_zh, id=paragraph["id"], translation=WORD_ZH)
+        self.assertFields(table_zh, id=table["id"], rows_zh=WORD_ROWS_ZH)
+
+        model.invoke.side_effect = None
+        model.invoke.return_value = FIGURE_ZH
+        figure = json.dumps({"figure_id": tiff["figure_id"], "use_web_search": False})
+        answer = self.finish_task(bridge.askPdfFigure(aid, 1, figure, "解释第二张图"), "ask_pdf_figure")
+        self.assertFields(answer, answer=FIGURE_ZH, figure_id=tiff["figure_id"], image_data_url=tiff["data_url"])
+        _, picture = model.invoke.call_args.args[0][-1].content
+        self.assertEqual(picture["image_url"]["url"], tiff["data_url"])
+        self.search.assert_not_called()
+
+        tab = dict(attachment_id=aid, page=1, mode="bilingual", zoom=1.25, scroll_top=.375)
+        payload = dict(tabs=[tab], active_id=aid, reader_open=True)
+        saved = self.success(bridge.saveReaderTabs(json.dumps(payload)))
+        disk = json.loads(tabs_path.read_text(encoding="utf-8"))
+        self.assertFields(disk, active_id=aid, reader_open=True)
+        persisted, = disk["tabs"]
+        self.assertFields(persisted, **tab, item_id=att["item_id"], file_name="study.docx", file_path=att["file_path"])
+        self.assertEqual(saved, dict(ok=True, **disk))
+        self.assertEqual(self.success(bridge.getReaderTabs()), saved)
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_legacy_doc_suggests_saving_as_docx(self):
+        path = self.root / "legacy.doc"
+        path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        with open_library_store(self.root) as store:
+            item = store.add_item("Legacy")
+            att = store.add_attachment(item["id"], str(path), copy_file=False)
+        result = json.loads(self.bridge.getPdfInfo(att["id"]))
+        self.assertFalse(result["ok"])
+        self.assertRegex(result["error"], r"旧版.*\.doc\b.*另存为\s*\.docx")
+
+    def test_reader_tabs_persist_deduplicate_and_drop_invalid_attachments(self):
+        with open_library_store(self.root) as store:
+            item, main = add_pdf(store)
+            _, extra = add_pdf(store, "Control", "control.pdf")
+            _, deleted = add_pdf(store, "Supplement", "supplement.pdf")
+            first = dict(attachment_id=main["id"], page=2, mode="bilingual", zoom=1.25, scroll_top=.125)
+            tabs = [first, dict(attachment_id=extra["id"]), dict(first, page=1), dict(attachment_id=deleted["id"])]
+            saved = store.save_reader_tabs(dict(tabs=tabs, active_id=main["id"], reader_open=True))
+            self.assertEqual([t["attachment_id"] for t in saved["tabs"]], [main["id"], extra["id"], deleted["id"]])
+            self.assertFields(saved["tabs"][0], **first, item_id=item, file_name="soil.pdf", file_path=main["file_path"])
+            self.assertEqual(json.loads(store.reader_tabs_path.read_text(encoding="utf-8")), saved)
+
+        self.assertEqual(self.success(self.bridge.getReaderTabs()), dict(ok=True, **saved))
+        payload = dict(tabs=tabs, active_id=extra["id"], reader_open=False)
+        updated = dict(saved, active_id=extra["id"], reader_open=False)
+        self.assertEqual(self.success(self.bridge.saveReaderTabs(json.dumps(payload))), dict(ok=True, **updated))
+        self.assertEqual(self.events, [])
+        with open_library_store(self.root) as reopened:
+            self.assertEqual(reopened.get_reader_tabs(), updated)
+            self.assertTrue(reopened.delete_attachment(deleted["id"]))
+            self.assertEqual(reopened.get_reader_tabs()["tabs"], saved["tabs"][:2])
+            self.assertTrue(reopened.trash_item(item))
+        self.assertEqual(self.success(self.bridge.getReaderTabs())["tabs"], saved["tabs"][1:2])
+        Path(extra["file_path"]).unlink()
+        self.assertFields(self.success(self.bridge.getReaderTabs()), tabs=[], active_id="", reader_open=False)
+
+    def test_pdf_info_lists_only_siblings_and_marks_current_pdf(self):
+        with open_library_store(self.root) as store:
+            item, main = add_pdf(store)
+            supplement = store.library_dir / "supplement.pdf"
+            supplement.write_bytes(make_pdf(CONTROL))
+            extra = store.add_attachment(item, str(supplement), copy_file=False)
+            notes = store.library_dir / "notes.txt"
+            notes.write_text(CONTROL, encoding="utf-8")
+            text = store.add_attachment(item, str(notes), copy_file=False)
+            add_pdf(store, "Another study", "other.pdf")
+        info = self.success(self.bridge.getPdfInfo(extra["id"]))
+        self.assertCountEqual(
+            [(a["id"], a["filename"], a["is_pdf"], a["is_current"]) for a in info["sibling_attachments"]],
+            [(main["id"], "soil.pdf", True, False), (extra["id"], "supplement.pdf", True, True),
+             (text["id"], "notes.txt", False, False)],
+        )
 
     def test_pdf_binary_round_trip_and_rejected_attachments(self):
         with open_library_store(self.root) as store:
@@ -1538,6 +2362,67 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
             stream.write(original)
             stream.truncate(50 * 1024 * 1024 + 1)
         rejected(aid, "超过 50 MB")
+
+    def test_async_pdf_page_requests_are_cached_lifo_and_bounded(self):
+        with open_library_store(self.root) as store:
+            path = store.library_dir / "queued.pdf"
+            path.write_bytes(make_pdf(*[f"Page {index}." for index in range(1, 10)]))
+            item = store.add_item("Queued pages")
+            attachment = store.add_attachment(item["id"], str(path), copy_file=False)
+        aid = attachment["id"]
+
+        ready = []
+        self.bridge.pdfPageReady.connect(lambda raw: ready.append(json.loads(raw)))
+        first = self.success(self.bridge.requestPdfPage("first", aid, 1, False))
+        self.assertTrue(first["queued"])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not any(row["request_id"] == "first" for row in ready):
+            self.app.processEvents()
+            time.sleep(.01)
+        delivered = next(row for row in ready if row["request_id"] == "first")
+        expected = self.success(self.bridge.getPdfPage(aid, 1, False))
+        self.assertEqual(delivered["page"], {key: expected[key] for key in expected if key != "ok"})
+        cached = self.success(self.bridge.requestPdfPage("cached", aid, 1, False))
+        self.assertTrue(cached["cached"])
+        self.assertEqual(cached["page"], delivered["page"])
+
+        started = threading.Event()
+        release = threading.Event()
+        original_reader = library_bridge.extract_pdf_page_layout
+        calls = 0
+
+        def slow_reader(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return original_reader(*args, **kwargs)
+
+        ready.clear()
+        with patch.object(library_bridge, "extract_pdf_page_layout", side_effect=slow_reader):
+            self.assertTrue(self.success(
+                self.bridge.requestPdfPage("burst-1", aid, 2, False)
+            )["queued"])
+            self.assertTrue(started.wait(5))
+            for number in range(2, 9):
+                self.assertTrue(self.success(
+                    self.bridge.requestPdfPage(f"burst-{number}", aid, number + 1, False)
+                )["queued"])
+            release.set()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline and len(ready) < 8:
+                self.app.processEvents()
+                time.sleep(.01)
+
+        self.assertEqual({row["request_id"] for row in ready},
+                         {f"burst-{number}" for number in range(1, 9)})
+        cancelled = [row["request_id"] for row in ready if row.get("cancelled")]
+        self.assertCountEqual(cancelled, ["burst-1", "burst-2"])
+        successful = [row["request_id"] for row in ready if row.get("ok")]
+        self.assertEqual(successful, [f"burst-{number}" for number in range(8, 2, -1)])
+        self.bridge.stop_tasks()
+        self.assertFalse(any(thread.name.startswith("library-pdf") for thread in threading.enumerate()))
 
     def test_four_way_pdf_translation_emits_cumulative_partials_then_caches_done(self):
         with open_library_store(self.root) as store:
@@ -1703,6 +2588,30 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertIn(TABLE, text["text"])
         self.assertEqual(image["image_url"]["url"], page["image_data_url"])
 
+    def test_render_and_ask_pdf_figure_send_same_crop_and_emit_done(self):
+        model = Mock(model_name="writer")
+        model.invoke.return_value = FIGURE_ZH
+        self.owner.model_factory = Mock(return_value=model)
+        self.owner.api_profiles = model_profiles()
+        with open_library_store(self.root) as store:
+            aid = add_layout_pdf(store, figure=True)["id"]
+        page = self.success(self.bridge.getPdfPage(aid, 1, False))
+        plot, = page["figures"]
+        rect = {k: plot[k] for k in "xywh"}
+        crop = self.success(self.bridge.renderPdfRegion(aid, 1, *rect.values()))
+        self.assertGreater(crop["width"], 1200)
+        self.assertFalse(json.loads(self.bridge.renderPdfRegion(aid, 1, 0, 0, -1, .1))["ok"])
+        self.assertFalse(json.loads(self.bridge.askPdfFigure(aid, 1, "{}", "读图"))["ok"])
+        self.search.return_value = {"results": [WEB_SOURCE]}
+        raw = self.bridge.askPdfFigure(aid, 1, json.dumps(dict(plot, use_web_search=True)), "解释回归结果")
+        done = self.finish_task(raw, "ask_pdf_figure")
+        self.assertFields(done, attachment_id=aid, page_number=1, rect=rect, caption=CAPTION, answer=FIGURE_ZH,
+                          image_data_url=crop["image_data_url"], used_web_search=True, web_sources=[WEB_SOURCE])
+        text, picture = model.invoke.call_args.args[0][-1].content
+        self.assertEqual(picture, {"type": "image_url", "image_url": {"url": crop["image_data_url"]}})
+        for clue in ("解释回归结果", "Soil study", "图注：" + CAPTION, "本页上下文：" + page["raw_text"], WEB_SOURCE["url"]):
+            self.assertIn(clue, text["text"])
+
     def test_pdf_annotation_slots_page_scope_and_markdown(self):
         bridge = self.bridge
         with open_library_store(self.root) as store:
@@ -1787,6 +2696,108 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertIn("DOI: " + DOI, exported["text"])
         self.assertEqual(self.events, ["library"] * 5)
 
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_sync_stale_sources_detects_delayed_endnote_groups_and_zotero_wal(self):
+        zotero, db, _ = self.zotero()
+        library = self.root / "Research.enl"
+        library.touch()
+        database = library.with_suffix(".Data") / "sdb" / "sdb.eni"
+        database.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(database)) as endnote:
+            endnote.executescript("""
+                CREATE TABLE refs(id INTEGER PRIMARY KEY, title TEXT);
+                CREATE TABLE groups(group_id INTEGER PRIMARY KEY, name TEXT);
+                CREATE TABLE group_refs(group_id INTEGER, refs_id INTEGER);
+                INSERT INTO refs VALUES (1, 'Compost');
+                INSERT INTO groups VALUES (7, '堆肥研究');
+                INSERT INTO group_refs VALUES (7, 1);
+            """)
+        with open_library_store(self.root) as store:
+            eid = store.upsert_source("endnote_local", "Research", str(library))["id"]
+            zid = store.upsert_source("zotero_local", "Zotero", str(zotero))["id"]
+
+        def poll():
+            result = self.success(self.bridge.syncStaleSources(False))
+            self.assertEqual(result["errors"], [])
+            return result
+
+        end_sig = connectors.local_source_signature("endnote_local", str(library))
+        zot_sig = connectors.local_source_signature("zotero_local", str(zotero))
+        first = poll()
+        self.assertTrue(first["changed"])
+        # The Zotero fixture also contains one trashed paper, absent from the default view.
+        self.assertFields(first["summary"], sources=2, added=3)
+        with open_library_store(self.root) as store:
+            self.assertEqual(store.get_source(eid)["config"]["last_source_signature"], end_sig)
+            self.assertEqual(store.get_source(zid)["config"]["last_source_signature"], zot_sig)
+            self.assertCountEqual([c["name"] for c in store.list_collections()], ["堆肥研究", "土壤", "冻土"])
+            self.assertCountEqual([i["title"] for i in store.list_items()], ["Compost", TITLE])
+        self.assertFields(poll(), changed=False, synced=[])
+
+        # EndNote flushes only the sidecar. Advance its mtime even on coarse filesystems.
+        before = database.stat()
+        with closing(sqlite3.connect(database)) as endnote:
+            endnote.executescript("INSERT INTO groups VALUES (8, '延迟分组'); INSERT INTO group_refs VALUES (8, 1);")
+        os.utime(database, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        self.assertNotEqual(connectors.local_source_signature("endnote_local", str(library)), end_sig)
+        delayed = poll()
+        self.assertTrue(delayed["changed"])
+        synced, = delayed["synced"]
+        self.assertFields(synced, source_id=eid, added=0, updated=1, collections=2)
+        with open_library_store(self.root) as store:
+            groups = {c["name"]: c["id"] for c in store.list_collections(eid)}
+            paper, = store.list_items(collection_id=groups["延迟分组"])
+            self.assertFields(paper, title="Compost")
+            self.assertCountEqual(paper["collection_ids"], [groups["堆肥研究"], groups["延迟分组"]])
+
+        db.execute("UPDATE collections SET collectionName='冻土观测' WHERE key='FROST'")
+        db.commit()
+        self.assertNotEqual(connectors.local_source_signature("zotero_local", str(zotero)), zot_sig)
+        synced, = poll()["synced"]
+        self.assertFields(synced, source_id=zid, added=0, updated=2)
+        with open_library_store(self.root) as store:
+            self.assertIn("冻土观测", [c["name"] for c in store.list_collections(zid)])
+        self.assertFields(poll(), changed=False, synced=[])
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_read_flags_filters_and_counts_survive_open_and_external_sync(self):
+        bridge = self.bridge
+        external = dict(external_key="paper", title="Imported", is_read=False)
+        with open_library_store(self.root) as store:
+            sid = store.upsert_source("zotero_local", "Zotero", str(self.root))["id"]
+            store.sync_external_snapshot(sid, collections=[], items=[external])
+            imported, = store.list_items()
+            local = store.add_item("Local")["id"]
+        aid = imported["id"]
+
+        def check_views(unread, read):
+            for view, expected in (("unread", unread), ("read", read)):
+                state = self.success(bridge.libraryState(json.dumps({"view": view})))
+                self.assertFields(state["counts"], unread=len(unread), read=len(read))
+                self.assertCountEqual([i["id"] for i in state["items"]], expected)
+                for item in state["items"]:
+                    self.assertIs(item["is_read"], view == "read")
+
+        check_views([aid, local], [])
+        self.assertFalse(imported["last_opened_at"])
+        opened = self.success(bridge.recordOpened(aid))["item"]
+        self.assertTrue(opened["last_opened_at"])
+        self.assertIs(opened["is_read"], False)
+        marked = self.success(bridge.setItemsRead(aid, True))
+        self.assertFields(marked["item"], id=aid, is_read=True, last_opened_at=opened["last_opened_at"])
+        self.assertIs(self.success(bridge.recordOpened(aid))["item"]["is_read"], True)
+        check_views([local], [aid])
+        with open_library_store(self.root) as store:
+            store.sync_external_snapshot(sid, collections=[], items=[dict(external, title="Revised")])
+            self.assertFields(store.get_item(aid), title="Revised", is_read=True)
+        self.assertFields(self.success(bridge.setItemsRead(aid, False)), updated=1, is_read=False)
+        check_views([aid, local], [])
+        ids = json.dumps([aid, local])
+        self.assertFields(self.success(bridge.setItemsRead(ids, True)), updated=2, is_read=True)
+        check_views([], [aid, local])
+        self.assertFields(self.success(bridge.setItemsRead(ids, False)), updated=2, is_read=False)
+        check_views([aid, local], [])
+
     def test_source_lifecycle_and_failed_sync_status(self):
         path = self.root / "import.ris"
         path.write_text("TY  - JOUR\nID  - 42\nTI  - Imported\nER  -\n", encoding="utf-8")
@@ -1814,6 +2825,121 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertNotIn(KEY, json.dumps(failed))
         self.assertNotIn(KEY, bridge.libraryState())
         self.assertEqual(self.events, ["library"] * 5)
+
+    def test_endnote_bidirectional_sync_queue_and_push_are_offline(self):
+        bridge = self.bridge
+        with open_library_store(self.root) as store:
+            source = store.upsert_source("endnote_local", "Offline EndNote", str(self.root / "Offline.enl"))
+            source_id = source["id"]
+            remote = store.sync_external_snapshot(
+                source_id,
+                collections=[
+                    {"external_key": "remote-a", "name": "Remote A"},
+                    {"external_key": "remote-b", "name": "Remote B"},
+                ],
+                items=[
+                    {"external_key": "move", "title": "Move me", "year": 2024,
+                     "collection_external_keys": ["remote-a"]},
+                    {"external_key": "trash", "title": "Trash me", "year": 2023,
+                     "collection_external_keys": ["remote-a"]},
+                ],
+            )
+            self.assertEqual(remote["added"], 2)
+            by_key = {item["external_key"]: item for item in store.list_items()}
+            move, trash = by_key["move"], by_key["trash"]
+            remote_b = next(c for c in store.list_collections(source_id) if c["name"] == "Remote B")
+
+        self.assertFields(self.success(bridge.setItemCollections(json.dumps({
+            "item_id": move["id"], "collection_ids": [remote_b["id"]],
+        }))), updated=1)
+        self.assertFields(self.success(bridge.trashItem(trash["id"])), trashed=True)
+        with open_library_store(self.root) as store:
+            local_snapshot = store.sync_external_snapshot(
+                source_id,
+                collections=[
+                    {"external_key": "remote-a", "name": "Remote A"},
+                    {"external_key": "remote-b", "name": "Remote B"},
+                ],
+                items=[
+                    {"external_key": "move", "title": "Move me", "year": 2024,
+                     "collection_external_keys": ["remote-a"]},
+                    {"external_key": "trash", "title": "Trash me", "year": 2023,
+                     "collection_external_keys": ["remote-a"]},
+                ],
+            )
+            self.assertEqual(store.get_item(move["id"])["collection_ids"], [remote_b["id"]])
+            self.assertTrue(store.get_item(trash["id"])["trashed"])
+            self.assertCountEqual([row["action"] for row in store.list_outbox(source_id=source_id)],
+                                  ["move", "trash"])
+            self.assertEqual(local_snapshot["updated"], 2)
+
+            changed = store.sync_external_snapshot(
+                source_id,
+                collections=[
+                    {"external_key": "remote-a", "name": "Remote A"},
+                    {"external_key": "remote-b", "name": "Remote B"},
+                ],
+                items=[
+                    {"external_key": "move", "title": "Move me", "year": 2024,
+                     "collection_external_keys": ["remote-b"]},
+                    {"external_key": "trash", "title": "Trash me", "year": 2023,
+                     "collection_external_keys": ["remote-a"], "trashed": True},
+                ],
+            )
+            self.assertEqual(changed["updated"], 2)
+            move_after = store.get_item(move["id"])
+            trash_after = store.get_item(trash["id"])
+            remote_b = next(c for c in store.list_collections(source_id) if c["name"] == "Remote B")
+            self.assertEqual(move_after["collection_ids"], [remote_b["id"]])
+            self.assertTrue(trash_after["trashed"])
+            self.assertEqual(store.list_outbox(source_id=source_id), [])
+            sent = store.list_outbox(source_id=source_id, status="sent")
+            self.assertCountEqual([row["action"] for row in sent], ["move", "trash"])
+
+            attachment = self.root / "local.pdf"
+            attachment.write_bytes(b"%PDF-1.4\n%%EOF")
+            formatted = connectors.format_endnote_enw([{
+                "item_type": "journal_article", "title": "Complete record", "authors": ["Ada Lovelace"],
+                "journal": "Nature", "year": 2024, "doi": DOI,
+                "attachments": [{"file_path": str(attachment)}],
+            }], group_label="Imported")
+            for line in ("%0 Journal Article", "%T Complete record", "%A Ada Lovelace",
+                         "%J Nature", "%D 2024", f"%R {DOI}", f"%> {attachment}"):
+                self.assertIn(line, formatted)
+
+            new_item = store.add_item("Push me", authors=["Grace Hopper"], journal="Nature", year=2025,
+                                      doi="10.1234/push", source_id=source_id, external_key="new")
+            queued = store.record_endnote_add(new_item["id"])
+            self.assertEqual(len(queued), 1)
+
+        launcher = Mock(return_value=True)
+        bridge._endnote_launcher = launcher
+        pushed = self.success(bridge.pushToEndNote(json.dumps({"source_id": source_id})))
+        self.assertEqual(pushed["pushed"], 1)
+        launcher.assert_called_once()
+        enw_path = Path(pushed["enw_path"])
+        self.assertTrue(enw_path.is_file())
+        self.assertIn("%T Push me", enw_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.success(bridge.getEndNoteSyncQueue(source_id))["counts"]["total"], 0)
+
+        with open_library_store(self.root) as store:
+            move_row = store.record_outbox(
+                source_id, "move", item_id=move["id"], external_key="move",
+                detail={"target_collection_names": ["Remote B"]},
+            )
+        guide = self.success(bridge.exportEndNoteSyncGuide(source_id))
+        self.assertIn("Move me", guide["text"])
+        self.assertEqual(guide["count"], 1)
+        self.assertEqual(self.success(bridge.dismissEndNoteQueue(move_row["id"]))["dismissed"], 1)
+        self.assertEqual(self.success(bridge.getEndNoteSyncQueue(source_id))["counts"]["total"], 0)
+
+        saved = self.success(bridge.saveItem(json.dumps({
+            "title": "Saved and pushed", "authors": ["Katherine Johnson"], "journal": "Science",
+            "year": 2026, "push_to_endnote": True,
+        })))
+        self.assertEqual(saved["pushed"], 1)
+        self.assertEqual(launcher.call_count, 2)
+        self.assertEqual(self.success(bridge.getEndNoteSyncQueue(source_id))["counts"]["total"], 0)
 
     def test_import_open_reveal_copy_to_project_and_delete(self):
         bridge = self.bridge
@@ -1882,6 +3008,17 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertFalse(tools["add_library_item"].invoke({"title": " "})["ok"])
         self.assertEqual(self.events, ["library"])
 
+    def test_library_search_and_detail_include_doi_url_and_journal_metrics(self):
+        with open_library_store(self.root) as store:
+            item = store.add_item(TITLE, journal="Journal of Geophysical Research: Biogeosciences", doi=JGR_DOI)
+        tools = {tool.name: tool for tool in library_tools(self.root)}
+        summary, = tools["search_literature_library"].invoke({"query": "Permafrost"})["items"]
+        detail = tools["get_library_item"].invoke({"item_id": item["id"]})
+        for record in (summary, detail["item"]):
+            self.assertFields(record, id=item["id"], doi_url=f"https://doi.org/{JGR_DOI}", **METRICS)
+        for record in (summary, detail):
+            self.assertEqual(record["journal_metrics"], f"IF 3.7 | SCI Q2 | {CAS}")
+
     def test_read_library_pdf_pagination_keyword_and_attachment_ownership(self):
         with open_library_store(self.root) as store:
             item, attachment = add_pdf(store)
@@ -1937,6 +3074,7 @@ class LibraryWebUITests(QtLibraryTest):
         css = "\n".join((WEB / name).read_text(encoding="utf-8") for name in ("library.css", "style.css"))
         self.assertIn("textContent", js)
         self.assertNotRegex(js, r"innerHTML|outerHTML|insertAdjacentHTML|\.on\w+\s*=|\.style\b|setAttribute\(['\"]style")
+        self.assertNotRegex(js + css, r"\bstyle\s*=|\.style\.")
         self.assertNotRegex(js, r"""\b(?:eval|Function|XMLHttpRequest|WebSocket)\s*\(|setAttribute\(\s*['"]on""")
         self.assertNotRegex(css, r"@import|url\(\s*['\"]?(?:https?:|//)")
         self.assertNotRegex(html + js + css, r"\bfetch\s*\(")
@@ -1952,12 +3090,15 @@ class LibraryWebUITests(QtLibraryTest):
         self.window.resize(1540, 930)
         bridge = self.window.bridge
         workspace = self.root / "writing"
-        workspace.mkdir()
+        workspace.mkdir(exist_ok=True)
         project = bridge.store.create_project(name="论文", mode="writing", workspace_path=workspace)
         bridge.active_projects["writing"] = project["id"]
         bridge.switchMode("writing")
         bridge.newConversation()
         self.window.show()
+        self.wait_for_writing_ui()
+
+    def wait_for_writing_ui(self):
         self.wait("window.fireflyUIState?.mode === 'writing' && !$('writing-library-toggle').hidden")
         self.wait("document.querySelector('aside.sidebar #writing-sidebar-switch #writing-library-toggle')"
                   "?.getClientRects().length > 0")
@@ -1966,11 +3107,14 @@ class LibraryWebUITests(QtLibraryTest):
                 e => window.cspViolations.push(e.violatedDirective));""")
 
     def close_window(self):
+        if self.window is None:
+            return
         errors = self.page.console_errors
         violations = self.js("JSON.stringify(window.cspViolations || [])")
         self.window.shutdown()
         self.window.close()
         self.window.deleteLater()
+        self.window = None
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.app.processEvents()
         self.assertEqual(errors, [])
@@ -2010,6 +3154,199 @@ class LibraryWebUITests(QtLibraryTest):
         return json.loads(self.js(f"JSON.stringify(Array.from(document.querySelectorAll({selector!r}), "
                                   f"n => {expression}))"))
 
+    def reader_point(self, selector, x=.5, y=.5):
+        left, top, width, height = self.values(selector, """(() => {
+            const r = n.getBoundingClientRect();
+            return [r.left, r.top, r.width, r.height];
+        })()""")[0]
+        return QPoint(round(left + x * width), round(top + y * height))
+
+    def render_metric_sample(self, source):
+        self.js(f"""(() => {{
+            const root = document.createElement('div');
+            root.id = 'metric-sample';
+            document.body.append(root);
+            fireflyMarkdown.render(root, {json.dumps(source)});
+        }})()""")
+
+    def test_markdown_metric_badges_and_code_exclusions(self):
+        self.start_window()
+        source = ("(IF: 3.7, SCI Q2)\n\n[IF 18.1 | SCI Q1 | 中科院 综合性期刊1区 Top]\n\n"
+                  "if (x > 0)\n\n```\nIF 18.1 SCI Q1\n```")
+        self.render_metric_sample(source)
+        group = "#metric-sample .md-metric-group"
+        badge = group + " > .md-metric-badge"
+        self.assertEqual(self.values(group, "n.childElementCount"), [2, 3])
+        self.assertEqual(self.values(badge + ".is-if"), ["IF 3.7", "IF 18.1"])
+        self.assertEqual(self.values(badge + ".is-jcr"), ["SCI Q2", "SCI Q1"])
+        self.assertEqual(self.values(badge + ".is-cas.is-top"), ["中科院 综合性期刊1区 Top"])
+        self.assertEqual(self.values(group, "n.parentElement.textContent === n.textContent"), [True, True])
+        colors = self.values(badge, "getComputedStyle(n).backgroundColor")
+        self.assertEqual(len(set(colors)), 3)
+        self.assertNotIn("rgba(0, 0, 0, 0)", colors)
+        self.assertIn("if (x > 0)", self.values("#metric-sample p"))
+        self.assertEqual(self.values("#metric-sample pre code", "n.textContent.trim()"), ["IF 18.1 SCI Q1"])
+        self.assertEqual(len(self.values("#metric-sample .md-metric-badge")), 5)
+
+    def test_markdown_xr_esci_group_and_code_exclusions(self):
+        self.start_window()
+        group = f"（ESCI Q1 | {XR}）"
+        inline = f'label = "{group}"'
+        self.render_metric_sample(f"{group}\n\n`{inline}`\n\n```\n{group}\n```")
+        badge = "#metric-sample .md-metric-group > .md-metric-badge"
+        self.assertEqual(self.values(badge + ".is-cas.is-xr.is-top"), [XR])
+        self.assertEqual(self.values(badge + ".is-jcr"), ["ESCI Q1"])
+        self.assertEqual(self.values("#metric-sample .md-metric-group", "n.parentElement.textContent"),
+                         ["ESCI Q1" + XR])
+        self.assertEqual(self.values("#metric-sample code.md-inline-code"), [inline])
+        self.assertEqual(self.values("#metric-sample pre code", "n.textContent.trim()"), [group])
+        self.assertEqual(self.values("#metric-sample code .md-metric-badge"), [])
+
+    def test_library_metrics_dialog_refresh_switch_and_xr_pill(self):
+        self.start_window()
+        self.success(self.window.library.importJournalMetricsFiles(json.dumps(metrics_files(self.root))))
+        with open_library_store(self.window.bridge.root) as store:
+            store.add_item(TITLE, journal="Nat Commun", auto_enrich_metrics=False)
+        self.click("#writing-library-toggle")
+        self.wait("document.querySelector('#library-rows .lib-paper')")
+        pills = "#library-rows .lib-journal .lib-pills"
+        self.assertEqual(self.values(pills + " span"), [])
+        self.click("#library-metrics-btn")
+        self.wait("$('library-metrics-dialog').open && $('library-metrics-jcr').textContent === '2 种'")
+        self.assertEqual(self.values("#library-metrics-summary dd")[:3], ["2 种", "1 种", "1 种"])
+        self.assertIn("2026", self.js("$('library-metrics-jcr').title"))
+        checked = '#library-metrics-dialog [data-metrics-scheme][aria-checked="true"]'
+        self.assertEqual(self.values(checked, "n.dataset.metricsScheme"), ["cas_2025"])
+        self.click("#library-metrics-refresh-btn")
+        self.wait("$('library-metrics-status').textContent.includes('已更新 1 篇文献')")
+        self.wait("document.querySelector('#library-rows .lib-pill-cas')")
+        self.assertEqual(self.values(pills + " span"), ["IF 16.7", "SCI Q1", LOCAL_CAS])
+        for scheme, pill, label in [("xr_2026", "xr", XR), ("cas_2025", "cas", LOCAL_CAS)]:
+            self.click(f'[data-metrics-scheme="{scheme}"]')
+            self.wait(f"document.querySelector('{pills} .lib-pill-{pill}')?.textContent === {label!r}")
+            self.assertEqual(self.values(checked, "n.dataset.metricsScheme"), [scheme])
+            self.assertEqual(self.values(pills + " span"), ["IF 16.7", "SCI Q1", label])
+        self.click("#library-metrics-dialog [data-lib-close]")
+        self.wait("!$('library-metrics-dialog').open")
+
+    def start_link_window(self, *, qa=False):
+        # Keep the OS opener unreachable even if the page stops delegating to the bridge.
+        desktop = self.enterContext(patch.object(window.QDesktopServices, "openUrl", return_value=False))
+        self.addCleanup(desktop.assert_not_called)
+        if qa:
+            self.start_reader_window()
+        else:
+            self.start_window()
+        self.opened = []
+        self.window.bridge.open_external_url = self.opened.append
+        self.index_url = QUrl.fromLocalFile(str(WEB / "index.html"))
+        self.assertEqual(self.page.url(), self.index_url)
+        navigations = []
+        self.page.urlChanged.connect(navigations.append)
+        self.addCleanup(self.assertEqual, navigations, [])
+        self.js("window.addEventListener('click', e => window.linkPrevented = e.defaultPrevented)")
+
+    def click_external(self, selector, url, *, fallback=False):
+        self.click(selector)
+        deadline = time.monotonic() + 3
+        while not self.opened and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertEqual(self.opened, [QUrl(url)], selector)
+        self.opened.clear()
+        self.assertIs(self.js("window.linkPrevented"), not fallback)
+        self.assertEqual(self.page.url(), self.index_url)
+        self.assertFalse(self.page._external_pages)
+
+    def test_writing_settings_easyscholar_guide_toggle_test_and_save(self):
+        self.start_link_window()
+        self.click("#config")
+        self.click('[data-settings-section="writing"]')
+        self.wait("!$('writing-settings').hidden")
+        self.assertNotIn("writing-guide", self.js("$('writing-settings').outerHTML"))
+        self.click("#writing-settings #literature-easyscholar-card > summary")
+        self.wait("$('literature-easyscholar-card').open")
+        self.click("#easyscholar-guide > summary")
+        self.wait("$('easyscholar-guide').open")
+        self.assertIn("EASYSCHOLAR_SECRET_KEY", self.js("$('easyscholar-guide').textContent"))
+        self.click_external("#easyscholar-guide a", "https://www.easyscholar.cc/")
+        self.assertEqual(self.js("$('literature-easyscholar-key').type"), "password")
+        self.js(f"""$('literature-easyscholar-key').value = {ES_KEY!r};
+            $('literature-easyscholar-key').dispatchEvent(new Event('input', {{bubbles: true}}));""")
+        for kind, pressed in [("text", "true"), ("password", "false")]:
+            self.click("#literature-easyscholar-toggle")
+            self.assertEqual(self.js("$('literature-easyscholar-key').type"), kind)
+            self.assertEqual(self.js("$('literature-easyscholar-toggle').ariaPressed"), pressed)
+        self.assertTrue(self.js("$('literature-easyscholar-auto').checked"))
+        self.click("#literature-easyscholar-auto")
+        self.assertFalse(self.js("$('literature-easyscholar-auto').checked"))
+        with patch.object(journal_metrics, "urlopen", return_value=easyscholar_response()) as opener:
+            self.click("#test-easyscholar")
+            self.wait("$('literature-status').textContent.includes('Nature -> IF 16.7 | SCI Q1') && "
+                      "!$('test-easyscholar').disabled")
+            opener.assert_called_once()
+        path = self.window.settings.literature_settings.path
+        self.assertFalse(path.exists())
+        self.click("#save-literature")
+        self.wait("$('literature-easyscholar-badge').textContent === '已保存'")
+        self.assertEqual(self.js("$('literature-easyscholar-key').value"), "")
+        self.assertFields(LiteratureSettings(path, {}).effective_config()["easyscholar"],
+                          secret_key=ES_KEY, auto_lookup=False)
+
+    def test_three_mode_message_links_browser_failure_and_qt_fallback(self):
+        self.start_link_window()
+        bridge = self.window.bridge
+        message = "#messages .message.assistant"
+        nature, jgr = f"https://doi.org/{NATURE_DOI}", f"https://doi.org/{JGR_DOI}"
+        for mode in ("chat", "writing", "code"):
+            with self.subTest(mode=mode):
+                bridge.switchMode(mode)
+                bridge.newConversation()
+                url = f"https://example.org/{mode}"
+                content = f"[{NATURE_DOI}]({url}) {WEB_SOURCE['url']} DOI: {NATURE_DOI} `{JGR_DOI}`"
+                bridge.store.append(bridge.active[mode], "assistant", content)
+                bridge.publish()
+                self.wait(f"document.body.dataset.appMode === '{mode}' && "
+                          f"""document.querySelector('{message} a[href="{url}"]')""")
+                links = [url, WEB_SOURCE["url"], nature, jgr]
+                self.assertEqual(self.values(message + " a.md-link", "n.href"), links)
+                self.assertEqual(self.values(message + " a.md-doi-link", "n.href"), [nature, jgr])
+                self.assertEqual(self.values(message + " a a"), [])
+                for href in links:
+                    self.click_external(f'{message} a[href="{href}"]', href)
+
+        link = f'{message} a.md-doi-link[target="_blank"][href="{nature}"]'
+        with patch.object(bridge, "open_external_url", return_value=False) as failed:
+            self.click(link)
+            self.wait("$('notice').textContent.includes('未能打开浏览器') && $('notice').getClientRects().length")
+            failed.assert_called_once_with(QUrl(nature))
+        self.assertTrue(self.js("delete bridge.openExternalUrl && typeof bridge.openExternalUrl === 'undefined'"))
+        self.click_external(link, nature, fallback=True)
+
+    def test_library_detail_and_qa_doi_and_source_links(self):
+        self.start_link_window(qa=True)
+        bridge = self.window.bridge
+        article = "https://example.org/article"
+        with open_library_store(bridge.root) as store:
+            store.add_item(TITLE, journal="Nature Communications", doi=NATURE_DOI, url=article, abstract=SAMPLE)
+        self.enterContext(patch.object(bridge.search_settings, "effective_config", return_value={"enabled": True}))
+        self.search.return_value = {"ok": True, "results": [WEB_SOURCE]}
+        self.model.invoke.return_value = f"参考 `{JGR_DOI}`"
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-paper")
+        self.click_external("#library-info a.md-doi-link", f"https://doi.org/{NATURE_DOI}")
+        self.click_external("#library-info a.lib-source-link:not(.md-doi-link)", article)
+        self.click("#library-qa-tab")
+        self.wait("!$('library-qa-pane').hidden && !$('library-qa-submit').disabled")
+        self.js(f"$('library-qa-question').value = '请解释 DOI: {NATURE_DOI}'")
+        self.click("#library-qa-submit")
+        qa = "#library-qa-messages"
+        self.wait(f"document.querySelector('{qa} .lib-web-sources')")
+        self.click_external(qa + " .lib-question a.md-doi-link", f"https://doi.org/{NATURE_DOI}")
+        self.click_external(qa + " .lib-answer a.md-doi-link", f"https://doi.org/{JGR_DOI}")
+        self.click(qa + " .lib-web-sources > summary")
+        self.click(qa + " .lib-web-sources details > summary")
+        self.click_external(qa + " .lib-source-url a.lib-source-link", WEB_SOURCE["url"])
+
     def test_scientific_dom_multiselect_and_save_custom_translation_model(self):
         self.start_window()
         bridge = self.window.bridge
@@ -2046,7 +3383,7 @@ class LibraryWebUITests(QtLibraryTest):
         self.click("#library-selection-clear")
         self.wait("$('library-selection-bar').hidden")
 
-    def prepare_reader(self, *, extra_paragraphs=0):
+    def start_reader_window(self):
         self.start_window()
         bridge = self.window.bridge
         profiles = model_profiles(fast=True)
@@ -2054,8 +3391,11 @@ class LibraryWebUITests(QtLibraryTest):
         self.enterContext(patch.dict(bridge.api_profiles.data["selections"], writing=profiles._model_selection("writing")))
         self.model = Mock(model_name="writer")
         self.enterContext(patch.object(bridge, "model_factory", return_value=self.model))
+
+    def prepare_reader(self, *, extra_paragraphs=0, figure=False):
+        self.start_reader_window()
         with open_library_store(self.window.bridge.root) as store:
-            self.attachment = add_layout_pdf(store, extra_paragraphs=extra_paragraphs)
+            self.attachment = add_layout_pdf(store, extra_paragraphs=extra_paragraphs, figure=figure)
         self.click("#writing-library-toggle")
         self.click("#library-rows .lib-title .lib-arrow")
 
@@ -2065,8 +3405,8 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait(f"document.querySelectorAll({selector!r}).length === {panes} && "
                   f"[...document.querySelectorAll({selector!r})].every(n => " + """{
             const box = n.getBoundingClientRect();
-            const scale = Math.min(Math.max(Math.min(devicePixelRatio, 3), box.width < 1100 ? 2 : 1.5),
-                                   4096 / Math.max(box.width, box.height));
+            const scale = Math.min(Math.max(Math.min(devicePixelRatio, 2), box.width < 900 ? 1.5 : 1.25),
+                                   2.0, 2400 / Math.max(box.width, box.height));
             return box.width > 0 && Math.abs(n.width - box.width * scale) <= 1 &&
                 Math.abs(n.height - box.height * scale) <= 1 && Math.abs(box.width / box.height - 612 / 792) < .001;
         })""")
@@ -2084,8 +3424,8 @@ class LibraryWebUITests(QtLibraryTest):
         })()"""), [True] * panes)
         self.assertEqual(self.values(".lib-pdf-page-img, .lib-pdf-line"), [])
 
-    def open_reader(self, *, extra_paragraphs=0):
-        self.prepare_reader(extra_paragraphs=extra_paragraphs)
+    def open_reader(self, *, extra_paragraphs=0, figure=False):
+        self.prepare_reader(extra_paragraphs=extra_paragraphs, figure=figure)
         self.click("#library-rows .lib-attachment .lib-read")
         self.wait("document.querySelector('#writing-library-panel #library-reader-view')?.clientWidth > 0 && "
                   "$('library-list-view').hidden && $('library-pdf-count').textContent === '2' && "
@@ -2119,6 +3459,672 @@ class LibraryWebUITests(QtLibraryTest):
                   "$('library-selection-popover').querySelectorAll('.lib-swatch').length === 5")
         self.assertEqual(self.js("window.getSelection().toString()"), text)
 
+    def assert_reader_tab(self, filename, page, mode, text):
+        layer = f'.lib-pdf-slot[data-page="{page}"] .textLayer'
+        self.wait(f"""!$('library-reader-view').hidden && $('library-list-view').hidden &&
+            $('library-pdf-filename').textContent === {filename!r} &&
+            $('library-pdf-page').value === '{page}' &&
+            document.querySelector('[data-pdf-mode="{mode}"][aria-pressed="true"]') &&
+            document.querySelector({layer!r})?.textContent.includes({text!r})""")
+        active = '#library-pdf-tabs .lib-tab-select[aria-current="true"]'
+        self.assertEqual(self.values(active, "n.title"), [filename])
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_read_controls_sync_rows_details_batch_reader_and_sidebar(self):
+        self.start_reader_window()
+        with open_library_store(self.window.bridge.root) as store:
+            item, _ = add_pdf(store, title="Soil study")
+            other = store.add_item("Control")["id"]
+        row = f'#library-rows tr[data-id="{item}"]'
+        unread = '#library-views [title="未读文献"]'
+        read = '#library-views [title="已读文献"]'
+
+        def check_read(is_read, other_read=False, *, in_reader=False):
+            count = int(is_read) + int(other_read)
+            self.wait(f"""document.querySelector('{unread} .lib-count')?.textContent === '{2-count}' &&
+                          document.querySelector('{read} .lib-count')?.textContent === '{count}'""")
+            for key, expected in ((item, is_read), (other, other_read)):
+                toggle = f'#library-rows [data-read-toggle="{key}"]'
+                self.assertEqual(self.values(toggle, "n.ariaPressed"), [str(expected).lower()])
+            self.assertEqual(self.js("$('library-read-toggle').ariaPressed"), str(is_read).lower())
+            if in_reader:
+                self.assertEqual(self.js("$('library-pdf-read-toggle').ariaPressed"), str(is_read).lower())
+
+        self.click("#writing-library-toggle")
+        self.click(f'#library-rows tr[data-id="{other}"]')
+        self.click(row)
+        self.wait(f"document.querySelector('{row}.is-selected') && "
+                  "document.querySelector('#library-info strong')?.textContent === 'Soil study'")
+        check_read(False)
+        self.click(row + " .lib-read-toggle")
+        check_read(True)
+        self.click("#library-read-toggle")
+        check_read(False)
+        self.click("#library-select-all")
+        self.click("#library-selection-read")
+        check_read(True, True)
+        self.click("#library-selection-unread")
+        check_read(False)
+        self.click("#library-selection-clear")
+        self.click(row + " .lib-arrow")
+        self.click("#library-rows .lib-attachment .lib-read")
+        self.wait("!$('library-reader-view').hidden && !$('library-pdf-translate').disabled")
+        check_read(False, in_reader=True)
+        self.click("#library-pdf-read-toggle")
+        check_read(True, in_reader=True)
+        self.click("#library-pdf-back")
+        self.click(read)
+        self.wait(f"document.querySelector('{read}').ariaCurrent === 'true'")
+        self.assertEqual(self.values("#library-rows .lib-paper"), ["Soil study"])
+        self.click(unread)
+        self.wait(f"document.querySelector('{unread}').ariaCurrent === 'true'")
+        self.assertEqual(self.values("#library-rows .lib-paper"), ["Control"])
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_selection_translation_clears_pending_card_and_popover(self):
+        self.open_reader()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stream(messages):
+            yield "土壤"
+            if release.wait(15):
+                yield "样品"
+
+        self.model.stream.side_effect = stream
+        self.select_pdf_text("soil samples")
+        button = '#library-selection-popover [title="上下文翻译"]'
+        self.click(button)
+        card = "#library-pdf-results article"
+        popup = "#library-selection-popover"
+        self.wait(f"""document.querySelector('{card} .lib-answer p')?.textContent === '土壤' &&
+                      document.querySelector('{popup} .lib-answer .lib-md p')?.textContent === '土壤'""")
+        release.set()
+        self.wait(f"""!document.querySelector('{button}').disabled && !$('library-selection-popover').hidden &&
+                      !$('library-pdf-side').hidden""")
+        for selector in (card, popup):
+            text, = self.values(selector)
+            self.assertIn("已结合上下文翻译", text)
+            self.assertIn("土壤样品", text)
+            self.assertNotIn("正在分析", text)
+
+    @pytest.mark.usefixtures("library_tmp_path")
+    def test_docx_reader_renders_images_tables_modes_and_lightbox(self):
+        self.start_reader_window()
+        self.model.invoke.side_effect = word_reply
+        with open_library_store(self.window.bridge.root) as store:
+            add_docx(store, self.root)
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-title .lib-arrow")
+        self.click("#library-rows .lib-attachment .lib-read")
+
+        def check_mode(mode, paragraphs, tables):
+            self.wait(f"""document.querySelector('[data-pdf-mode="{mode}"][aria-pressed="true"]') &&
+                document.querySelectorAll('.lib-word-img').length === 2 &&
+                [...document.querySelectorAll('.lib-word-img')].every(img =>
+                    img.complete && img.naturalWidth > 0 && img.clientWidth > 0)""")
+            self.assertEqual(self.values(".lib-word-img", "n.naturalWidth"), [96, 128])
+            self.assertEqual(self.values("p.lib-word-text"), paragraphs)
+            rows = "Array.from(n.rows, r => Array.from(r.cells, c => c.textContent))"
+            self.assertEqual(self.values(".lib-word-table", rows), tables)
+
+        check_mode("original", [WORD_TEXT], [WORD_ROWS])
+        self.assertEqual(self.values("h1.lib-word-text"), ["Methods"])
+        self.click("#library-pdf-translate")
+        self.wait("$('library-pdf-pages').textContent === '已译 1/1' && !$('library-pdf-translate').disabled")
+        check_mode("bilingual", [WORD_TEXT, WORD_ZH], [WORD_ROWS, WORD_ROWS_ZH])
+        self.click('[data-pdf-mode="translated"]')
+        check_mode("translated", [WORD_ZH], [WORD_ROWS_ZH])
+        self.assertEqual(self.values("h1.lib-word-text"), ["方法"])
+        self.click('[data-pdf-mode="original"]')
+        check_mode("original", [WORD_TEXT], [WORD_ROWS])
+        self.click('[data-pdf-mode="bilingual"]')
+        check_mode("bilingual", [WORD_TEXT, WORD_ZH], [WORD_ROWS, WORD_ROWS_ZH])
+        self.click(".lib-word-figure:last-of-type .lib-word-img")
+        self.wait("""$('library-figure-dialog').open && !$('library-figure-img').hidden &&
+                     $('library-figure-img').complete && $('library-figure-img').naturalWidth === 128""")
+        self.click("#library-figure-close")
+        self.wait("!$('library-figure-dialog').open")
+
+    def test_reader_tabs_lazy_restore_across_window_restarts(self):
+        self.start_reader_window()
+        self.model.invoke.side_effect = layout_reply
+        with open_library_store(self.window.bridge.root) as store:
+            main = add_layout_pdf(store)
+            other, control = add_pdf(store, "Control study", "control.pdf", (CONTROL,))
+
+        self.click("#writing-library-toggle")
+        self.click(f'#library-rows [data-id="{main["item_id"]}"] .lib-arrow')
+        self.click('#library-rows .lib-file-name[aria-label="打开 soil.pdf"]')
+        self.assert_reader_tab("soil.pdf", 1, "original", SAMPLE)
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelector('.lib-pdf-trans-block') && !$('library-pdf-translate').disabled")
+        self.click("#library-pdf-zoom")
+        self.js("""document.querySelector('.lib-pdf-pane').scrollTop =
+            document.querySelector('.lib-pdf-slot[data-page="2"]').offsetTop + 75""")
+        self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+        self.click("#library-pdf-back")
+        # A stale per-file bookmark must not supply the restored page, mode or scroll offset.
+        self.js(f"""localStorage.setItem('fireflyccw.pdfPosition.{main["id"]}', '{{"number":1,"mode":"original"}}')""")
+        self.click(f'#library-rows [data-id="{other}"] .lib-arrow')
+        self.click('#library-rows .lib-file-name[aria-label="打开 control.pdf"]')
+        self.assert_reader_tab("control.pdf", 1, "original", CONTROL)
+        self.click("#library-pdf-zoom")
+        self.click("#library-pdf-plus")
+        self.js("document.querySelector('.lib-pdf-pane').scrollTop = 64")
+        QTest.qWait(550)  # Allow the same-page scroll debounce to commit without a tab switch.
+
+        self.close_window()
+        self.start_window()
+        with patch.object(self.window.library, "getPdfBinary", wraps=self.window.library.getPdfBinary) as binary:
+            self.assertTrue(self.js("$('writing-library-panel').hidden && !$('library-pdf-tabs').childElementCount"))
+            self.click("#writing-library-toggle")
+            self.assert_reader_tab("control.pdf", 1, "original", CONTROL)
+            self.assertEqual(self.js("$('library-pdf-zoom').textContent"), "115%")
+            self.assertEqual(self.values(".lib-pdf-pane", "n.scrollTop"), [64])
+            self.assertEqual(self.values("#library-pdf-tabs .lib-tab-select", "n.title"), ["soil.pdf", "control.pdf"])
+            binary.assert_called_once_with(control["id"])
+            self.click('#library-pdf-tabs [title="soil.pdf"]')
+            self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+            self.assertEqual([args[0] for args, _ in binary.call_args_list], [control["id"], main["id"]])
+            self.assertEqual(self.js("$('library-pdf-zoom').textContent"), "100%")
+            self.assertEqual(self.values(".lib-pdf-pane", """n.scrollTop -
+                n.querySelector('.lib-pdf-slot[data-page="2"]').offsetTop"""), [75, 75])
+        self.click("#library-pdf-back")
+
+        self.close_window()
+        self.start_window()
+        with patch.object(self.window.library, "getPdfBinary", wraps=self.window.library.getPdfBinary) as binary:
+            self.click("#writing-library-toggle")
+            self.wait("""$('library-reader-view').hidden && !$('library-list-view').hidden &&
+                !$('library-resume-reader-btn').hidden && $('library-resume-reader-btn').textContent === '返回阅读 (2)'""")
+            binary.assert_not_called()
+            self.click("#library-resume-reader-btn")
+            self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+            binary.assert_called_once_with(main["id"])
+
+    def test_reader_tabs_sibling_switch_and_resume_restore_page_and_mode(self):
+        self.start_reader_window()
+        self.model.invoke.side_effect = layout_reply
+        with open_library_store(self.window.bridge.root) as store:
+            main = add_layout_pdf(store)
+            path = store.library_dir / "supplement.pdf"
+            path.write_bytes(make_pdf("Supplementary measurements."))
+            store.add_attachment(main["item_id"], str(path), copy_file=False)
+            other, _ = add_pdf(store, "Control study", "control.pdf", (CONTROL,))
+
+        self.click("#writing-library-toggle")
+        self.click(f'#library-rows [data-id="{main["item_id"]}"] .lib-arrow')
+        self.click('#library-rows .lib-file-name[aria-label="打开 soil.pdf"]')
+        self.assert_reader_tab("soil.pdf", 1, "original", SAMPLE)
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelector('.lib-pdf-trans-block') && !$('library-pdf-translate').disabled")
+        self.js("""document.querySelector('.lib-pdf-pane').scrollTop =
+            document.querySelector('.lib-pdf-slot[data-page="2"]').offsetTop""")
+        self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+        self.click("#library-pdf-attachments-btn")
+        self.assertEqual(self.values('#library-pdf-attachments-menu [aria-current="true"]', "n.title"), ["soil.pdf"])
+        self.click('#library-pdf-attachments-menu [title="supplement.pdf"]')
+        self.assert_reader_tab("supplement.pdf", 1, "original", "Supplementary measurements.")
+        self.click("#library-pdf-back")
+        self.click(f'#library-rows [data-id="{other}"] .lib-arrow')
+        self.click('#library-rows .lib-file-name[aria-label="打开 control.pdf"]')
+        self.assert_reader_tab("control.pdf", 1, "original", CONTROL)
+        self.assertCountEqual(self.values("#library-pdf-tabs .lib-tab-select", "n.title"),
+                              ["soil.pdf", "supplement.pdf", "control.pdf"])
+        self.click('#library-pdf-tabs [title="soil.pdf"]')
+        self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+        self.assert_vector_page(2, panes=2)
+        self.click("#library-pdf-back")
+        self.wait("$('library-reader-view').hidden && !$('library-list-view').hidden")
+        self.click("#library-resume-reader-btn")
+        self.assert_reader_tab("soil.pdf", 2, "bilingual", PAGE_TWO)
+        self.click('#library-pdf-tabs [title="supplement.pdf"]')
+        self.assert_reader_tab("supplement.pdf", 1, "original", "Supplementary measurements.")
+
+    def test_inspector_and_reader_resizers_clamp_persist_reset_and_refit_canvas(self):
+        self.prepare_reader()
+        inspector, assistant = "library-inspector", "library-pdf-side"
+        keys = {inspector: "fireflyccw.libraryInspectorWidth", assistant: "fireflyccw.pdfSideWidth"}
+        for key in keys.values():
+            previous = self.js(f"JSON.stringify(localStorage.getItem('{key}'))")
+            self.addCleanup(self.js, f"localStorage.removeItem('{key}')" if previous == "null" else
+                            f"localStorage.setItem('{key}', {previous})")
+
+        def reset(side):
+            self.js(f"$('{side}-resizer').dispatchEvent(new MouseEvent('dblclick', {{bubbles: true}}))")
+            self.assertTrue(self.js(f"localStorage.getItem('{keys[side]}') === null"))
+            return self.js(f"$('{side}').offsetWidth")
+
+        def drag(side, target, expected):
+            self.assertTrue(self.js(f"""(() => {{
+                const panel = $({side!r}), handle = $('{side}-resizer');
+                const box = handle.getBoundingClientRect();
+                const x = Math.round(box.left + box.width / 2), y = box.top + box.height / 2;
+                if (Math.abs(x - panel.getBoundingClientRect().left) > 2 ||
+                    document.elementFromPoint(x, y) !== handle) return false;
+                const end = x + panel.offsetWidth - {target};
+                const send = (node, type, clientX) => node.dispatchEvent(new PointerEvent(type,
+                    {{pointerId: 7, clientX, clientY: y, button: 0, bubbles: true}}));
+                send(handle, 'pointerdown', x);
+                send(window, 'pointermove', end);
+                const during = panel.offsetWidth;
+                send(window, 'pointerup', end);
+                return during === {expected} && !document.body.classList.contains('lib-resizing-panel');
+            }})()"""), (side, target))
+            self.assertEqual(self.js(f"$('{side}').offsetWidth"), expected)
+            self.assertEqual(self.js(f"localStorage.getItem('{keys[side]}')"), str(expected))
+
+        def resize_panel(side, maximum, saved):
+            self.wait(f"$('{side}-resizer').offsetHeight > 0")
+            drag(side, 100, 260)
+            drag(side, 900, maximum)
+            drag(side, saved, saved)
+
+        def show_reader():
+            self.click("#library-rows .lib-attachment .lib-read")
+            self.assert_vector_page()
+            self.click("#library-pdf-side-toggle")
+            self.wait("!$('library-pdf-side').hidden")
+
+        def fitted_width():
+            canvas = """document.querySelector('.lib-pdf-slot[data-page="1"] canvas')"""
+            self.wait(f"{canvas}?.clientWidth === document.querySelector('.lib-pdf-pane').clientWidth - 24")
+            self.assert_vector_page()
+            return self.js(f"{canvas}.clientWidth")
+
+        inspector_default = reset(inspector)
+        self.assertTrue(260 < inspector_default < 470)
+        resize_panel(inspector, 640, 470)
+        show_reader()
+        assistant_default = reset(assistant)
+        self.assertTrue(260 < assistant_default < 510)
+        before = fitted_width()
+        resize_panel(assistant, 680, 510)
+        after = fitted_width()
+        self.assertLess(after, before)
+
+        # Reload the actual document so a retained in-memory width cannot pass.
+        self.assertEqual(self.js("JSON.stringify(window.cspViolations)"), "[]")
+        self.window.view.reload()
+        self.wait("!window.cspViolations && window.fireflyUIState?.mode === 'writing'")
+        self.wait_for_writing_ui()
+        self.click("#writing-library-toggle")
+        self.assert_vector_page()
+        self.click("#library-pdf-back")
+        self.click("#library-rows .lib-title .lib-arrow")
+        self.wait("$('library-inspector').offsetWidth === 470")
+        self.assertEqual(reset(inspector), inspector_default)
+        show_reader()
+        self.wait("$('library-pdf-side').offsetWidth === 510")
+        self.assertEqual(fitted_width(), after)
+        self.assertEqual(reset(assistant), assistant_default)
+        self.assertEqual(fitted_width(), before)
+
+    def choose_paper(self, theme):
+        self.click("#library-pdf-paper-theme")
+        self.click(f'#library-pdf-paper-menu [data-paper-theme="{theme}"]')
+        self.assertTrue(self.js("""$('library-pdf-paper-menu').hidden &&
+            $('library-pdf-paper-theme').getAttribute('aria-expanded') === 'false'"""))
+        self.assertEqual(self.values('#library-pdf-paper-menu [aria-checked="true"]', "n.dataset.paperTheme"), [theme])
+        self.assertEqual(self.js("$('library-reader-view').dataset.paperTheme"), theme)
+        self.assertEqual(self.js("localStorage.getItem('fireflyccw.pdfPaperTheme')"), theme)
+
+    def test_dark_reader_and_independent_night_paper(self):
+        self.open_reader()
+        self.model.invoke.side_effect = lambda messages: layout_reply(messages, dict(LAYOUT_ZH, paragraph="摘要：采样记录"))
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelector('.lib-pdf-runin') && document.querySelector('.lib-pdf-paper')")
+        self.js("document.documentElement.dataset.theme = 'dark'")
+        toggle = "#library-pdf-paper-theme"
+        menu = "#library-pdf-paper-menu"
+        self.assertEqual(self.values(toggle, "[n.ariaHasPopup, n.ariaExpanded, n.getAttribute('aria-controls')]"),
+                         [["menu", "false", menu[1:]]])
+        self.click(toggle)
+        self.assertEqual(self.values(menu + ' [role="menuitemradio"]', "n.dataset.paperTheme"),
+                         ["white", "sepia", "green", "gray", "night"])
+        self.assertTrue(self.js("$('library-pdf-paper-theme').ariaExpanded === 'true'"))
+        self.click(toggle)
+        self.assertTrue(self.js("$('library-pdf-paper-menu').hidden"))
+        self.click(toggle)
+        self.click("#library-pdf-title")
+        self.assertTrue(self.js("$('library-pdf-paper-menu').hidden"))
+        self.click(toggle)
+        QTest.keyClick(self.window.view.focusProxy(), Qt.Key.Key_Escape)
+        self.wait("$('library-pdf-paper-menu').hidden && !$('library-reader-view').hidden")
+        dark = r"""(() => {
+            const rgb = getComputedStyle(n).backgroundColor.match(/\d+/g).map(Number);
+            return rgb.length === 3 && Math.max(...rgb) < 96;
+        })()"""
+        chrome = "#library-reader-view, #library-pdf-body, .lib-pdf-pane"
+        for theme, label, colors in [
+            ("sepia", "暖羊皮纸", "f6eedc 2a2319 4b2f16 6c4119"),
+            ("green", "护眼绿", "e6f0e4 17261a 123e24 1b5e36"),
+            ("gray", "柔雾灰", "e9edf2 1a202c 162c46 1f4b78"),
+            ("night", "暗夜", "171c26 dce4ee 8cc8ff 7cc4ff"),
+            ("white", "亮白", "ffffff 151b26 0f294a 0f4c81"),
+        ]:
+            with self.subTest(theme=theme):
+                self.choose_paper(theme)
+                bg, ink, heading, runin = [f"rgb{tuple(bytes.fromhex(c))}" for c in colors.split()]
+                self.assertEqual(self.values(toggle), ["纸面: " + label])
+                self.assertEqual(self.values(toggle + ", " + menu + ' [aria-checked="true"]',
+                                             "getComputedStyle(n, '::before').backgroundColor"), [bg, bg])
+                self.assertEqual(self.values(chrome, dark), [True] * 4)
+                self.assertEqual(self.js("$('library-reader-view').classList.contains('lib-night-paper')"),
+                                 theme == "night")
+                for selector in (".lib-pdf-slot", ".lib-pdf-frame", ".lib-pdf-paper",
+                                 ".lib-pdf-trans-block:not(.lib-masked)"):
+                    self.assertEqual(set(self.values(selector, "getComputedStyle(n).backgroundColor")), {bg}, selector)
+                for selector, color in ((".lib-pdf-trans-block[data-kind=paragraph]", ink),
+                                        (".lib-pdf-trans-block[data-kind=heading]", heading),
+                                        (".lib-pdf-runin", runin)):
+                    self.assertEqual(set(self.values(selector, "getComputedStyle(n).color")), {color})
+                effect = "invert(0.88) hue-rotate(180deg) contrast(0.96)" if theme == "night" else "none"
+                self.assertEqual(set(self.values(".lib-pdf-canvas", "getComputedStyle(n).mixBlendMode")), {"normal"})
+                if theme in ("sepia", "green", "gray"):
+                    expected = tuple(bytes.fromhex(colors.split()[0]))
+                    pixel_ready = " && ".join(
+                        f"Math.abs(pixel[{index}] - {value}) <= 2" for index, value in enumerate(expected)
+                    )
+                    self.wait(f"""(() => {{
+                        const canvas = document.querySelector('.lib-pdf-canvas');
+                        if (!canvas || canvas.width < 5 || canvas.height < 5) return false;
+                        const pixel = canvas.getContext('2d').getImageData(4, 4, 1, 1).data;
+                        return {pixel_ready};
+                    }})()""")
+                    pixel = json.loads(self.js("""(() => {
+                        const canvas = document.querySelector('.lib-pdf-canvas');
+                        return JSON.stringify(Array.from(canvas.getContext('2d').getImageData(4, 4, 1, 1).data.slice(0, 3)));
+                    })()"""))
+                    for actual, target in zip(pixel, expected, strict=True):
+                        self.assertLessEqual(abs(actual - target), 2, (theme, pixel, expected))
+                self.assertEqual(set(self.values(".lib-pdf-canvas", "getComputedStyle(n).filter")), {effect})
+
+        self.choose_paper("green")
+        self.assertEqual(self.js("JSON.stringify(window.cspViolations)"), "[]")
+        self.window.view.reload()
+        self.wait("!window.cspViolations && window.fireflyUIState?.mode === 'writing'")
+        self.wait_for_writing_ui()
+        self.assertEqual(self.values(toggle), ["纸面: 护眼绿"])
+        self.assertEqual(self.js("$('library-reader-view').dataset.paperTheme"), "green")
+        self.js("localStorage.removeItem('fireflyccw.pdfPaperTheme')")
+
+    def test_reader_glossary_selection_bilingual_hover_scan_edit_jump_and_delete(self):
+        self.start_reader_window()
+        with open_library_store(self.window.bridge.root) as store:
+            path = store.library_dir / "carbon.pdf"
+            path.write_bytes(positioned_pdf([[(40, 100, text)] for text in SPLIT_SENTENCE]))
+            item = store.add_item("Soil carbon")["id"]
+            store.add_attachment(item, str(path), copy_file=False)
+
+        def translate(messages):
+            text = json.loads(messages[-1].content)[0]["text"]
+            zh = "测量SOC，排除XSOC与SOC2。" if text == SPLIT_SENTENCE[0] else "春季SOC与DOC相关。"
+            return layout_reply(messages, {"paragraph": zh})
+
+        self.model.invoke.side_effect = translate
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-title .lib-arrow")
+        self.click("#library-rows .lib-attachment .lib-read")
+        self.wait("document.querySelector('.textLayer.lib-pdf-text span')?.textContent.includes('SOC')")
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelector('.lib-pdf-trans-block')?.textContent.includes('XSOC')")
+        self.select_pdf_text("SOC")
+        card = "#library-selection-popover"
+        self.click(card + ' [data-action="glossary"]')
+        self.assertEqual(self.values(card + " .lib-glossary-form input", "n.value"),
+                         ["SOC", SOC["full_en"], "", ""])
+        self.js("""$('library-selection-popover').querySelector('[name=meaning_zh]').value = '土壤有机碳'""")
+        self.click(card + " .lib-glossary-form [type=submit]")
+        original = ".lib-pdf-abbr-mark"
+        translated = "abbr.lib-abbr-hit"
+        first = '.lib-pdf-slot[data-page="1"] '
+        self.wait("$('library-selection-popover').hidden && document.querySelector('abbr.lib-abbr-hit')")
+        # Neither XSOC nor SOC2 is a standalone occurrence in either pane.
+        self.assertEqual(self.values(first + original, "n.dataset.abbr"), ["SOC"])
+        self.assertEqual(self.values(first + translated), ["SOC"])
+        target = self.window.view.focusProxy()
+        for selector in (original, translated):
+            QTest.mouseMove(target, self.reader_point(first + selector))
+            self.wait("!$('library-abbr-tooltip').hidden")
+            self.assertEqual(self.values("#library-abbr-tooltip .lib-term-en"), [SOC["full_en"]])
+            self.assertEqual(self.values("#library-abbr-tooltip .lib-term-zh"), ["土壤有机碳"])
+            QTest.mouseMove(target, self.reader_point("#library-pdf-title"))
+            self.wait("$('library-abbr-tooltip').hidden")
+
+        self.click("#library-pdf-side-toggle")
+        self.click('[data-reader-tab="glossary"]')
+        self.click("#library-glossary-scan")
+        self.wait("$('library-glossary-suggestions').open")
+        self.assertEqual(self.values("#library-glossary-candidates strong"), ["DOC"])
+        self.click("#library-glossary-candidates button")
+        editor = "#library-glossary-editor"
+        self.assertEqual(self.values(editor + " input", "n.value"), ["DOC", DOC["full_en"], "", ""])
+        self.click(editor + " [type=submit]")
+        terms = "#library-glossary-list"
+        self.wait("$('library-glossary-list').querySelectorAll('article').length === 2")
+        self.assertEqual(self.values(terms + " strong"), ["DOC", "SOC"])
+        self.assertEqual(self.values("#library-glossary-candidates strong"), [])
+        self.js("""$('library-glossary-filter').value = 'DISSOLVED';
+                   $('library-glossary-filter').dispatchEvent(new Event('input'))""")
+        self.assertEqual(self.values(terms + " strong"), ["DOC"])
+        self.click(terms + " .lib-definition-page + button")
+        self.js("""$('library-glossary-editor').querySelector('[name=meaning_zh]').value = '溶解有机碳'""")
+        self.click(editor + " [type=submit]")
+        self.wait("$('library-glossary-list').textContent.includes('溶解有机碳')")
+        self.assertEqual(self.js("$('library-glossary-filter').value"), "")
+        self.click(terms + " .lib-definition-page")
+        self.wait("$('library-pdf-page').value === '2'")
+        self.click("#library-pdf-translate")
+        second = '.lib-pdf-slot[data-page="2"] '
+        self.wait(f"document.querySelectorAll({(second + translated)!r}).length === 2")
+        reference = self.model.invoke.call_args.args[0][-2].content
+        self.assertIn(SPLIT_SENTENCE[0], reference)
+        self.assertIn("SOC = soil organic carbon（土壤有机碳）", reference)
+        self.assertIn("DOC = dissolved organic carbon（溶解有机碳）", reference)
+        self.assertEqual(self.values(second + original, "n.dataset.abbr"), ["SOC", "DOC"])
+        self.assertEqual(self.values(second + translated), ["SOC", "DOC"])
+        self.click(terms + " .lib-danger")
+        self.wait("$('library-glossary-list').querySelectorAll('article').length === 1")
+        self.assertEqual(self.values(second + original, "n.dataset.abbr"), ["SOC"])
+        self.assertEqual(self.values(second + translated), ["SOC"])
+        self.click(terms + " .lib-danger")
+        self.wait("!document.querySelector('#library-glossary-list article, .lib-pdf-abbr-mark, abbr.lib-abbr-hit')")
+        self.assertEqual(self.success(self.window.library.listPdfGlossary(item))["terms"], [])
+
+    def test_reader_qa_models_web_toggle_safe_markdown_and_page_jump(self):
+        self.open_reader()
+        bridge = self.window.bridge
+        self.enterContext(patch.object(bridge.search_settings, "effective_config", return_value={"enabled": True}))
+        self.search.return_value = {"ok": True, "results": [WEB_SOURCE]}
+        self.model.invoke.side_effect = [
+            "仅本地资料",
+            "### 本文依据\n- **排放下降** [第2页]\n### 概念解析与拓展\n"
+            "1. *通量* `flux` CO₂ m²\n\n<img src=x onerror=window.injected=true>",
+        ]
+        self.click("#library-pdf-side-toggle")
+        self.click('[data-reader-tab="qa"]')
+        self.click("#library-qa-model-btn")
+        self.wait("$('library-ai-dialog').open && $('library-ai-form').elements.qa_web_search.checked")
+        self.js("""(() => {
+            const fields = $('library-ai-form').elements;
+            for (const [prefix, model] of [['', 'translator'], ['qa_', 'offline-flash']]) {
+                const mode = fields[prefix + 'mode'], select = fields[prefix + 'model'];
+                mode.value = 'custom';
+                mode.dispatchEvent(new Event('change', {bubbles: true}));
+                select.selectedIndex = [...select.options].findIndex(o => o.text.endsWith(model));
+            }
+        })()""")
+        self.wait("!$('library-model-choice').hidden && !$('library-qa-model-choice').hidden")
+        self.click('#library-ai-form [name="qa_web_search"]')
+        self.click('#library-ai-form [type="submit"]')
+        self.wait("""!$('library-ai-dialog').open && $('library-pdf-model-btn').textContent === 'translator' &&
+            $('library-qa-model-btn').textContent.includes('offline-flash') &&
+            $('library-qa-web-toggle').getAttribute('aria-pressed') === 'false'""")
+        self.js("$('library-qa-question').value = '研究对象？'")
+        self.click("#library-qa-submit")
+        self.wait("$('library-qa-messages').textContent.includes('仅本地资料')")
+        self.search.assert_not_called()
+        self.click("#library-qa-web-toggle")
+        self.wait("$('library-qa-web-toggle').getAttribute('aria-pressed') === 'true'")
+        self.js("$('library-qa-question').value = '解释甲烷通量'")
+        self.click("#library-qa-submit")
+        self.wait("document.querySelector('#library-qa-messages .lib-web-sources')")
+        self.search.assert_called_once()
+        self.assertEqual(bridge.model_factory.call_args.kwargs["settings"]["FIREFLY_MODEL"], "offline-flash")
+        self.assertEqual(json.loads(self.model.invoke.call_args.args[0][-1].content)["当前阅读页"], 1)
+        with open_library_store(bridge.root) as store:
+            self.assertFields(store.get_ai_settings(), mode="custom", model="translator", qa_mode="custom",
+                              qa_profile_id="local", qa_model="offline-flash", qa_web_search=True)
+        answer = "#library-qa-messages .lib-answer "
+        self.assertEqual(self.values(answer + "h3"), ["本文依据", "概念解析与拓展"])
+        for selector, text in (("ul li strong", "排放下降"), ("ol li em", "通量"), ("code", "flux"),
+                               ("sub", "2"), ("sup", "2"), ("button.lib-page-chip", "第2页"),
+                               (".lib-source-url", WEB_SOURCE["url"]),
+                               (".lib-web-sources details p:last-child", WEB_SOURCE["summary"])):
+            self.assertEqual(self.values(answer + selector), [text])
+        self.assertEqual(self.values(answer + "img"), [])
+        self.assertIn("<img src=x onerror=window.injected=true>", self.values(answer + "p"))
+        self.click(answer + "button.lib-page-chip")
+        self.wait("$('library-pdf-page').value === '2'")
+        self.assert_vector_page(2)
+
+    def test_reader_qa_scientific_math_trailing_space_emphasis_and_page_chip(self):
+        self.open_reader()
+        self.model.invoke.return_value = (
+            r"在 $10^\circ\text{C}$ 下测定 $\text{CO}_2\text{–C}$ 和 $\text{SOC:TN}$。"
+            "参见 *先验概念模型 (a priori) * [第2页]"
+        )
+        self.click("#library-pdf-side-toggle")
+        self.click('[data-reader-tab="qa"]')
+        self.js("$('library-qa-question').value = '解释实验条件和指标。'")
+        self.click("#library-qa-submit")
+        answer = "#library-qa-messages .lib-answer > p"
+        self.wait(f"document.querySelector({answer!r})?.textContent.includes('先验概念模型')")
+        text, = self.values(answer)
+        self.assertNotRegex(text, r"[$*]|\\(?:text|circ)")
+        self.assertEqual(self.values(answer + " .md-math"), ["10°C", "CO2–C", "SOC:TN"])
+        self.assertEqual(self.values(answer + " .md-math sub"), ["2"])
+        self.assertEqual(self.values(answer + " em"), ["先验概念模型 (a priori)"])
+        self.assertEqual(self.values(answer + " button.lib-page-chip",
+                                     "[n.textContent, n.dataset.jumpPage, n.disabled]"), [["第2页", "2", False]])
+
+    def test_reader_figure_lightbox_vision_sync_and_drag_crop(self):
+        self.open_reader(figure=True)
+        self.wait("document.querySelector('.lib-pdf-figure-hotspot')?.clientWidth > 0")
+        self.assertEqual(self.values(".lib-pdf-figure-hotspot", "getComputedStyle(n).pointerEvents"), ["none"])
+        self.choose_paper("night")
+        self.click(".lib-pdf-figure-actions button")
+        ready = "$('library-figure-dialog').open && !$('library-figure-canvas').hidden"
+        self.wait(ready)
+        self.assertTrue(self.js("""$('library-figure-invert').ariaPressed === 'true' &&
+            getComputedStyle($('library-figure-canvas')).filter.includes('invert')"""))
+        self.click("#library-figure-close")
+        self.wait("!$('library-figure-dialog').open && $('library-figure-canvas').hidden")
+        self.choose_paper("sepia")
+        self.select_pdf_text("soil samples")
+        target = self.window.view.focusProxy()
+        QTest.keyClick(target, Qt.Key.Key_Escape)
+        self.wait("$('library-selection-popover').hidden")
+        self.js("getSelection().removeAllRanges()")
+        center = self.reader_point(".lib-pdf-figure-hotspot")
+        QTest.mouseMove(target, center)
+        self.wait("document.querySelector('.lib-pdf-figure-hotspot.is-hovered')")
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=center)
+        self.wait(ready)
+        self.assertTrue(self.js("""$('library-figure-invert').ariaPressed === 'false' &&
+            getComputedStyle($('library-figure-stage')).backgroundColor === 'rgb(246, 238, 220)' &&
+            getComputedStyle($('library-figure-canvas')).mixBlendMode === 'multiply'"""))
+        self.assertEqual(self.values("#library-figure-caption p"), [CAPTION])
+        self.assertTrue(self.js("""(() => {
+            const c = $('library-figure-canvas');
+            return c.width > 800 && c.height > 500 &&
+                c.getContext('2d').getImageData(c.width / 2, c.height / 2, 1, 1).data[0] < 100;
+        })()"""))
+        self.click("#library-figure-actual")
+        self.click("#library-figure-plus")
+        self.assertEqual(self.values("#library-figure-zoom-label"), ["125%"])
+        self.click("#library-figure-invert")
+        self.assertTrue(self.js("getComputedStyle($('library-figure-canvas')).filter.includes('invert')"))
+        self.assertEqual(self.values("#library-figure-canvas", "getComputedStyle(n).mixBlendMode"), ["normal"])
+        self.assertEqual(self.js("$('library-reader-view').dataset.paperTheme"), "sepia")
+        self.model.invoke.return_value = r"回归 $R^2=0.58$，指标 $\text{CO}_2\text{–C}$ [第1页]"
+        self.click("#library-figure-web-toggle")
+        self.js("$('library-figure-question').value = '如何理解回归结果？'")
+        self.click("#library-figure-send")
+        self.wait("!$('library-figure-sync').disabled")
+        self.search.assert_not_called()
+        self.assertEqual(self.model.invoke.call_args.args[0][-1].content[1]["type"], "image_url")
+        self.click("#library-figure-sync")
+        self.wait("document.querySelector('#library-pdf-results .lib-figure-thumb')?.naturalWidth > 0")
+        self.assertTrue(self.js("$('library-figure-sync').disabled && !$('library-pdf-side').hidden"))
+        self.assertIn("如何理解回归结果？", self.js("$('library-pdf-results').textContent"))
+        for answer in ("#library-figure-messages .lib-answer", "#library-pdf-results .lib-answer"):
+            self.assertEqual(self.values(answer + " .md-math"), ["R2=0.58", "CO2–C"])
+            self.assertEqual(self.values(answer + " .md-math sup"), ["2"])
+            self.assertEqual(self.values(answer + " .md-math sub"), ["2"])
+            self.assertEqual(self.values(answer + " .lib-page-chip", "n.dataset.jumpPage"), ["1"])
+
+        self.click("#library-figure-close")
+        self.wait("!$('library-figure-dialog').open && $('library-figure-canvas').hidden")
+        self.choose_paper("white")
+        self.click("#library-pdf-crop-btn")
+        self.wait("$('library-pdf-body').classList.contains('is-crop-mode')")
+        stage = '.lib-pdf-stage[data-page="1"]'
+        start, end = self.reader_point(stage, .1, .15), self.reader_point(stage, .48, .35)
+        QTest.mousePress(target, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(target, end)
+        self.wait("document.querySelector('.lib-pdf-crop-box')?.clientWidth > 50")
+        QTest.mouseRelease(target, Qt.MouseButton.LeftButton, pos=end)
+        self.wait(ready)
+        self.assertTrue(self.js("""$('library-figure-title').textContent.includes('框选区域') &&
+            $('library-figure-caption').hidden && !document.querySelector('.lib-pdf-crop-box') &&
+            !$('library-pdf-body').classList.contains('is-crop-mode') &&
+            $('library-pdf-crop-btn').getAttribute('aria-pressed') === 'false'"""))
+        self.assertAlmostEqual(self.js("$('library-figure-canvas').width"), .38 * 612 * 4, delta=8)
+        self.click("#library-figure-close")
+
+    def test_reader_selection_sentinel_watermark_and_both_citation_paths(self):
+        self.start_window()
+        with open_library_store(self.window.bridge.root) as store:
+            path = store.library_dir / "references.pdf"
+            path.write_bytes(layout_pdf(references=True))
+            store.add_attachment(store.add_item("References")["id"], str(path), copy_file=False)
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-arrow")
+        self.click("#library-rows .lib-read")
+        self.assert_vector_page()
+        layer = '.lib-pdf-slot[data-page="1"] .textLayer'
+        runs = self.values(layer + " span")
+        self.assertLess(runs.index(HEADER), runs.index(SAMPLE))
+        self.assertNotIn("WATERMARK", "".join(runs))
+        self.js(f"""window.layer1 = document.querySelector({layer!r});
+            window.run = text => [...layer1.querySelectorAll('span')].find(n => n.textContent === text);
+            getSelection().setBaseAndExtent(run({SAMPLE!r}).firstChild, 0, run({SAMPLE!r}).firstChild, 2)""")
+        self.wait(f"run({SAMPLE!r}).nextSibling.matches('.endOfContent') && layer1.matches('.selecting')")
+        self.js(f"getSelection().extend(run({WEIGH!r}).firstChild, 4)")
+        self.wait(f"run({WEIGH!r}).nextSibling.matches('.endOfContent')")
+        self.assertEqual(self.js("getSelection().toString().replace(/\\s+/g, ' ')"), SAMPLE + " Each")
+        self.js("getSelection().removeAllRanges()")
+        self.wait("!layer1.matches('.selecting') && layer1.lastChild.matches('.endOfContent')")
+
+        self.js("document.querySelector('.lib-pdf-pane').scrollTop = 100")
+        for citation in ("[1]", "[2]"):
+            with self.subTest(citation=citation):
+                if citation == "[1]":
+                    self.click('.lib-pdf-link[data-target-page="2"]')
+                else:
+                    self.js("""(() => {
+                        const span = run('[2]'), box = span.getBoundingClientRect();
+                        span.dispatchEvent(new MouseEvent('click', {bubbles: true,
+                            clientX: box.left + box.width / 2, clientY: box.top + box.height / 2}));
+                    })()""")
+                self.wait("$('library-pdf-page').value === '2' && !$('library-pdf-jump-back').hidden")
+                self.click("#library-pdf-jump-back")
+                self.wait("""$('library-pdf-page').value === '1' && $('library-pdf-jump-back').hidden &&
+                    document.querySelector('.lib-pdf-pane').scrollTop === 100""")
+
     def test_reader_pdf_binary_failure_falls_back_to_page_image_and_selectable_lines(self):
         self.prepare_reader()
         with patch.object(self.window.library, "getPdfBinary", return_value='{"ok":false}') as binary:
@@ -2131,6 +4137,13 @@ class LibraryWebUITests(QtLibraryTest):
         page = self.success(self.window.library.getPdfPage(aid, 1, True))
         self.assertEqual(self.values('.lib-pdf-slot[data-page="1"] img.lib-pdf-page-img', "n.src"),
                          [page["image_data_url"]])
+        for theme in ("sepia", "green", "gray"):
+            self.choose_paper(theme)
+            self.assertEqual(set(self.values(".lib-pdf-page-img", "getComputedStyle(n).mixBlendMode")), {"multiply"})
+            self.assertEqual(set(self.values(".lib-pdf-page-img", "getComputedStyle(n).filter")), {"none"})
+        self.choose_paper("night")
+        self.assertEqual(set(self.values(".lib-pdf-page-img", "getComputedStyle(n).filter.includes('invert')")), {True})
+        self.choose_paper("white")
         self.assertIn(SAMPLE, self.values('.lib-pdf-slot[data-page="1"] .lib-pdf-line'))
         self.select_pdf_text("soil samples", fallback=True)
         self.click('#library-selection-popover .lib-swatch[data-color="yellow"]')
@@ -2277,18 +4290,58 @@ class LibraryWebUITests(QtLibraryTest):
         resolve.assert_not_called()
 
         self.click('#library-selection-popover [title="上下文翻译"]')
-        self.wait("""$('library-selection-popover').querySelector('.lib-answer > div')?.textContent === '土壤' &&
-                     $('library-pdf-results').querySelector('.lib-answer')?.textContent === '土壤'""")
+        self.wait("""$('library-selection-popover').querySelector('.lib-answer .lib-md > p')?.textContent === '土壤' &&
+                     $('library-pdf-results').querySelector('.lib-answer > p')?.textContent === '土壤'""")
         prompt = self.model.stream.call_args.args[0][-1].content
-        self.assertIn(f"<context>\n{HEADER} Methods {SAMPLE} {WEIGH}", prompt)
+        self.assertIn(PDFJS_CONTEXT_START, prompt)
         self.assertIn("</context>\n<selection>\nsoil samples\n</selection>", prompt)
         release.set()
-        self.wait("""$('library-selection-popover').querySelector('.lib-answer > div p')?.textContent === '土壤样品' &&
-                     $('library-pdf-results').querySelector('.lib-answer p')?.textContent === '土壤样品'""")
+        self.wait("""$('library-selection-popover').querySelector('.lib-answer .lib-md > p')?.textContent === '土壤样品' &&
+                     $('library-pdf-results').querySelector('.lib-answer > p')?.textContent === '土壤样品'""")
         self.model.stream.assert_called_once()
         self.model.invoke.assert_not_called()
         resolve.assert_not_called()
         self.assertEqual(self.js("window.getSelection().toString()"), "soil samples")
+
+    def assert_bilingual_geometry(self):
+        # Compare unscaled paper pixels, not screen coordinates in different panes.
+        page = '.lib-pdf-slot[data-page="1"]'
+        left = f".lib-pdf-pane:first-child {page} .lib-pdf-block"
+        right = f".lib-pdf-pane:last-child {page}"
+        original = dict(self.values(left, "[n.dataset.block, [n.offsetLeft, n.offsetTop, n.offsetWidth, n.offsetHeight]]"))
+        translated = self.values(right + " .lib-pdf-trans-block", """({
+            id: n.dataset.block, kind: n.dataset.kind, text: n.textContent,
+            box: [n.offsetLeft, n.offsetTop, n.offsetWidth, n.offsetHeight],
+            paper: [n.offsetParent.clientWidth, n.offsetParent.clientHeight],
+            overflow: n.scrollHeight - n.clientHeight, line: parseFloat(getComputedStyle(n).lineHeight),
+            align: getComputedStyle(n).textAlign, last: getComputedStyle(n).textAlignLast
+        })""")
+        self.assertTrue(translated)
+        for block in translated:
+            with self.subTest(block=block["id"], text=block["text"]):
+                ox, oy, ow, oh = original[block["id"]]
+                x, y, w, h = block["box"]
+                self.assertGreater(min(ow, oh), 0)
+                self.assertEqual(x, ox)
+                self.assertGreaterEqual(h, oh)
+                self.assertLessEqual(block["overflow"], 1)
+                align = "center" if block["kind"] == "figure_label" else "left"
+                self.assertEqual((block["align"], block["last"]), (align, align))
+                if block["kind"] != "heading":
+                    self.assertEqual((y, w), (oy, ow))
+                    self.assertLessEqual(h, min(oh * 1.12, oh + 14) + 1)
+                    continue
+                # Keep the original ink covered and allow only nearby whitespace
+                # for a single line and its padding. Offsets round to integers.
+                width, height = block["paper"]
+                line = block["line"]
+                self.assertTrue(0 <= y <= oy and oy - y <= line + 1)
+                self.assertTrue(oy + oh - 1 <= y + h <= height)
+                self.assertLessEqual(h, oh + 2 * line + 1)
+                self.assertTrue(ow <= w <= max(ow, (len(block["text"]) + 1) * line) + 1)
+                self.assertLessEqual(x + w, width)
+        # Include untranslated neighbors such as the running header.
+        self.assert_no_overlay_overlap(right + " [data-block]")
 
     def test_reader_bilingual_geometry_translated_overlay_and_cached_return(self):
         self.open_reader()
@@ -2308,15 +4361,7 @@ class LibraryWebUITests(QtLibraryTest):
         self.assertEqual(self.values(".lib-pdf-pane:last-child .lib-pdf-trans-block", "[n.dataset.kind, n.textContent]"),
                          [[kind, LAYOUT_ZH[kind]] for kind in
                           ("heading", "figure_label", "paragraph", "figure_caption", "table", "paragraph")])
-        self.assertTrue(self.js("""(() => {
-            const [left, right] = document.querySelectorAll('.lib-pdf-pane');
-            return [...right.querySelectorAll('.lib-pdf-trans-block')].every(block => {
-                const page = block.closest('.lib-pdf-slot').dataset.page;
-                const original = left.querySelector(`.lib-pdf-slot[data-page="${page}"] [data-block="${block.dataset.block}"]`);
-                return block.offsetWidth && block.offsetHeight &&
-                    ['offsetTop','offsetLeft','offsetWidth','offsetHeight'].every(k => block[k] === original[k]);
-            });
-        })()"""))
+        self.assert_bilingual_geometry()
         self.click('[data-pdf-mode="translated"]')
         self.wait("document.querySelectorAll('.lib-pdf-pane').length === 1")
         self.assert_vector_page()
@@ -2339,6 +4384,145 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait("document.querySelectorAll('.lib-pdf-trans-block').length === 6")
         self.model.invoke.assert_called_once()
 
+    def test_bilingual_preview_cross_gap_scroll_and_return_to_block(self):
+        self.open_reader()
+        self.enterContext(patch.dict(LAYOUT_ZH, paragraph=PAGE_ZH * 50))
+        self.model.invoke.side_effect = layout_reply
+        self.click('[data-pdf-mode="bilingual"]')
+        block = ".lib-pdf-trans-block[data-kind=paragraph]"
+        self.wait(f"document.querySelector({block!r})?.clientHeight > 0")
+        self.assert_vector_page(panes=2)
+        target = self.window.view.focusProxy()
+        origin = self.reader_point(block)
+        QTest.mouseMove(target, origin)
+        self.wait("!$('library-pdf-preview').hidden")
+        self.assertTrue(self.js("""(() => {
+            const p = $('library-pdf-preview'), css = getComputedStyle(p);
+            return !p.classList.contains('is-pinned') && css.pointerEvents === 'auto' &&
+                css.userSelect === 'text' && css.overscrollBehaviorY === 'contain' && p.scrollHeight > p.clientHeight;
+        })()"""))
+        preview = "#library-pdf-preview"
+        top = self.reader_point(preview, y=0)
+        bottom = self.reader_point(block, y=1)
+        self.assertIn(top.y() - bottom.y(), range(3, 6))
+        gap = QPoint(origin.x(), bottom.y() + 2)
+        center = self.reader_point(preview)
+        QTest.mouseMove(target, gap)
+        QTest.qWait(50)
+        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
+        QTest.mouseMove(target, center)
+        QTest.qWait(300)
+        self.assertTrue(self.js("""!$('library-pdf-preview').hidden &&
+            document.querySelectorAll('.lib-pdf-overlay-layer .is-linked').length === 2"""))
+        panes = self.values(".lib-pdf-pane", "n.scrollTop")
+        self.js("""window.previewWheelLeaks = 0;
+            document.addEventListener('wheel', () => ++window.previewWheelLeaks)""")
+
+        def wheel(delta):
+            # A DOM WheelEvent alone cannot trigger Chromium's default scrolling.
+            event = QWheelEvent(center, target.mapToGlobal(center), QPoint(), QPoint(0, delta),
+                                Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(target, event)
+
+        wheel(-120)
+        self.wait("$('library-pdf-preview').scrollTop > 0")
+        self.assertEqual(self.values(".lib-pdf-pane", "n.scrollTop"), panes)
+        wheel(120)
+        self.wait("$('library-pdf-preview').scrollTop === 0")
+        self.assertEqual(self.js("window.previewWheelLeaks"), 0)
+        self.assertEqual(self.values(".lib-pdf-pane", "n.scrollTop"), panes)
+        QTest.mouseMove(target, gap)
+        QTest.qWait(50)
+        QTest.mouseMove(target, origin)
+        QTest.qWait(300)
+        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
+        QTest.mouseMove(target, gap)
+        self.wait("$('library-pdf-preview').hidden && !document.querySelector('.lib-pdf-overlay-layer .is-linked')")
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=origin)
+        self.wait("$('library-pdf-preview').classList.contains('is-pinned')")
+        QTest.mouseMove(target, center)
+        QTest.mouseMove(target, gap)
+        QTest.qWait(300)
+        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
+        QTest.keyClick(target, Qt.Key.Key_Escape)
+        self.wait("$('library-pdf-preview').hidden && !$('library-pdf-preview').classList.contains('is-pinned')")
+
+    def test_reader_cached_compact_numbered_heading_expands_without_clipping(self):
+        self.prepare_reader()
+        # Seed both caches: the renderer reads alignment from the source layout
+        # and translated text by block ID from the stored translation.
+        self.enterContext(patch.object(pdf_layout, "_PAGE_CACHE", OrderedDict()))
+        page = pdf_layout.extract_pdf_page_layout(self.attachment["file_path"], 1, include_image=False)
+        heading, = [b for b in page["blocks"] if b["kind"] == "heading"]
+        below = next(b for b in page["blocks"] if b["text"].startswith(SAMPLE))
+        heading.update(text="3. Results", align="center", w=.033, h=.006, y=below["y"] - .016)
+        heading["line_rects"] = [{k: heading[k] for k in "xywh"}]
+        blocks = [dict(b, translation="3. 结果" if b is heading else LAYOUT_ZH[b["kind"]])
+                  for b in page["blocks"] if b["translatable"]]
+        with open_library_store(self.window.bridge.root) as store:
+            store.save_pdf_translation(
+                self.attachment["id"], 1, source_hash=page["source_hash"], source_text=page["raw_text"],
+                translated_text="\n".join(b["translation"] for b in blocks), blocks=blocks,
+            )
+        self.click("#library-rows .lib-attachment .lib-read")
+        self.wait("$('library-pdf-translate').textContent === '重翻本页'")
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelectorAll('.lib-pdf-trans-block').length === 6")
+        self.assert_vector_page(panes=2)
+        self.assert_bilingual_geometry()
+        selector = '.lib-pdf-trans-block[data-kind="heading"]'
+        self.assertEqual(self.values(selector), ["3. 结果"])
+        self.assertEqual(self.values(selector, """(() => {
+            const source = document.querySelector(`.lib-pdf-pane:first-child [data-page="1"] [data-block="${n.dataset.block}"]`);
+            const range = new Range();
+            range.selectNodeContents(n);
+            return n.offsetWidth > source.offsetWidth && n.offsetHeight > source.offsetHeight &&
+                n.scrollWidth <= n.clientWidth + 1 && range.getClientRects().length === 1;
+        })()"""), [True])
+        self.model.invoke.assert_not_called()
+
+    def test_bilingual_overlay_run_in_subscript_alignment_and_no_overlap(self):
+        self.open_reader(extra_paragraphs=2)
+        abstract = "摘要：多年冻土骤融加速了土壤碳释放。我们在十个地点采集土样，测定了不同培养条件下的 CO₂ 排放量。"
+
+        def reply(messages):
+            rows = json.loads(messages[-1].content)
+            return json.dumps({"blocks": [
+                {"id": row["id"],
+                 "translation": abstract if row["text"].startswith(SAMPLE) else LAYOUT_ZH[row["kind"]]}
+                for row in rows
+            ]})
+
+        self.model.invoke.side_effect = reply
+        self.click('[data-pdf-mode="bilingual"]')
+        selector = '.lib-pdf-pane:last-child .lib-pdf-slot[data-page="1"] .lib-pdf-trans-block'
+        self.wait(f"document.querySelectorAll({selector!r}).length === 8 && !$('library-pdf-translate').disabled")
+        paragraphs = selector + '[data-kind="paragraph"]'
+        alignments = self.values(paragraphs, "getComputedStyle(n).textAlign")
+        self.assertEqual(len(alignments), 4)
+        for align in alignments:
+            self.assertIn(align, ("left", "justify"))
+        self.assertEqual(self.values(paragraphs + " strong.lib-pdf-runin"), ["摘要："])
+        self.assertEqual(self.values(paragraphs + " sub", "[n.previousSibling.textContent.slice(-2), n.textContent]"),
+                         [["CO", "2"]])
+        self.assertIn(abstract.replace("₂", "2"), self.values(paragraphs))
+        self.assertEqual(self.values(paragraphs, "n.scrollHeight <= n.clientHeight + 2"), [True] * 4)
+
+        self.assert_no_overlay_overlap(selector)
+
+    def assert_no_overlay_overlap(self, selector):
+        # Parallel columns can share a y range. Compare every pair sharing horizontal space.
+        boxes = self.values(selector, """(() => {
+            const {left, right, top, bottom} = n.getBoundingClientRect();
+            return [n.dataset.block, left, right, top, bottom];
+        })()""")
+        for i, (block, left, right, top, bottom) in enumerate(boxes):
+            self.assertLess(left, right, block)
+            self.assertLess(top, bottom, block)
+            for other, x1, x2, y1, y2 in boxes[:i]:
+                if max(left, x1) < min(right, x2):
+                    self.assertLessEqual(min(bottom, y2), max(top, y1), (block, other))
+
     def test_reader_selection_context_figures_and_qa_evidence(self):
         self.open_reader()
         self.model.invoke.side_effect = ["土壤样品", "土壤样品指采集的土壤。", FIGURE_ZH, "排放下降 23% [第2页]"]
@@ -2347,7 +4531,7 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait("!$('library-pdf-side').hidden && $('library-pdf-results').textContent.includes('已结合上下文') && "
                   "$('library-pdf-results').textContent.includes('土壤样品')")
         prompt = self.model.invoke.call_args.args[0][-1].content
-        self.assertIn(f"<context>\n{HEADER} Methods {SAMPLE} {WEIGH}", prompt)
+        self.assertIn(PDFJS_CONTEXT_START, prompt)
         self.assertIn("<selection>\nsoil samples\n</selection>", prompt)
         self.click('#library-selection-popover [title="语境解释"]')
         self.wait("$('library-pdf-results').textContent.includes('土壤样品指采集的土壤')")
@@ -2369,7 +4553,8 @@ class LibraryWebUITests(QtLibraryTest):
         self.js("$('library-qa-question').value = '甲烷排放变化？'")
         self.click("#library-qa-submit")
         self.wait("document.querySelector('#library-qa-messages .lib-evidence .lib-type')")
-        self.assertEqual(self.values("#library-qa-messages .lib-answer p"), ["排放下降 23% [第2页]"])
+        self.assertEqual(self.values("#library-qa-messages .lib-answer p"), ["排放下降 23% 第2页"])
+        self.assertEqual(self.values("#library-qa-messages .lib-answer button.lib-page-chip"), ["第2页"])
         self.assertEqual(self.values("#library-qa-messages .lib-evidence .lib-type"), ["soil.pdf · 第 1, 2 页"])
         self.assertEqual(self.model.invoke.call_count, 4)
 
@@ -2400,6 +4585,33 @@ class LibraryWebUITests(QtLibraryTest):
             self.wait(f"$('library-selection-popover').hidden && document.querySelector('.lib-pdf-mark[data-color={color}]')")
         self.assertCountEqual(self.values(".lib-pdf-mark", "n.dataset.color"), quotes.keys())
         self.assertEqual(len(set(self.values(".lib-pdf-mark", "getComputedStyle(n).backgroundColor"))), 5)
+        # Inspect composited pixels, not the unblended white PDF.js backing buffer.
+        blank = self.reader_point(".lib-pdf-canvas", .45, .05)
+        rects = self.values(".lib-pdf-mark", """(() => {
+            const r = n.getBoundingClientRect();
+            return [n.dataset.color, r.left + 4, r.right - 4, r.top + r.height / 2];
+        })()""")
+        for theme, paper in (("sepia", "#f6eedc"), ("green", "#e6f0e4"), ("gray", "#e9edf2")):
+            self.choose_paper(theme)
+            self.assertEqual(self.values(".lib-pdf-mark", "getComputedStyle(n).mixBlendMode"), ["multiply"] * 5)
+            deadline = time.monotonic() + 5
+            while True:
+                QTest.qWait(50)
+                image = self.window.view.grab().toImage()
+                scale = image.devicePixelRatio()
+                bg = image.pixelColor(blank * scale)
+                if bg.name() == paper or time.monotonic() >= deadline:
+                    break
+            self.assertEqual(bg.name(), paper)
+            colors = set()
+            for color, left, right, y in rects:
+                # The brightest pixel between glyphs gives the unobscured highlighter color.
+                rgb = max(image.pixelColor(x, round(y * scale)).getRgb()[:3]
+                          for x in range(round(left * scale), round(right * scale)))
+                self.assertGreater(max(b - c for b, c in zip(bg.getRgb(), rgb)), 50, (theme, color, rgb))
+                colors.add(rgb)
+            self.assertEqual(len(colors), 5)
+        self.choose_paper("white")
         aid = self.attachment["id"]
         marks = self.success(self.window.library.listPdfAnnotations(aid, 1))["annotations"]
         self.assertEqual({m["color"]: m["quote_text"] for m in marks}, quotes)
@@ -2478,6 +4690,75 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait(library)
         self.window.bridge.switchMode("code")
         self.wait("document.body.dataset.appMode === 'code' && $('writing-sidebar-switch').hidden && " + projects)
+
+    def test_endnote_sync_dialog_batch_actions_and_add_push_are_offline(self):
+        self.start_window()
+        launcher = Mock(return_value=True)
+        self.window.library._endnote_launcher = launcher
+        with open_library_store(self.window.bridge.root) as store:
+            source = store.upsert_source(
+                "endnote_local", "EndNote 离线库", str(self.root / "Offline.enl"),
+            )
+            source_id = source["id"]
+            local_group = store.create_collection("本地分组")
+            add_item = store.add_item(
+                "新增条目", authors=["Ada Lovelace"], source_id=source_id, external_key="add",
+            )
+            move_item = store.add_item(
+                "改分组条目", source_id=source_id, external_key="move",
+            )
+            trash_item = store.add_item(
+                "删除条目", source_id=source_id, external_key="trash",
+            )
+            store.record_endnote_add(add_item["id"])
+            store.set_item_collections(move_item["id"], [local_group["id"]])
+            store.trash_item(trash_item["id"])
+
+        self.click("#writing-library-toggle")
+        self.wait("document.querySelector('.lib-endnote-pending-btn')")
+        self.assertEqual(self.values(".lib-endnote-pending-btn", "n.textContent"), ["待同步到 EndNote (3)"])
+        self.click(".lib-endnote-pending-btn")
+        self.wait("$('library-endnote-sync-dialog').open")
+        self.wait("document.querySelectorAll('#library-endnote-queue-list .lib-endnote-entry').length === 3")
+        self.assertEqual(self.values("#library-endnote-queue-list .lib-endnote-entry h3"),
+                         ["删除条目", "改分组条目", "新增条目"])
+        self.assertEqual(self.values("#library-endnote-queue-list .lib-endnote-badge"),
+                         ["删除", "改分组", "新增"])
+
+        self.click("#library-endnote-push-all")
+        self.wait("document.querySelectorAll('#library-endnote-queue-list .lib-endnote-entry').length === 2")
+        self.assertEqual(launcher.call_count, 1)
+        self.assertTrue(Path(launcher.call_args.args[1]).is_file())
+
+        self.js("""window.copiedEndnoteGuide = "";
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true, value: {writeText: async value => { window.copiedEndnoteGuide = value; }}
+            });""")
+        self.click("#library-endnote-export-guide")
+        self.wait("window.copiedEndnoteGuide.includes('改分组条目')")
+        self.click("#library-endnote-queue-list .lib-endnote-entry .lib-danger")
+        self.wait("document.querySelectorAll('#library-endnote-queue-list .lib-endnote-entry').length === 1")
+
+        self.click("#library-endnote-sync-dialog [data-lib-close]")
+        self.wait("!$('library-endnote-sync-dialog').open")
+        self.click("#library-select-all")
+        self.wait("!$('library-selection-bar').hidden")
+        self.assertTrue(self.js("!$('library-selection-move').hidden"))
+        self.assertTrue(self.js("!$('library-selection-push-endnote').hidden"))
+        self.click("#library-selection-move")
+        self.wait("$('library-collection-dialog').open")
+        self.assertTrue(self.js("Boolean(document.querySelector('#library-collection-choices input'))"))
+        self.click("#library-collection-dialog [data-lib-close]")
+        self.click("#library-selection-push-endnote")
+        self.wait("!$('library-selection-push-endnote').disabled")
+        self.assertGreaterEqual(launcher.call_count, 2)
+
+        self.click("#writing-library-add")
+        self.wait("!$('library-add-push-endnote-wrap').hidden")
+        self.click("#library-add-push-endnote")
+        self.assertTrue(self.js("$('library-add-push-endnote').checked"))
+        self.click("#library-add-dialog [data-lib-close]")
+        self.assertEqual(self.js("JSON.stringify(window.cspViolations)"), "[]")
 
     def test_webchannel_zotero_rows_and_attachments(self):
         self.start_window()

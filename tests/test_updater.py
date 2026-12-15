@@ -449,8 +449,7 @@ def test_resolve_manifest_falls_back_to_cn_github_mirror_and_never_mirrors_custo
     monkeypatch.setattr(updater, "_fetch_json", fake_fetch_json)
     manifest = updater.resolve_update_manifest()
     assert manifest["version"] == "0.1.4"
-    assert seen[0] == updater.DEFAULT_MANIFEST_URL
-    assert seen[1].startswith(updater.GITHUB_MIRRORS[0])
+    assert any(url.startswith(mirror) for url in seen for mirror in updater.GITHUB_MIRRORS)
 
     # Custom feed must NEVER be forwarded to third-party mirrors.
     custom_seen = []
@@ -497,11 +496,11 @@ def test_download_falls_back_on_network_or_bad_mirror_hash_and_reuses_valid_cach
 
     def fake_urlopen(request, timeout=15):
         url = request.full_url
-        calls.append(url)
+        calls.append((url, request.get_header("Range")))
         if url == official_url:
             raise OSError("connection reset")
         if url.startswith(updater.GITHUB_MIRRORS[0]):
-            # First mirror returns corrupted/HTML page -> SHA-256 mismatch -> must try second mirror!
+            # First mirror returns corrupted/HTML page -> SHA-256 mismatch -> must try next mirror!
             return _FakeResp(b"<html>bad mirror page</html>", url)
         return _FakeResp(good_bytes, url)
 
@@ -509,13 +508,185 @@ def test_download_falls_back_on_network_or_bad_mirror_hash_and_reuses_valid_cach
     downloaded = updater._download(official_url, target, timeout=15, stage="downloading", progress=None, sha256=good_hash)
     assert downloaded == target
     assert target.read_bytes() == good_bytes
-    assert len(calls) == 3
+    download_calls = [url for url, rng in calls if rng is None]
+    assert any(not url.startswith(updater.GITHUB_MIRRORS[0]) and url != official_url for url in download_calls)
 
     # Second call with matching cached file skips network completely.
     calls.clear()
     reused = updater._download(official_url, target, timeout=15, stage="downloading", progress=None, sha256=good_hash)
     assert reused == target
     assert calls == []
+
+
+def test_resolve_manifest_races_mirrors_without_waiting_for_slow_github(monkeypatch):
+    import time
+
+    def fake_fetch_json(url, *, timeout=15):
+        if url == updater.DEFAULT_MANIFEST_URL:
+            time.sleep(1.5)
+            raise updater.UpdateError("无法连接更新服务器，请检查网络后重试。")
+        return {
+            "version": "0.3.7",
+            "wheel": {
+                "filename": "fireflyccw-0.3.7-py3-none-any.whl",
+                "url": "https://github.com/whereareme/FireFlyCCW/releases/download/v0.3.7/fireflyccw-0.3.7-py3-none-any.whl",
+                "sha256": "b" * 64,
+            },
+        }
+
+    monkeypatch.setattr(updater, "_fetch_json", fake_fetch_json)
+    started = time.monotonic()
+    manifest = updater.resolve_update_manifest()
+    elapsed = time.monotonic() - started
+    assert manifest["version"] == "0.3.7"
+    assert elapsed < 0.8
+
+
+def test_download_chunked_range_and_speed_progress(monkeypatch, tmp_path):
+    payload = (b"FireFlyCCW-0.3.7-wheel-data-" * 100_000)[: 2_500_000]
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    target = tmp_path / "fireflyccw-0.3.7-py3-none-any.whl"
+    official_url = "https://github.com/whereareme/FireFlyCCW/releases/download/v0.3.7/fireflyccw-0.3.7-py3-none-any.whl"
+    range_headers = []
+    progress_events = []
+
+    class _RangeResp:
+        def __init__(self, data: bytes, start: int, end: int, total: int, final_url: str, *, html: bool = False):
+            self._buf = data
+            self._pos = 0
+            self._url = final_url
+            self.status = 200 if html else 206
+            self.headers = (
+                {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(data))}
+                if html
+                else {
+                    "Content-Type": "application/octet-stream",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(data)),
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                }
+            )
+
+        def geturl(self):
+            return self._url
+
+        def read(self, n=-1):
+            if self._pos >= len(self._buf):
+                return b""
+            chunk = self._buf[self._pos : self._pos + n] if n > 0 else self._buf[self._pos :]
+            self._pos += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(request, timeout=15):
+        url = request.full_url
+        if url == official_url:
+            raise OSError("direct github blocked")
+        if url.startswith(updater.GITHUB_MIRRORS[0]):
+            return _RangeResp(b"<html>proxy error</html>", 0, 0, 24, url, html=True)
+        rng = request.get_header("Range") or ""
+        range_headers.append(rng)
+        assert rng.startswith("bytes=")
+        start_s, end_s = rng[6:].split("-", 1)
+        start = int(start_s)
+        end = int(end_s) if end_s else len(payload) - 1
+        return _RangeResp(payload[start : end + 1], start, end, len(payload), url)
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(updater, "_PROGRESS_INTERVAL_SECONDS", 0.0)
+    downloaded = updater._download(
+        official_url,
+        target,
+        timeout=15,
+        stage="downloading",
+        progress=lambda st, pct, msg: progress_events.append((st, pct, msg)),
+        sha256=expected_hash,
+    )
+    assert downloaded == target
+    assert target.read_bytes() == payload
+    chunk_ranges = [hdr for hdr in range_headers if hdr != "bytes=0-0"]
+    assert len(chunk_ranges) >= 2
+    assert any("MB" in msg and ("/s" in msg or "测速中" in msg) for _, _, msg in progress_events)
+
+
+def test_download_switches_mirror_on_low_speed_and_resumes_partial(monkeypatch, tmp_path):
+    payload = b"0123456789abcdef" * 4096  # 64 KB
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    target = tmp_path / "fireflyccw-0.3.7-py3-none-any.whl"
+    official_url = "https://github.com/whereareme/FireFlyCCW/releases/download/v0.3.7/fireflyccw-0.3.7-py3-none-any.whl"
+    seen_ranges = []
+
+    class _PartialResp:
+        def __init__(self, data: bytes, status: int, headers: dict, url: str, *, fail_after_first: bool = False):
+            self._data = data
+            self._pos = 0
+            self.status = status
+            self.headers = headers
+            self._url = url
+            self._fail_after_first = fail_after_first
+
+        def geturl(self):
+            return self._url
+
+        def read(self, n=-1):
+            if self._pos >= len(self._data):
+                return b""
+            if self._fail_after_first and self._pos > 0:
+                raise OSError("slow mirror dropped connection")
+            step = 16384 if self._fail_after_first else (n if n > 0 else len(self._data))
+            chunk = self._data[self._pos : self._pos + step]
+            self._pos += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(
+        updater,
+        "_order_candidates",
+        lambda candidates, **_kw: [
+            {"url": candidates[0], "ttfb": 0.1, "total": len(payload), "supports_range": True},
+            {"url": candidates[1], "ttfb": 0.2, "total": len(payload), "supports_range": True},
+        ],
+    )
+
+    def fake_urlopen(request, timeout=15):
+        rng = request.get_header("Range")
+        seen_ranges.append((request.full_url, rng))
+        if request.full_url == official_url:
+            return _PartialResp(
+                payload,
+                200,
+                {"Content-Length": str(len(payload)), "Accept-Ranges": "bytes"},
+                request.full_url,
+                fail_after_first=True,
+            )
+        assert rng == "bytes=16384-"
+        rest = payload[16384:]
+        return _PartialResp(
+            rest,
+            206,
+            {
+                "Content-Length": str(len(rest)),
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes 16384-{len(payload) - 1}/{len(payload)}",
+            },
+            request.full_url,
+        )
+
+    monkeypatch.setattr(updater.urllib.request, "urlopen", fake_urlopen)
+    downloaded = updater._download(official_url, target, timeout=15, stage="downloading", progress=None, sha256=expected_hash)
+    assert downloaded == target
+    assert target.read_bytes() == payload
+    assert seen_ranges[1][1] == "bytes=16384-"
 
 
 def test_hot_update_skips_unchanged_requirements_download_and_uses_offline_uv_flags(monkeypatch, tmp_path):

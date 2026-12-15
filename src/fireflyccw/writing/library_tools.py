@@ -9,18 +9,28 @@ from langchain_core.tools import tool
 
 from .fulltext import FULLTEXT_GUARD, FulltextError, extract_pdf_pages, slice_pages
 from .library_store import open_library_store
+from .literature import _doi_url, _enrich_metrics, _metrics_text
 
 logger = logging.getLogger(__name__)
 
 _SUMMARY_FIELDS = (
     "id", "title", "title_zh", "first_author", "corresponding_author", "authors",
-    "journal", "year", "doi", "impact_factor", "jcr_quartile", "cas_partition",
+    "journal", "year", "doi", "doi_url", "impact_factor", "jcr_quartile", "cas_partition",
 )
 
 
+def _library_item(item):
+    item = _enrich_metrics(item)
+    if doi_url := _doi_url(item.get("doi")):
+        return {**item, "doi_url": doi_url}
+    return item
+
+
 def _summary(item):
+    item = _library_item(item)
     return {
-        **{field: item[field] for field in _SUMMARY_FIELDS},
+        **{field: item[field] for field in _SUMMARY_FIELDS if field in item},
+        "journal_metrics": _metrics_text(item),
         "attachments": [
             {"filename": entry["filename"], "file_path": entry["file_path"]}
             for entry in item["attachments"]
@@ -46,7 +56,7 @@ def library_tools(data_root: Path, project_id: str = "", *, on_change=None) -> l
     def search_literature_library(
         query: str = "", journal: str = "", quartile: str = "", limit: int = 10,
     ) -> dict:
-        """检索跨项目共享的本地文献库，含手动添加和 Zotero、EndNote 同步的文献。可按期刊和分区筛选。"""
+        """检索跨项目共享的本地文献库，含手动添加和 Zotero、EndNote 同步的文献。可按期刊和分区筛选。列出文献时请附上已有的期刊指标和 DOI 链接。"""
         return run(lambda store: {"items": [
             _summary(item) for item in store.search_items(
                 query, journal=journal, quartile=quartile, limit=limit,
@@ -60,7 +70,8 @@ def library_tools(data_root: Path, project_id: str = "", *, on_change=None) -> l
             item = store.get_item(item_id)
             if item is None:
                 raise ValueError("文献不存在。")
-            return {"item": item}
+            item = _library_item(item)
+            return {"item": item, "journal_metrics": _metrics_text(item)}
 
         return run(get)
 

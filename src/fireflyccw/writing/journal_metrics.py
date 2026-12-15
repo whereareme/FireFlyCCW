@@ -1,4 +1,4 @@
-"""Offline journal reference data, Zotero annotations and optional OpenAlex lookup."""
+"""Offline journal reference data, Zotero annotations and optional online lookups."""
 
 from __future__ import annotations
 
@@ -8,8 +8,12 @@ import math
 import re
 import unicodedata
 from http.client import HTTPException
-from urllib.parse import urlencode
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import quote, quote_plus, urlencode
 from urllib.request import urlopen
+
+from .literature_settings import LiteratureSettings, validate_key
 
 
 _SCRIPTS = {
@@ -398,8 +402,8 @@ _register("工程技术1区 Top", [("Metabolic Engineering", "6.8", "Metab Eng")
 
 
 _CAS = re.compile(
-    r"(?:中科院(?P<category>[^0-9\n;|]{0,40})(?P<zone>[1-4])\s*区|(?<!\w)CAS[ :=]*Q[ \t]*(?P<q>[1-4])\b)"
-    r"(?:[ \t]*(?P<top>Top)\b)?", re.I,
+    r"(?:(?P<label>中科院|新锐)(?P<category>[^0-9\n;|]{0,40})(?P<zone>[1-4])\s*区"
+    r"|(?<!\w)CAS[ :=]*Q[ \t]*(?P<q>[1-4])\b)(?:[ \t]*\(?[ \t]*(?P<top>Top)\b\)?)?", re.I,
 )
 _CORRESPONDING = re.compile(r"[*＊]|[(（]?\s*(?:corresponding(?: author)?|通讯(?:作者)?)\s*[)）]?", re.I)
 
@@ -423,13 +427,121 @@ def parse_metrics_from_text(extra: str = "", tags: list[str] | None = None) -> d
     if cas:
         category = re.sub(r"\s+", " ", (cas["category"] or "").strip(" :=\t"))
         zone = cas["zone"] or cas["q"]
-        result["cas_partition"] = f"中科院 {category}{zone}区" + (" Top" if cas["top"] else "")
+        label = cas["label"] or "中科院"
+        result["cas_partition"] = f"{label} {category}{zone}区" + (" Top" if cas["top"] else "")
     # A CAS Q1 label does not imply a JCR quartile.
     text = _CAS.sub(" ", text)
-    quartile = re.search(r"(?<![a-z0-9])(?:(SSCI|SCI|JCR)[ :=-]*)?Q[ \t]*([1-4])\b", text, re.I)
+    quartile = re.search(r"(?<![a-z0-9])(?:(SSCI|ESCI|AHCI|SCIE?|JCR)[ :=-]*)?Q[ \t]*([1-4])\b", text, re.I)
     if quartile:
-        result["jcr_quartile"] = f"{(quartile[1] or 'SCI').upper()} Q{quartile[2]}"
+        prefix = (quartile[1] or "SCI").upper().replace("SCIE", "SCI")
+        result["jcr_quartile"] = f"{prefix} Q{quartile[2]}"
     return result
+
+
+class EasyScholarError(ValueError):
+    """Only fixed messages may cross the boundary of the key-bearing request."""
+
+
+def _easyscholar_error(code, message=""):
+    if code == 429 or re.search(r"额度|次数|上限|频繁|限流|quota|limit", message, re.I):
+        return EasyScholarError("EasyScholar 查询额度不足或请求过于频繁，请稍后重试。")
+    if code in (401, 403) or re.search(r"密钥|密匙|认证|授权|key|token", message, re.I):
+        return EasyScholarError("EasyScholar 密钥无效或未获授权，请检查 SecretKey。")
+    return EasyScholarError("EasyScholar 接口返回错误，请检查密钥和服务状态后重试。")
+
+
+def _rank_fields(official, secret_key):
+    fields = {}
+    secrets = (secret_key, quote(secret_key, safe=""), quote_plus(secret_key))
+    for group in ("all", "select"):
+        entries = official.get(group)
+        if isinstance(entries, dict):
+            entries = ({"code": code, "rank": value} for code, value in entries.items())
+        elif not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            code = re.sub(r"[\s_&-]", "", str(entry.get("code") or "").casefold())
+            name = str(entry.get("name") or "").casefold()
+            value = entry.get("rank", entry.get("value"))
+            if not isinstance(value, (str, int, float)) or value is False:
+                continue
+            value = str(value).strip()
+            if not value or any(secret in value for secret in secrets):
+                continue
+            if code in ("if", "jif", "impactfactor", "if5") or re.search(r"影响因子|impact\s*factor|\bj?if\b", name):
+                five_year = code.endswith("5") or re.search(r"(?:5|五)\s*(?:年|[- ]?year)", name)
+                code = "sciif5" if five_year else "sciif"
+            elif "中科院" in name and code not in ("sciup", "sciuptop", "scibase"):
+                code = "cas"
+            elif "新锐" in name and "top" not in code:
+                code = "xr"
+            elif code not in ("sci", "scie", "ssci", "ahci", "esci", "jcr"):
+                index = re.search(r"ssci|ahci|esci|scie?|jcr", name.replace("&", ""))
+                if index:
+                    code = index[0]
+            if code:
+                fields.setdefault(code, []).append(unicodedata.normalize("NFKC", value))
+    return fields
+
+
+def _rank_values(fields, codes):
+    for code in codes:
+        for value in fields.get(code, ()):
+            yield code, value
+
+
+def _rank_partition(fields, label, codes, top_codes):
+    for _, text in _rank_values(fields, codes):
+        zone = re.search(r"(?<!\d)([1-4])\s*区", text)
+        if not zone:
+            continue
+        category = re.sub(r"中科院|新锐(?:学术)?|分区|大类|升级版|基础版|20\d\d年?|Top|CAS", "",
+                          text[:zone.start()], flags=re.I).strip(" :()[]-")
+        top = "top" in text.casefold() or any(fields.get(k) for k in top_codes)
+        return f"{label} {category}{zone[1]}区" + (" Top" if top else "")
+    return ""
+
+
+def query_easyscholar(journal: str, secret_key: str, *, timeout: int = 10, opener=None) -> dict:
+    secret_key = validate_key(secret_key)
+    if not secret_key:
+        raise EasyScholarError("请先填写 EasyScholar SecretKey。")
+    try:
+        params = urlencode({"secretKey": secret_key, "publicationName": journal.strip()})
+        url = "https://www.easyscholar.cc/open/getPublicationRank?" + params
+        with (opener or urlopen)(url, timeout=timeout) as response:
+            payload = json.load(response)
+    except HTTPError as error:
+        raise _easyscholar_error(error.code) from None
+    except TimeoutError:
+        raise EasyScholarError("EasyScholar 连接超时，请稍后重试。") from None
+    except (ValueError, TypeError):
+        raise EasyScholarError("EasyScholar 返回的数据格式无效。") from None
+    except Exception:
+        raise EasyScholarError("无法连接 EasyScholar，请检查网络后重试。") from None
+    if not isinstance(payload, dict):
+        raise EasyScholarError("EasyScholar 返回的数据格式无效。")
+    if payload.get("code") != 200:
+        raise _easyscholar_error(payload.get("code"), str(payload.get("msg") or payload.get("message") or ""))
+    data = payload.get("data")
+    official = data.get("officialRank") if isinstance(data, dict) else None
+    fields = _rank_fields(official, secret_key) if isinstance(official, dict) else {}
+    factor = quartile = ""
+    for _, value in _rank_values(fields, ("sciif", "sciif5")):
+        if match := re.search(r"\d+(?:\.\d+)?", value):
+            factor = match[0]
+            break
+    for code, value in _rank_values(fields, ("sci", "scie", "ssci", "ahci", "esci", "jcr")):
+        if match := re.search(r"(?:(SSCI|AHCI|ESCI|SCIE?)\s*)?Q\s*([1-4])(?!\d)", value, re.I):
+            index = (match[1] or code).upper()
+            quartile = f"{'SCI' if index in ('SCIE', 'JCR') else index} Q{match[2]}"
+            break
+    cas = _rank_partition(fields, "中科院", ("sciup", "scibase", "cas"), ("sciuptop", "castop"))
+    xr = _rank_partition(fields, "新锐", ("xr", "xinrui", "xinruixueshu"), ("xrtop", "xinruitop", "xinruixueshutop"))
+    return {"impact_factor": factor, "jcr_quartile": quartile, "cas_2025": cas, "xr_2026": xr,
+            "cas_partition": cas or xr, "source": "easyscholar"}
 
 
 def _openalex_factor(journal: str, issn: str, timeout: int) -> str:
@@ -457,8 +569,17 @@ def _openalex_factor(journal: str, issn: str, timeout: int) -> str:
 
 def lookup_journal_metrics(journal: str, *, issn: str = "", extra: str = "", tags: list[str] | None = None,
                            allow_online: bool = False, custom_overrides: dict | None = None,
-                           timeout: int = 8) -> dict:
+                           timeout: int = 8, data_root: Path | None = None,
+                           partition_scheme: str | None = None, prefer_local_db: bool = False,
+                           easyscholar_key: str = "", allow_easyscholar: bool = False,
+                           easyscholar_opener=None) -> dict:
     """Fill fields independently. Source identifies the IF provider, or the first available label."""
+    from .journal_metrics_db import (
+        cache_online_journal, default_data_root, get_partition_scheme, has_xr_partitions, lookup_local_journal,
+    )
+
+    local = lookup_local_journal(journal, issn=issn, scheme=partition_scheme, data_root=data_root,
+                                 refresh_openalex=allow_online and not (allow_easyscholar or easyscholar_key)) or {}
     key = normalize_journal_name(journal)
     title = _NAMES.get(key, key)
     custom = {}
@@ -467,22 +588,54 @@ def lookup_journal_metrics(journal: str, *, issn: str = "", extra: str = "", tag
         if _NAMES.get(normalized, normalized) == title or (issn and name == issn):
             custom = values
             break
+    builtin = BUILTIN_JOURNALS.get(title, {})
+    zotero = parse_metrics_from_text(extra, tags) if extra or tags else {}
+    if not local.get("cas_partition") and (builtin or zotero) and has_xr_partitions(data_root, partition_scheme):
+        builtin = {**builtin, "cas_partition": ""}
+        if prefer_local_db and zotero.get("cas_partition", "").startswith("中科院"):
+            zotero["cas_partition"] = ""
+    sources = [("custom", custom), ("local_db", local), ("builtin", builtin)]
+    sources.insert(len(sources) if prefer_local_db else 0, ("zotero", zotero))
     result = dict.fromkeys((*METRIC_FIELDS, "source"), "")
-    for source, values in (
-        ("zotero", parse_metrics_from_text(extra, tags)),
-        ("custom", custom),
-        ("builtin", BUILTIN_JOURNALS.get(title, {})),
-    ):
+
+    def fill(source, values):
         for field in METRIC_FIELDS:
             value = str(values.get(field) or "").strip()
             if value and not result[field]:
                 result[field] = value
                 if not result["source"] or field == "impact_factor":
                     result["source"] = source
+
+    def cache(source, **metrics):
+        try:
+            cache_online_journal(journal, issn=issn, source=source, data_root=data_root, **metrics)
+        except Exception:
+            pass  # A read-only or busy cache must not discard a successful lookup.
+
+    for source, values in sources:
+        fill(source, values)
+    if (allow_easyscholar or allow_online) and key and not all(result[k] for k in METRIC_FIELDS):
+        try:
+            secret = validate_key(easyscholar_key)
+            if not secret and allow_easyscholar:
+                path = Path(data_root or default_data_root()) / "literature-settings.json"
+                config = LiteratureSettings(path=path).effective_config()["easyscholar"]
+                if config["auto_lookup"]:
+                    secret = config["secret_key"]
+            if secret:
+                online = query_easyscholar(journal, secret, timeout=timeout, opener=easyscholar_opener)
+                scheme = partition_scheme or local.get("partition_scheme") or get_partition_scheme(data_root)
+                fill("easyscholar", {**online, "cas_partition": online[scheme]})
+                fields = ("impact_factor", "jcr_quartile", "cas_2025", "xr_2026")
+                if any(online[k] for k in fields):
+                    cache("easyscholar", **{k: online[k] for k in fields})
+        except Exception:
+            pass  # Optional enrichment must not interrupt search or citation verification.
     if allow_online and not result["impact_factor"]:
         factor = _openalex_factor(journal, issn, timeout)
         if factor:
             result.update(impact_factor=factor, source="openalex")
+            cache("openalex", impact_factor=factor)
     return result
 
 

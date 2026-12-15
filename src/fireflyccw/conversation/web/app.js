@@ -1,10 +1,10 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const FIREFLY_THEME_META = {
-  classic: {title: "筑梦萤火", tag: "经典常服", desc: "匹诺康尼星夜与青金萤火微光", avatar: "assets/firefly_avatar.png", banner: "assets/themes/classic_card.png", brandSubtitle: "筑梦萤火", idleMessage: "微光常在", atmosphere: "「会找到的，属于我的梦…」", defaultBg: {dark: "#0b0f17", light: "#f9f7f2"}, defaultPalette: {dark: {accent: "#5ce5c2", code: "#f0b27a"}, light: {accent: "#148468", code: "#b84a27"}}, stickerCategory: "stickers"},
-  spring: {title: "春日手信", tag: "学院制服", desc: "樱风明信片、薄荷丝带与学院格纹", avatar: "assets/themes/spring_avatar.png", banner: "assets/themes/spring_card.png", brandSubtitle: "春日手信", idleMessage: "樱风寄信", atmosphere: "「把春天的风，折进这封寄给你的信里。」", defaultBg: {dark: "#12151b", light: "#f6faf4"}, defaultPalette: {dark: {accent: "#f2a2bc", code: "#7ce4ca"}, light: {accent: "#c8557c", code: "#1b8a6f"}}, stickerCategory: "stickers_jk"},
-  afterflare: {title: "流萤·末光", tag: "星砂虹翼", desc: "虹彩蝶翼、时光沙漏与极光星穹", avatar: "assets/themes/afterflare_avatar.png", banner: "assets/themes/afterflare_card.png", brandSubtitle: "流萤·末光", idleMessage: "星砂长明", atmosphere: "「纵使时光流尽，这一刻的微光也会为你停留。」", defaultBg: {dark: "#080d1a", light: "#f2f7fc"}, defaultPalette: {dark: {accent: "#6ee7f8", code: "#f6d27a"}, light: {accent: "#1977b8", code: "#b57d1f"}}, stickerCategory: "stickers_moguang"},
-  sam: {title: "萨姆", tag: "焦土铁骑", desc: "格拉默白钛装甲、焦土翠焰与战术 HUD", avatar: "assets/themes/sam_avatar.png", banner: "assets/themes/sam_card.png", brandSubtitle: "焦土铁骑", idleMessage: "铁骑待命", atmosphere: "「执行焦土作战——我将，点燃星海。」", defaultBg: {dark: "#090b0f", light: "#f1f4f8"}, defaultPalette: {dark: {accent: "#48f5b8", code: "#ff9c4a"}, light: {accent: "#0c8c69", code: "#c95b16"}}, stickerCategory: "stickers_sam"},
+  classic: {title: "筑梦萤火", tag: "经典常服", desc: "匹诺康尼星夜与青金萤火微光", avatar: "assets/firefly_avatar.png", banner: "assets/themes/classic_card.webp", brandSubtitle: "筑梦萤火", idleMessage: "微光常在", atmosphere: "「会找到的，属于我的梦…」", defaultBg: {dark: "#0b0f17", light: "#f9f7f2"}, defaultPalette: {dark: {accent: "#5ce5c2", code: "#f0b27a"}, light: {accent: "#148468", code: "#b84a27"}}, stickerCategory: "stickers"},
+  spring: {title: "春日手信", tag: "学院制服", desc: "樱风明信片、薄荷丝带与学院格纹", avatar: "assets/themes/spring_avatar.png", banner: "assets/themes/spring_card.webp", brandSubtitle: "春日手信", idleMessage: "樱风寄信", atmosphere: "「把春天的风，折进这封寄给你的信里。」", defaultBg: {dark: "#12151b", light: "#f6faf4"}, defaultPalette: {dark: {accent: "#f2a2bc", code: "#7ce4ca"}, light: {accent: "#c8557c", code: "#1b8a6f"}}, stickerCategory: "stickers_jk"},
+  afterflare: {title: "流萤·末光", tag: "星砂虹翼", desc: "虹彩蝶翼、时光沙漏与极光星穹", avatar: "assets/themes/afterflare_avatar.png", banner: "assets/themes/afterflare_card.webp", brandSubtitle: "流萤·末光", idleMessage: "星砂长明", atmosphere: "「纵使时光流尽，这一刻的微光也会为你停留。」", defaultBg: {dark: "#080d1a", light: "#f2f7fc"}, defaultPalette: {dark: {accent: "#6ee7f8", code: "#f6d27a"}, light: {accent: "#1977b8", code: "#b57d1f"}}, stickerCategory: "stickers_moguang"},
+  sam: {title: "萨姆", tag: "焦土铁骑", desc: "格拉默白钛装甲、焦土翠焰与战术 HUD", avatar: "assets/themes/sam_avatar.png", banner: "assets/themes/sam_card.webp", brandSubtitle: "焦土铁骑", idleMessage: "铁骑待命", atmosphere: "「执行焦土作战——我将，点燃星海。」", defaultBg: {dark: "#090b0f", light: "#f1f4f8"}, defaultPalette: {dark: {accent: "#48f5b8", code: "#ff9c4a"}, light: {accent: "#0c8c69", code: "#c95b16"}}, stickerCategory: "stickers_sam"},
 };
 function normalizeFireflyTheme(value) { return Object.prototype.hasOwnProperty.call(FIREFLY_THEME_META, value) ? value : "classic"; }
 function currentFireflyTheme() { return normalizeFireflyTheme(document.documentElement.dataset.fireflyTheme || preferencesState?.firefly_theme); }
@@ -205,8 +205,8 @@ window.fireflyContextMenu = (() => {
 let settingsState, settingsBusy = false;
 let settingsOperation = null;
 const searchClearKeys = {keenable: false, tavily: false};
-const literatureClearKeys = {openalex: false, s2: false};
-const literatureProviders = {openalex: "openalex", s2: "semantic_scholar"};
+const literatureClearKeys = {openalex: false, s2: false, easyscholar: false};
+const literatureProviders = {openalex: "openalex", s2: "semantic_scholar", easyscholar: "easyscholar"};
 const searchQuotaState = {
   keenable: {status: "idle"},
   tavily: {status: "idle"},
@@ -314,6 +314,16 @@ function openFigure(img) {
     });
   }
 }
+document.addEventListener("click", event => {
+  if (event.defaultPrevented || event.button !== 0) return;
+  const link = event.target?.closest?.("a[href]");
+  if (!link || link.hasAttribute("download") || !/^https?:\/\//i.test(link.href)) return;
+  if (typeof bridge?.openExternalUrl !== "function") return;
+  event.preventDefault();
+  invokeBridge(bridge.openExternalUrl.bind(bridge), [link.href], result => {
+    if (result?.ok === false) revealNotice(result.error || result.message || "无法在本地浏览器中打开链接。");
+  });
+});
 document.addEventListener("click", event => openFigure(event.target));
 document.addEventListener("keydown", event => {
   if ((event.key === "Enter" || event.key === " ") && event.target.matches(".md-figure-img, .attachment-preview")) {
@@ -763,18 +773,22 @@ function startLiveTimer() {
   }, 250);
 }
 function renderMessageBody(node, content, isAssistant, streaming = false) {
+  let result = null;
   if (window.FireflyStickers?.renderContent) {
-    return window.FireflyStickers.renderContent(node, content || "", {
+    result = window.FireflyStickers.renderContent(node, content || "", {
       isAssistant, streaming,
     });
-  }
-  if (isAssistant && window.fireflyMarkdown) {
+  } else if (isAssistant && window.fireflyMarkdown) {
     if (streaming && window.fireflyMarkdown.renderStreaming) window.fireflyMarkdown.renderStreaming(node, content || "");
     else window.fireflyMarkdown.render(node, content || "");
   } else {
     node.textContent = content || "";
   }
-  return null;
+  if (!isAssistant && window.fireflyMarkdown?.renderReferences) {
+    const parts = result?.hasSticker ? node.querySelectorAll(".message-text-segment") : [node];
+    parts.forEach(window.fireflyMarkdown.renderReferences);
+  }
+  return result;
 }
 function renderChatBubbles(host, bubbles, streaming) {
   if (!host.classList.contains("message-bubbles")) {
@@ -2074,9 +2088,7 @@ function applyThemePalette(prefs) {
     setPaletteVar("--surface-hover", mixHex(customBg, dark ? "#ffffff" : "#000000", dark ? 0.20 : 0.14));
   }
 }
-function applyPreferences(raw) {
-  preferencesState = parseBridgePayload(raw);
-  if (!preferencesState || typeof preferencesState !== "object") return;
+function applyVisualPreferences(preferencesState) {
   const snapshot = JSON.stringify({
     theme: preferencesState.theme,
     color_preset: preferencesState.color_preset,
@@ -2095,7 +2107,30 @@ function applyPreferences(raw) {
     applyThemePalette(preferencesState);
     applyFontSize(preferencesState.font_size ?? 15);
   }
+  const colorPreset = preferencesState.color_preset || "firefly";
+  document.querySelectorAll("[data-color-preset]").forEach(button => {
+    button.setAttribute("aria-pressed", String(button.dataset.colorPreset === colorPreset && !preferencesState.custom_accent && !preferencesState.custom_code));
+  });
+  for (const key of ["accent", "code"]) {
+    const value = preferencesState[`custom_${key}`] || (colorPreset === "firefly" ? currentFireflyMeta().defaultPalette[theme][key] : palettePresets[colorPreset]?.[theme]?.[key]) || palettePresets.firefly[theme][key];
+    if ($(`custom-${key}-color`)) $(`custom-${key}-color`).value = value;
+    if ($(`custom-${key}-hex`)) $(`custom-${key}-hex`).textContent = value;
+  }
+  const bg = preferencesState.custom_bg || "";
+  if ($("custom-bg-color")) $("custom-bg-color").value = bg || (colorPreset === "firefly" ? currentFireflyMeta().defaultBg[theme] : (theme === "light" ? "#f9f7f2" : "#0b0f17"));
+  if ($("custom-bg-hex")) $("custom-bg-hex").textContent = bg || "主题默认";
+  if ($("clear-custom-bg")) $("clear-custom-bg").hidden = !bg;
+  if ($("reset-theme-colors")) $("reset-theme-colors").hidden =
+    colorPreset === "firefly" && !preferencesState.custom_accent && !preferencesState.custom_code && !bg;
+  return theme;
+}
+function applyPreferences(raw) {
+  const prefs = parseBridgePayload(raw);
+  if (!prefs || typeof prefs !== "object") return;
+  preferencesState = prefs;
+  const theme = applyVisualPreferences(preferencesState);
   if ($("theme-select")) $("theme-select").value = theme;
+  $("rendering-mode-select").value = preferencesState.rendering_mode || "auto";
   if ($("theme-toggle")) {
     const label = theme === "dark" ? "切换浅色主题" : "切换深色主题";
     $("theme-toggle").title = label;
@@ -2211,21 +2246,6 @@ function applyPreferences(raw) {
   }
   renderLiveWatchState(preferencesState.live_watch_state);
   window.FireflyAvatarSettings?.syncSummaries?.(preferencesState, liveWatchState());
-  const colorPreset = preferencesState.color_preset || "firefly";
-  document.querySelectorAll("[data-color-preset]").forEach(button => {
-    button.setAttribute("aria-pressed", String(button.dataset.colorPreset === colorPreset && !preferencesState.custom_accent && !preferencesState.custom_code));
-  });
-  for (const key of ["accent", "code"]) {
-    const value = preferencesState[`custom_${key}`] || (colorPreset === "firefly" ? currentFireflyMeta().defaultPalette[theme][key] : palettePresets[colorPreset]?.[theme]?.[key]) || palettePresets.firefly[theme][key];
-    if ($(`custom-${key}-color`)) $(`custom-${key}-color`).value = value;
-    if ($(`custom-${key}-hex`)) $(`custom-${key}-hex`).textContent = value;
-  }
-  const bg = preferencesState.custom_bg || "";
-  if ($("custom-bg-color")) $("custom-bg-color").value = bg || (colorPreset === "firefly" ? currentFireflyMeta().defaultBg[theme] : (theme === "light" ? "#f9f7f2" : "#0b0f17"));
-  if ($("custom-bg-hex")) $("custom-bg-hex").textContent = bg || "主题默认";
-  if ($("clear-custom-bg")) $("clear-custom-bg").hidden = !bg;
-  if ($("reset-theme-colors")) $("reset-theme-colors").hidden =
-    colorPreset === "firefly" && !preferencesState.custom_accent && !preferencesState.custom_code && !bg;
   $("data-directory").textContent = preferencesState.data_path;
   const storage = preferencesState.storage || {};
   const autoClean = preferencesState.auto_clean_cache !== false;
@@ -2660,7 +2680,8 @@ function figureCacheResult(raw) {
 }
 function preferenceResult(raw) {
   const result = parseBridgePayload(raw, {ok: false, message: "偏好设置返回数据无效。"});
-  applyPreferences(result.preferences);
+  if (result.preferences) applyPreferences(result.preferences);
+  else if (!result.ok) applyVisualPreferences(preferencesState);
   $("preferences-status").textContent = result.message;
   $("preferences-status").dataset.tone = result.ok ? "success" : "error";
   refreshStorageLists();
@@ -2816,6 +2837,7 @@ function selectSettingsSection(section) {
   }
 }
 if ($("theme-select")) $("theme-select").onchange = () => preferencesBridge.setValue("theme", $("theme-select").value, preferenceResult);
+$("rendering-mode-select").onchange = () => preferencesBridge.setValue("rendering_mode", $("rendering-mode-select").value, preferenceResult);
 function closeFireflyThemePopover() {
   const popover = $("firefly-theme-popover");
   const trigger = $("firefly-theme-trigger");
@@ -2824,32 +2846,17 @@ function closeFireflyThemePopover() {
   trigger?.setAttribute("aria-expanded", "false");
 }
 function selectFireflyTheme(themeId) {
-  const normalized = applyFireflyTheme(themeId);
   const next = {
     ...preferencesState,
-    firefly_theme: normalized,
+    firefly_theme: normalizeFireflyTheme(themeId),
     color_preset: "firefly",
     custom_accent: "",
     custom_code: "",
+    custom_bg: preferencesState.custom_bg || "",
   };
-  preferencesState = next;
-  applyThemePalette(next);
-  const theme = next.theme === "light" ? "light" : "dark";
-  for (const key of ["accent", "code"]) {
-    const value = FIREFLY_THEME_META[normalized].defaultPalette[theme][key];
-    if ($(`custom-${key}-color`)) $(`custom-${key}-color`).value = value;
-    if ($(`custom-${key}-hex`)) $(`custom-${key}-hex`).textContent = value;
-  }
-  if (!next.custom_bg && $("custom-bg-color")) {
-    $("custom-bg-color").value = FIREFLY_THEME_META[normalized].defaultBg[theme];
-  }
-  preferencesBridge?.setThemeColors?.(JSON.stringify({
-    firefly_theme: normalized,
-    color_preset: "firefly",
-    custom_accent: "",
-    custom_code: "",
-    custom_bg: next.custom_bg || "",
-  }), preferenceResult);
+  // Preview through the same snapshot guard, keeping preferencesState confirmed for rollback.
+  applyVisualPreferences(next);
+  saveThemeColors(next);
   closeFireflyThemePopover();
 }
 document.querySelectorAll("[data-theme-choice]").forEach(button => {
@@ -3504,22 +3511,29 @@ function resetLiteratureKeys() {
 }
 function renderLiteratureKey(id) {
   const saved = settingsState?.literature?.[literatureProviders[id]];
+  const isEasyScholar = id === "easyscholar";
   const clear = literatureClearKeys[id];
   const input = $(`literature-${id}-key`);
   const badge = $(`literature-${id}-badge`);
   const enteredKey = input.value.trim();
+  const emptyLabel = isEasyScholar ? "选填" : "免 Key";
   badge.textContent = clear ? "待清除（保存后生效）" : enteredKey ? "新密钥待保存" :
-    ({saved: "已保存密钥", env: "环境变量", none: "免 Key"}[saved?.key_source] || "免 Key");
+    ({saved: isEasyScholar ? "已保存" : "已保存密钥", env: "环境变量"}[saved?.key_source] || emptyLabel);
   badge.dataset.configured = String(Boolean(!clear && (saved?.has_key || enteredKey)));
-  input.placeholder = clear ? "保存后清除本地密钥" : saved?.has_key ? "已有密钥，留空保持不变" : "选填，不填可免 Key 使用";
-  $(`literature-${id}-clear`).disabled = settingsBusy || clear || saved?.key_source !== "saved";
+  input.placeholder = clear ? "保存后清除本地密钥" : saved?.has_key ? "已有密钥，留空保持不变" :
+    isEasyScholar ? "粘贴 EasyScholar 开放接口 SecretKey" : "选填，不填可免 Key 使用";
+  const clearButton = $(`literature-${id}-clear`);
+  clearButton.disabled = settingsBusy || clear || saved?.key_source !== "saved";
+  if (isEasyScholar) clearButton.hidden = saved?.key_source !== "saved";
 }
 function renderLiteratureSettings() {
   const literature = settingsState.literature;
+  const es = literature.easyscholar || {};
   resetLiteratureKeys();
   $("literature-enabled").checked = literature.enabled;
   $("literature-source").value = literature.source;
   $("literature-crossref-mailto").value = literature.crossref.mailto;
+  $("literature-easyscholar-auto").checked = es.auto_lookup !== false;
   for (const id of Object.keys(literatureProviders)) renderLiteratureKey(id);
 }
 function literaturePayload() {
@@ -3527,8 +3541,14 @@ function literaturePayload() {
     enabled: $("literature-enabled").checked,
     source: $("literature-source").value,
     crossref: {mailto: $("literature-crossref-mailto").value.trim()},
+    easyscholar: {
+      secret_key: $("literature-easyscholar-key").value.trim(),
+      clear_key: Boolean(literatureClearKeys.easyscholar),
+      auto_lookup: Boolean($("literature-easyscholar-auto").checked),
+    },
   };
   for (const [id, provider] of Object.entries(literatureProviders)) {
+    if (id === "easyscholar") continue;
     payload[provider] = {api_key: $(`literature-${id}-key`).value.trim(), clear_key: literatureClearKeys[id]};
   }
   return JSON.stringify(payload);
@@ -3545,7 +3565,7 @@ for (const id of Object.keys(literatureProviders)) {
     literatureClearKeys[id] = true;
     resetLiteratureKey(id);
     renderLiteratureKey(id);
-    literatureStatus("保存后清除本地密钥；环境变量中的密钥仍然有效。");
+    literatureStatus(id === "easyscholar" ? "有未保存的更改。" : "保存后清除本地密钥；环境变量中的密钥仍然有效。");
   };
   $(`literature-${id}-key`).oninput = () => {
     literatureClearKeys[id] = false;
@@ -3572,6 +3592,13 @@ $("test-literature").onclick = () => {
   settingsLoading(true);
   literatureStatus("正在测试当前文献设置（最长 20 秒，可取消）…");
   settingsBridge.request("literature_test", literaturePayload());
+};
+$("test-easyscholar").onclick = () => {
+  if (settingsBusy) return;
+  settingsOperation = "easyscholar_test";
+  settingsLoading(true);
+  literatureStatus("正在测试 EasyScholar 接口…");
+  settingsBridge.request("easyscholar_test", literaturePayload());
 };
 $("cancel-literature").onclick = () => {
   literatureStatus("正在取消请求…");
@@ -3881,14 +3908,14 @@ function settingsLoading(busy) {
   document.querySelectorAll("#writing-settings input, #writing-settings select, #writing-settings button").forEach(control => {
     control.disabled = busy && control.id !== "cancel-literature";
   });
-  $("cancel-literature").hidden = !busy || settingsOperation !== "literature_test";
+  $("cancel-literature").hidden = !busy || !["literature_test", "easyscholar_test"].includes(settingsOperation);
   for (const id of Object.keys(literatureProviders)) renderLiteratureKey(id);
 }
 function cancelSettingsRequest() {
   if (!settingsBusy) return;
   settingsStatus("正在取消请求…");
   if (settingsOperation === "search_test") searchStatus("正在取消请求…");
-  if (settingsOperation === "literature_test") literatureStatus("正在取消请求…");
+  if (settingsOperation === "literature_test" || settingsOperation === "easyscholar_test") literatureStatus("正在取消请求…");
   settingsBridge.cancelRequest();
 }
 function requestSettings(operation, raw = settingsPayload(), purpose = null) {
@@ -4110,7 +4137,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
   settingsBridge.completed.connect(raw => {
     settingsLoading(false);
     const result = parseBridgePayload(raw, {ok: false, message: "设置请求返回数据无效。"});
-    if (result.operation === "literature_test") {
+    if (result.operation === "literature_test" || result.operation === "easyscholar_test") {
       if (result.settings) settingsState = result.settings;
       for (const id of Object.keys(literatureProviders)) renderLiteratureKey(id);
       const attempts = (result.attempts || []).map(attempt => `${attempt.source}：${attempt.message}`).join(" ");
@@ -4150,7 +4177,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
         rememberApiDraft();
       }
     }
-    if (!result.operation || !["literature_test", "search_test", "models"].includes(result.operation)) {
+    if (!result.operation || !["literature_test", "easyscholar_test", "search_test", "models"].includes(result.operation)) {
       updatePicker({loading: false, error: result.message || "设置请求返回数据无效。"});
     }
     catalogPurpose = null;
@@ -4196,126 +4223,112 @@ new QWebChannel(qt.webChannelTransport, channel => {
   $("input").focus();
   window.dispatchEvent(new CustomEvent("firefly:ready", {detail: channel.objects}));
 });
-(() => {
-  const resizer = $("sidebar-resizer");
+(function initSidebarResizer() {
   const sidebar = document.querySelector(".sidebar");
-  if (!resizer || !sidebar) return;
-  const DEFAULT_WIDTH = 252;
-  const MIN_WIDTH = 200;
-  const MAX_WIDTH = 420;
+  if (!sidebar) return;
+  const MIN_WIDTH = 210;
+  const MAX_WIDTH = 480;
   const STORAGE_KEY = "fireflyccw.sidebarWidth";
-  let savedWidth = null;
-  let currentWidth = DEFAULT_WIDTH;
-  let dragging = false;
-  let activePointerId = null;
-  let pendingWidth = null;
-  let resizeFrame = null;
+  const root = document.documentElement;
+  // Older shells supply the separator as a sibling of the sidebar.
+  const resizer = sidebar.querySelector(".sidebar-resizer") || $("sidebar-resizer") || document.createElement("div");
+  resizer.id = "sidebar-resizer";
+  resizer.classList.add("sidebar-resizer");
+  resizer.tabIndex = 0;
+  resizer.title = "拖动调整左侧边栏宽度，双击恢复默认";
+  resizer.setAttribute("role", "separator");
+  resizer.setAttribute("aria-orientation", "vertical");
+  resizer.setAttribute("aria-label", "调整左侧边栏宽度");
+  resizer.setAttribute("aria-valuemin", String(MIN_WIDTH));
+  resizer.setAttribute("aria-valuemax", String(MAX_WIDTH));
+  sidebar.append(resizer);
 
-  function maxAllowedWidth() {
-    const viewport = window.innerWidth || 1200;
-    return Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, Math.floor(viewport * 0.45), viewport - 420));
+  let currentWidth;
+  let drag = null;
+  let frame = null;
+  let serializePixels = false;
+
+  function syncDefaultWidth() {
+    if (root.attributeStyleMap.has("--sidebar-width")) return;
+    currentWidth = parseFloat(getComputedStyle(root).getPropertyValue("--sidebar-width"));
+    resizer.setAttribute("aria-valuenow", String(currentWidth));
   }
 
-  function clampWidth(value) {
-    return Math.round(Math.max(MIN_WIDTH, Math.min(maxAllowedWidth(), Number(value) || DEFAULT_WIDTH)));
-  }
-
-  function applyWidth(value, persist = false) {
-    const width = clampWidth(value);
-    currentWidth = width;
-    document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
-    resizer.setAttribute("aria-valuemin", String(MIN_WIDTH));
-    resizer.setAttribute("aria-valuemax", String(maxAllowedWidth()));
-    resizer.setAttribute("aria-valuenow", String(width));
-    if (persist) {
-      savedWidth = width;
-      try { localStorage.setItem(STORAGE_KEY, String(width)); } catch (_) {}
-    }
-    return width;
-  }
-
-  try {
-    const stored = Number(localStorage.getItem(STORAGE_KEY));
-    if (Number.isFinite(stored) && stored >= MIN_WIDTH) {
-      savedWidth = stored;
-      applyWidth(stored, false);
-    }
-  } catch (_) {}
-
-  function stopDrag() {
-    if (!dragging) return;
-    if (pendingWidth !== null) {
-      if (resizeFrame !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(resizeFrame);
+  function applyWidth(value) {
+    const width = Math.round(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, value)));
+    if (width === currentWidth) return;
+    // Qt WebEngine requires serialized CSS values for custom properties.
+    if (!serializePixels) {
+      try {
+        root.attributeStyleMap.set("--sidebar-width", CSS.px(width));
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        serializePixels = true;
       }
-      resizeFrame = null;
-      applyWidth(pendingWidth, false);
-      pendingWidth = null;
     }
-    dragging = false;
-    document.body.classList.remove("resizing-sidebar");
-    if (activePointerId !== null) {
-      try { resizer.releasePointerCapture?.(activePointerId); } catch (_) {}
-      activePointerId = null;
-    }
-    applyWidth(currentWidth, true);
+    if (serializePixels) root.attributeStyleMap.set("--sidebar-width", CSS.px(width).toString());
+    currentWidth = width;
+    resizer.setAttribute("aria-valuenow", String(width));
   }
 
-  function flushPendingWidth() {
-    resizeFrame = null;
-    if (pendingWidth === null) return;
-    const width = pendingWidth;
-    pendingWidth = null;
-    applyWidth(width, false);
+  function commitWidth() {
+    try { localStorage.setItem(STORAGE_KEY, String(currentWidth)); } catch (_) {}
+    window.dispatchEvent(new Event("resize"));
   }
 
-  function scheduleWidth(value) {
-    pendingWidth = value;
-    if (resizeFrame !== null) return;
-    if (typeof requestAnimationFrame !== "function") {
-      flushPendingWidth();
-      return;
+  function resetWidth() {
+    root.attributeStyleMap.delete("--sidebar-width");
+    try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+    window.dispatchEvent(new Event("resize"));
+  }
+
+  let stored;
+  try { stored = Number(localStorage.getItem(STORAGE_KEY)); } catch (_) {}
+  if (stored >= MIN_WIDTH && stored <= MAX_WIDTH) applyWidth(stored);
+  else syncDefaultWidth();
+  window.addEventListener("resize", syncDefaultWidth);
+
+  function flushWidth() {
+    frame = null;
+    applyWidth(drag.width);
+  }
+
+  function stopDrag(event) {
+    if (!drag || (event.type !== "blur" && event.pointerId !== drag.pointerId)) return;
+    if (frame !== null) {
+      cancelAnimationFrame(frame);
+      flushWidth();
     }
-    resizeFrame = requestAnimationFrame(flushPendingWidth);
+    const {pointerId} = drag;
+    drag = null;
+    if (resizer.hasPointerCapture(pointerId)) resizer.releasePointerCapture(pointerId);
+    document.body.classList.remove("is-resizing-sidebar");
+    commitWidth();
   }
 
   resizer.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || document.body.classList.contains("collapsed")) return;
+    if (drag || event.button !== 0 || !resizer.offsetWidth) return;
     event.preventDefault();
-    dragging = true;
-    currentWidth = Math.round(sidebar.getBoundingClientRect().width) || currentWidth;
-    activePointerId = event.pointerId ?? null;
-    document.body.classList.add("resizing-sidebar");
-    if (activePointerId !== null) {
-      try { resizer.setPointerCapture?.(activePointerId); } catch (_) {}
-    }
+    const startWidth = sidebar.getBoundingClientRect().width;
+    drag = {pointerId: event.pointerId, startX: event.clientX, startWidth, width: startWidth};
+    try { resizer.setPointerCapture(event.pointerId); } catch (_) {}
+    document.body.classList.add("is-resizing-sidebar");
   });
-
   window.addEventListener("pointermove", event => {
-    if (!dragging) return;
-    scheduleWidth(event.clientX);
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    drag.width = drag.startWidth + (event.clientX - drag.startX);
+    if (frame === null) frame = requestAnimationFrame(flushWidth);
   });
   window.addEventListener("pointerup", stopDrag);
   window.addEventListener("pointercancel", stopDrag);
-
-  resizer.addEventListener("dblclick", () => applyWidth(DEFAULT_WIDTH, true));
+  window.addEventListener("blur", stopDrag);
+  resizer.addEventListener("lostpointercapture", stopDrag);
+  resizer.addEventListener("dblclick", resetWidth);
   resizer.addEventListener("keydown", event => {
-    if (document.body.classList.contains("collapsed")) return;
-    const current = Math.round(sidebar.getBoundingClientRect().width) || DEFAULT_WIDTH;
-    if (event.key === "ArrowLeft") {
-      event.preventDefault();
-      applyWidth(current - 16, true);
-    } else if (event.key === "ArrowRight") {
-      event.preventDefault();
-      applyWidth(current + 16, true);
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      applyWidth(DEFAULT_WIDTH, true);
-    }
+    if (drag || !["ArrowLeft", "ArrowRight", "Home"].includes(event.key)) return;
+    event.preventDefault();
+    if (event.key === "Home") return resetWidth();
+    applyWidth(currentWidth + (event.key === "ArrowRight" ? 16 : -16));
+    commitWidth();
   });
-
-  window.addEventListener("resize", () => {
-    if (savedWidth !== null) applyWidth(savedWidth, false);
-    else resizer.setAttribute("aria-valuemax", String(maxAllowedWidth()));
-  }, { passive: true });
 })();

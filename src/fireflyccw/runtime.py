@@ -237,14 +237,51 @@ def identifier(value: str) -> str:
     return value
 
 
+def _flatten_text_blocks(content):
+    """Merge pure-text content block lists into a single string for OpenAI-compatible servers."""
+    if not isinstance(content, list) or not content:
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            text = block
+        elif (
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and set(block).issubset({"type", "text"})
+        ):
+            text = block["text"]
+        else:
+            return content
+        if text:
+            parts.append(text)
+    if not parts:
+        return ""
+    merged = parts[0]
+    for part in parts[1:]:
+        if part.startswith("\n") or merged.endswith("\n\n"):
+            merged += part
+        elif merged.endswith("\n"):
+            merged += "\n" + part
+        else:
+            merged += "\n\n" + part
+    return merged
+
+
 class FireflyChatOpenAI(ChatOpenAI):
     system_role: str = "system"
 
     def _get_request_payload(self, *args, **kwargs):
         payload = super()._get_request_payload(*args, **kwargs)
-        if self.system_role == "developer":
-            for message in payload.get("messages", []):
-                if message["role"] == "system":
+        for message in payload.get("messages", []):
+            if not isinstance(message, dict):
+                continue
+            role = message.get("role")
+            if role in {"system", "developer"}:
+                if "content" in message:
+                    message["content"] = _flatten_text_blocks(message["content"])
+                if self.system_role == "developer" and role == "system":
                     message["role"] = "developer"
         return payload
 

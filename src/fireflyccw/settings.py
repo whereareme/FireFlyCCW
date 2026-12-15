@@ -27,8 +27,11 @@ from fireflyccw.api_profiles import (
     connection_id,
 )
 from fireflyccw.search_settings import SearchSettings
+from fireflyccw.writing import journal_metrics
 from fireflyccw.writing.literature_settings import LiteratureSettings
-from fireflyccw.writing.literature import LITERATURE_CANCELLED, execute_literature_search, literature_error
+from fireflyccw.writing.literature import (
+    LITERATURE_CANCELLED, _metrics_text, _redact, execute_literature_search, literature_error,
+)
 from fireflyccw.web_search import (
     SEARCH_CANCELLED,
     execute_search,
@@ -399,7 +402,8 @@ def connection_error(error, *, model="", mode=""):
 
 
 class SettingsWorker(QThread):
-    deadlines = {"models": 15, "test": 45, "search_test": 20, "literature_test": 20}
+    deadlines = {"models": 15, "test": 45, "search_test": 20, "literature_test": 20, "easyscholar_test": 15}
+    profile_free = {"search_test", "literature_test", "easyscholar_test"}
 
     def __init__(self, operation, values, parent):
         super().__init__(parent)
@@ -410,7 +414,7 @@ class SettingsWorker(QThread):
         self.search_cancelled = Event()
 
     def run(self):
-        if self.operation not in {"search_test", "literature_test"}:
+        if self.operation not in self.profile_free:
             asyncio.run(self.perform())
             return
         # urllib cannot interrupt an active socket; don't block cancellation on executor shutdown.
@@ -434,7 +438,7 @@ class SettingsWorker(QThread):
         self.loop = asyncio.get_running_loop()
         self.task = asyncio.current_task()
         try:
-            if self.isInterruptionRequested():
+            if self.isInterruptionRequested() or self.search_cancelled.is_set():
                 raise asyncio.CancelledError
             self.result = await asyncio.wait_for(self.execute(), self.deadlines[self.operation])
         except asyncio.CancelledError:
@@ -443,7 +447,8 @@ class SettingsWorker(QThread):
             self.result = {
                 "ok": False,
                 "message": (
-                    str(error) if isinstance(error, ImageGenerationError)
+                    self.easyscholar_error(error) if self.operation == "easyscholar_test"
+                    else str(error) if isinstance(error, ImageGenerationError)
                     else literature_error(error) if self.operation == "literature_test"
                     else search_error(error) if self.operation == "search_test"
                     else connection_error(error, model=self.values.get("FIREFLY_MODEL", ""))
@@ -460,8 +465,23 @@ class SettingsWorker(QThread):
         elif self.operation == "literature_test":
             self.result.setdefault("source", None)
             self.result.setdefault("attempts", [])
+        elif self.operation == "easyscholar_test":
+            self.result["message"] = _redact(self.result["message"], self.values["config"])
+
+    @staticmethod
+    def easyscholar_error(error):
+        if isinstance(error, journal_metrics.EasyScholarError):
+            return str(error)
+        if isinstance(error, TimeoutError):
+            return "EasyScholar 连接超时，请稍后重试。"
+        return "EasyScholar 连接失败，请检查网络和密钥后重试。"
 
     async def execute(self):
+        if self.operation == "easyscholar_test":
+            secret = self.values["config"]["easyscholar"]["secret_key"]
+            metrics = await asyncio.to_thread(journal_metrics.query_easyscholar, "Nature", secret, timeout=12)
+            summary = _metrics_text(metrics) or "未返回期刊指标"
+            return {"ok": True, "message": f"EasyScholar 连接正常：Nature -> {summary}"}
         if self.operation == "literature_test":
             token = LITERATURE_CANCELLED.set(self.search_cancelled)
             try:
@@ -1018,15 +1038,17 @@ class SettingsBridge(QObject):
         if self._shutting_down or self.worker or operation not in SettingsWorker.deadlines:
             return
         try:
-            if operation == "literature_test":
+            if operation in {"literature_test", "easyscholar_test"}:
                 try:
                     form = json.loads(raw)
                 except (TypeError, ValueError):
                     raise ValueError("文献设置数据无效。") from None
                 if not isinstance(form, dict):
                     raise ValueError("文献设置数据无效。")
-                values = {"config": self.literature_settings.effective_config(overrides=form),
-                          "query": form.get("query", "model predictive control")}
+                config = self.literature_settings.effective_config(overrides=form)
+                if operation == "easyscholar_test" and not config["easyscholar"]["secret_key"]:
+                    raise ValueError("请先填写 EasyScholar SecretKey（或设置 EASYSCHOLAR_SECRET_KEY 环境变量）。")
+                values = {"config": config, "query": form.get("query", "model predictive control")}
             elif operation == "search_test":
                 try:
                     form = json.loads(raw)
@@ -1049,7 +1071,7 @@ class SettingsBridge(QObject):
             self.completed.emit(json.dumps(result, ensure_ascii=False))
             return
         self.worker = SettingsWorker(operation, values, self)
-        self.worker.profile_id = "" if operation in {"search_test", "literature_test"} else form.get("id", "")
+        self.worker.profile_id = "" if operation in SettingsWorker.profile_free else form.get("id", "")
         self.worker.finished.connect(self.finish)
         self._workers.add(self.worker)
         self.busyChanged.emit(True)

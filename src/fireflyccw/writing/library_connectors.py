@@ -10,13 +10,16 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
+import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from functools import wraps
 from html.parser import HTMLParser
 from pathlib import Path, PureWindowsPath
@@ -37,6 +40,147 @@ _DOI = re.compile(r"10\.\d{4,9}/[^\s<>\"，。；]+", re.I)
 
 class ConnectorError(ValueError):
     """Only fixed, credential-free messages may cross the frontend boundary."""
+
+
+def _endnote_value(value) -> str:
+    """Make one EndNote Tagged Format value safe to write as one line."""
+    return _text(value).replace("\r", " ").replace("\n", " ").strip()
+
+
+def _endnote_item_type(value) -> str:
+    name = re.sub(r"[\s_-]", "", _text(value).casefold())
+    return {
+        "journalarticle": "Journal Article",
+        "article": "Journal Article",
+        "conferencepaper": "Conference Paper",
+        "inproceedings": "Conference Paper",
+        "conference": "Conference Paper",
+        "book": "Book",
+        "monograph": "Book",
+        "thesis": "Thesis",
+        "phdthesis": "Thesis",
+        "mastersthesis": "Thesis",
+    }.get(name, "Generic")
+
+
+def format_endnote_enw(items: list[dict], *, group_label: str = "") -> str:
+    """Format FireFlyCCW item dictionaries as EndNote Tagged Format records."""
+    if not isinstance(items, list) or not items:
+        raise ConnectorError("没有可导出的 EndNote 文献。")
+    records = []
+    group_label = _endnote_value(group_label)
+    fields = (
+        ("%T", "title"),
+        ("%Q", "title_zh"),
+        ("%J", "journal"),
+        ("%D", "year"),
+        ("%V", "volume"),
+        ("%N", "issue"),
+        ("%P", "pages"),
+        ("%R", "doi"),
+        ("%@", "issn"),
+        ("%U", "url"),
+        ("%X", "abstract"),
+        ("%Z", "notes"),
+    )
+    for item in items:
+        if not isinstance(item, dict):
+            raise ConnectorError("EndNote 导出项必须为文献对象。")
+        lines = [f"%0 {_endnote_item_type(item.get('item_type'))}"]
+        for tag, key in fields:
+            value = _endnote_value(item.get(key))
+            if value:
+                lines.append(f"{tag} {value}")
+        authors = item.get("authors") or []
+        if isinstance(authors, str):
+            authors = _split(authors)
+        for author in authors:
+            author = _endnote_value(author)
+            if author:
+                lines.append(f"%A {author}")
+        tags = item.get("tags") or []
+        if isinstance(tags, str):
+            tags = _keywords(tags)
+        for tag in [*tags, group_label]:
+            tag = _endnote_value(tag)
+            if tag:
+                lines.append(f"%K {tag}")
+        for attachment in item.get("attachments") or []:
+            if not isinstance(attachment, dict):
+                continue
+            path = _endnote_value(attachment.get("file_path") or attachment.get("path") or attachment.get("url"))
+            if path:
+                lines.append(f"%> {path}")
+        records.append("\n".join(lines))
+    return "\n\n".join(records) + "\n"
+
+
+def find_endnote_executable() -> Path | None:
+    """Find EndNote through its registered .ENW/.ENL handlers without writing anything."""
+    candidates = []
+    if os.name == "nt":
+        try:
+            import winreg
+            for key_name in (r"EndNotePlus.ENW\shell\open\command", r"EndNotePlus.ENL\shell\open\command"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key_name) as key:
+                        command = winreg.QueryValueEx(key, "")[0]
+                except OSError:
+                    continue
+                matches = re.findall(r'"([^"]+?\.exe)"|([A-Za-z]:\\.*?\.exe)', command, flags=re.I)
+                candidates.extend(Path(a or b) for a, b in matches)
+        except (ImportError, OSError):
+            pass
+        for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432"),
+                     os.environ.get("ProgramFiles(x86)")):
+            if root:
+                base = Path(root)
+                candidates.extend((
+                    base / "EndNote" / "EndNote.exe",
+                    base / "Clarivate" / "EndNote" / "EndNote.exe",
+                    base / "EndNote X9" / "EndNote.exe",
+                ))
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and candidate.suffix.casefold() == ".exe":
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def push_items_to_endnote(items: list[dict], *, out_dir: Path, launcher=None, group_label: str = "") -> dict:
+    if not isinstance(items, list) or not items:
+        raise ConnectorError("没有可推送到 EndNote 的文献。")
+    directory = Path(out_dir).expanduser().resolve() / "endnote_push"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        name = datetime.now().strftime("fireflyccw-%Y%m%d-%H%M%S-%f.enw")
+        enw_path = directory / name
+        enw_path.write_text(format_endnote_enw(items, group_label=group_label), encoding="utf-8")
+    except OSError as error:
+        raise ConnectorError(f"无法生成 EndNote .enw 文件：{error}") from None
+    exe = find_endnote_executable()
+    if launcher is not None:
+        try:
+            launched = bool(launcher(exe, enw_path))
+        except Exception as error:
+            raise ConnectorError(f"调用 EndNote 启动器失败，已保留文件：{enw_path}") from error
+        if not launched:
+            raise ConnectorError(f"EndNote 启动器未确认导入，已保留文件：{enw_path}")
+    elif exe is not None:
+        try:
+            subprocess.Popen([str(exe), str(enw_path)])
+        except OSError as error:
+            raise ConnectorError(f"无法启动 EndNote，已保留文件：{enw_path}（可手动双击导入）") from error
+    elif os.name == "nt":
+        try:
+            os.startfile(str(enw_path))
+        except OSError as error:
+            raise ConnectorError(f"未找到 EndNote，已保留文件：{enw_path}（请手动双击导入）") from error
+    else:
+        raise ConnectorError(f"未找到 EndNote，已保留文件：{enw_path}（请在 Windows 上手动导入）")
+    return {"pushed": len(items), "enw_path": str(enw_path), "executable": str(exe) if exe else ""}
 
 
 def _guard(message):
@@ -253,11 +397,86 @@ def _endnote_archive_files(archive):
     return {PureWindowsPath(name).name.lower(): name for name in archive.namelist()}
 
 
+def _endnote_data_dir(path):
+    if path.suffix.lower() == ".enl":
+        return path.with_suffix(".Data")
+    if path.suffix.lower() == ".eni" or path.name.lower() == "refs.myd":
+        path = path.parent
+    return path.parent if path.name.lower() in ("sdb", "rdb", "tdb") else path
+
+
+def local_source_signature(source_type: str, location: str) -> str:
+    """Fingerprint live database files without opening a database or reading an .enl archive."""
+    if source_type not in ("endnote_local", "zotero_local") or not location:
+        return ""
+    files = []
+
+    def add(path, name, info=None):
+        try:
+            if info is None:
+                info = os.stat(path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(info.st_mode):
+            files.append((name, info.st_size, info.st_mtime_ns))
+
+    def scan(folder, prefix, suffixes):
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name.lower().endswith(suffixes) and entry.is_file():
+                        info = entry.stat()
+                        files.append((prefix + entry.name, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            # Both optional subdirectories and transient WAL files can disappear.
+            return
+
+    try:
+        path = Path(location).expanduser()
+        info = path.stat()
+        directory = stat.S_ISDIR(info.st_mode)
+        if source_type == "zotero_local":
+            if directory:
+                path /= "zotero.sqlite"
+            add(path, path.name, None if directory else info)
+            if not files:
+                return ""
+            for suffix in ("-wal", "-shm", "-journal"):
+                add(str(path) + suffix, path.name + suffix)
+            prefix = "zotero"
+        else:
+            data = _endnote_data_dir(path)
+            sqlite = (".eni", ".eni-wal", ".eni-shm")
+            myisam = (".myd", ".myi")
+            suffix = path.suffix.lower()
+            if suffix == ".enl":
+                add(path, path.name, info)
+            elif data.suffix.lower() == ".data":
+                enl = data.with_suffix(".enl")
+                add(enl, enl.name)
+            if suffix == ".eni" and path.parent == data:
+                add(path, path.name, info)
+                for sidecar in ("-wal", "-shm"):
+                    add(str(path) + sidecar, path.name + sidecar)
+            elif (directory and path == data) or (path.name.lower() == "refs.myd" and path.parent == data):
+                scan(data, "", sqlite + myisam)
+            scan(data / "sdb", "sdb/", sqlite)
+            for folder in ("rdb", "tdb"):
+                scan(data / folder, folder + "/", myisam)
+            prefix = "endnote"
+        if not files:
+            return ""
+        payload = json.dumps(sorted(files), separators=(",", ":")).encode()
+        return prefix + ":" + hashlib.sha256(payload).hexdigest()[:24]
+    except (OSError, ConnectorError, ValueError, RuntimeError):
+        return ""
+
+
 def _locate_endnote(path):
     path = Path(path)
     if path.suffix.lower() == ".eni" or path.name.lower() == "refs.myd":
         return path, path.parent.parent / "PDF"
-    data = path if path.suffix.lower() == ".data" else path.with_suffix(".Data")
+    data = _endnote_data_dir(path)
     sqlite = data / "sdb" / "sdb.eni"
     myisam = data / "rdb" / "refs.MYD"
     pdf = data / "PDF"
@@ -265,6 +484,13 @@ def _locate_endnote(path):
         return sqlite, pdf
     if myisam.is_file():
         return myisam, pdf
+    if database := next((data / "sdb").glob("*.eni"), None):
+        return database, pdf
+    if path.is_dir():
+        if (path / "refs.MYD").is_file():
+            return path / "refs.MYD", pdf
+        if database := next(path.glob("*.eni"), None):
+            return database, pdf
     # An X9 .enl can also be a standalone ZIP snapshot. Prefer the live Data tree.
     if path.suffix.lower() == ".enl" and path.is_file() and zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
@@ -1713,14 +1939,16 @@ def _source_snapshot(source, api_key=""):
     raise ConnectorError("不支持该文献来源类型。")
 
 
-def sync_source_into_store(store, source_id: str) -> dict:
+def sync_source_into_store(store, source_id: str, *, source_signature: str | None = None) -> dict:
     try:
         source = store.get_source(source_id)
         if not source:
             raise ConnectorError("找不到要同步的文献来源。")
         key = store.get_source_secret(source_id) if source["source_type"] == "zotero_web" else ""
+        if source_signature is None:
+            source_signature = local_source_signature(source["source_type"], source["location"])
         snapshot = _source_snapshot(source, key)
-        return store.sync_external_snapshot(source_id, **snapshot)
+        return store.sync_external_snapshot(source_id, **snapshot, source_signature=source_signature)
     except ConnectorError as error:
         message = str(error)
     except Exception:

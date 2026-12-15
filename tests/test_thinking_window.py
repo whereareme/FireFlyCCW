@@ -873,14 +873,14 @@ class QtTests(unittest.TestCase):
         self.assertEqual(self.js("document.getElementById('sidebar-resizer').getAttribute('aria-valuenow')"), "330")
         self.assertEqual(self.js("localStorage.getItem('fireflyccw.sidebarWidth')"), "330")
 
-        # Clamped to min 200 px and max 420 px
+        # Clamped to min 210 px and max 480 px
         self.js("""{
             const r = document.getElementById('sidebar-resizer');
             r.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, button: 0, clientX: 330}));
             window.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, clientX: 90}));
             window.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, clientX: 90}));
         }""")
-        self.until(lambda: self.js("Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 200"))
+        self.until(lambda: self.js("Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 210"))
 
         self.js("""{
             const r = document.getElementById('sidebar-resizer');
@@ -888,7 +888,7 @@ class QtTests(unittest.TestCase):
             window.dispatchEvent(new PointerEvent('pointermove', {bubbles: true, clientX: 800}));
             window.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, clientX: 800}));
         }""")
-        self.until(lambda: self.js("Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 420"))
+        self.until(lambda: self.js("Math.round(document.querySelector('.sidebar').getBoundingClientRect().width) === 480"))
 
         # Double-click resets to default 252 px
         self.js("document.getElementById('sidebar-resizer').dispatchEvent(new MouseEvent('dblclick', {bubbles: true}))")

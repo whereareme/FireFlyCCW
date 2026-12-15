@@ -8,32 +8,40 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_ROOT = REPO_ROOT / "src" / "fireflyccw" / "conversation" / "web"
 
 THEMES = ("classic", "spring", "afterflare", "sam")
-ASSETS = ("classic_card.png", "spring_card.png", "spring_avatar.png", "afterflare_card.png", "afterflare_avatar.png", "sam_card.png", "sam_avatar.png")
+ASSETS = ("classic_card.webp", "spring_card.webp", "spring_avatar.png", "afterflare_card.webp", "afterflare_avatar.png", "sam_card.webp", "sam_avatar.png")
 STAGE_ASSETS = tuple(
-    f"{theme}_bg_{mode}.png"
+    f"{theme}_bg_{mode}.webp"
     for theme in THEMES
     for mode in ("dark", "light")
 )
 
 
-def test_theme_assets_are_non_empty_pngs():
+def _is_valid_image_bytes(name: str, data: bytes) -> bool:
+    if name.endswith(".webp"):
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_theme_assets_are_non_empty_images():
     root = WEB_ROOT / "assets" / "themes"
     for name in ASSETS:
         data = (root / name).read_bytes()
-        assert data[:8] == b"\x89PNG\r\n\x1a\n"
+        assert _is_valid_image_bytes(name, data)
         assert len(data) > 0
 
 
-def test_stage_background_assets_are_2k_pngs():
+def test_stage_background_assets_are_2k_images():
+    from PySide6.QtGui import QImage
+
     root = WEB_ROOT / "assets" / "themes"
     for name in STAGE_ASSETS:
-        data = (root / name).read_bytes()
-        assert data[:8] == b"\x89PNG\r\n\x1a\n"
-        assert len(data) >= 24
-        width = int.from_bytes(data[16:20], "big")
-        height = int.from_bytes(data[20:24], "big")
-        assert width >= 1920
-        assert height >= 1000
+        path = root / name
+        data = path.read_bytes()
+        assert _is_valid_image_bytes(name, data)
+        image = QImage(str(path))
+        assert not image.isNull()
+        assert image.width() >= 1920
+        assert image.height() >= 1000
 
 
 def test_index_has_theme_gallery_switcher_and_csp_safe_markup():

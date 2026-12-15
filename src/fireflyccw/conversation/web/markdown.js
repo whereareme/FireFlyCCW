@@ -272,7 +272,105 @@
     return img;
   }
 
-  function appendInline(parent, text, depth = 0) {
+  const DOI = /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi[:：]\s*)?(10\.\d{4,9}\/[^\s<>"]+)$/i;
+  const BARE_REFERENCE = /\b(?:https?:\/\/|10\.\d{4,9}\/)[^\s<>"`。，；：！？、（）【】《》“”‘’]+/iy;
+
+  function externalLink(url, label = "") {
+    if (!SAFE_URL.test(url)) return null;
+    const link = document.createElement("a");
+    link.href = url;
+    if (link.hostname === "") return null;
+    link.className = "md-link";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    if (label) link.textContent = label;
+    return link;
+  }
+
+  function referenceLink(value, {normalizeDoi = true} = {}) {
+    const doi = normalizeDoi && DOI.exec(value)?.[1];
+    if (!doi) return externalLink(value, value);
+    const link = externalLink(`https://doi.org/${doi}`, doi);
+    link.classList.add("md-doi-link");
+    link.title = "在本地浏览器中打开 DOI";
+    return link;
+  }
+
+  // Keep balanced parentheses in article paths and DOI suffixes, but not surrounding prose.
+  function bareReferenceAt(text, index) {
+    BARE_REFERENCE.lastIndex = index;
+    const match = BARE_REFERENCE.exec(text);
+    if (!match) return null;
+    let value = match[0];
+    const pairs = {"(": ")", "[": "]", "{": "}"}, stack = [];
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (pairs[ch]) stack.push(pairs[ch]);
+      else if (")]}".includes(ch) && stack.pop() !== ch) {
+        value = value.slice(0, i);
+        break;
+      }
+    }
+    value = value.replace(/[.,;:!?'*]+$/, "");
+    const node = referenceLink(value, {normalizeDoi: value.startsWith("10.")});
+    return node && {node, end: index + value.length};
+  }
+
+  const IMPACT = /\bIF(?:\s*[:：]\s*|\s+)(\d+(?:\.\d+)?)\b(?!\.\d)/y;
+  const QUARTILE = /\b(SCI|JCR|SSCI|AHCI|ESCI)\s*(?:[:：]\s*)?(Q[1-4])\b/iy;
+  const CAS = /中科院(?:\s*分区(?:升级版)?(?:\s*[:：])?)?\s*(?:[\u4e00-\u9fff]{2,14}\s*)?[1-4]区(?:\s*Top\b)?/iy;
+  const XR = /新锐(?:\s*(?:2026|分区))?(?:\s*[:：])?\s*(?:[\u4e00-\u9fff]{2,14}\s*)?[1-4]区(?:\s*Top\b)?/iy;
+  const METRIC_CLOSE = {"(": ")", "（": "）", "[": "]"};
+  const METRIC_SEPARATOR = /[,，|/·;；]\s*/y;
+
+  function metricAt(text, index) {
+    const pattern = text[index] === "I" ? IMPACT : text[index] === "中" ? CAS : text[index] === "新" ? XR : QUARTILE;
+    pattern.lastIndex = index;
+    const match = pattern.exec(text);
+    if (!match) return null;
+    const node = document.createElement("span");
+    node.className = "md-metric-badge";
+    if (pattern === IMPACT) {
+      node.classList.add("is-if");
+      node.textContent = `IF ${match[1]}`;
+    } else if (pattern === QUARTILE) {
+      node.classList.add("is-jcr");
+      node.textContent = `${match[1]} ${match[2]}`.toUpperCase();
+    } else {
+      node.classList.add("is-cas");
+      if (pattern === XR) node.classList.add("is-xr");
+      if (/top$/i.test(match[0])) node.classList.add("is-top");
+      node.textContent = match[0].replace(/\s+/g, " ").replace(/\s*top$/i, " Top");
+    }
+    return {node, end: pattern.lastIndex};
+  }
+
+  function metricsAt(text, index) {
+    const close = METRIC_CLOSE[text[index]];
+    if (!close) return metricAt(text, index);
+    let pos = index + 1;
+    while (/\s/.test(text[pos])) pos++;
+    const badges = [];
+    while (pos < text.length) {
+      const metric = metricAt(text, pos);
+      if (!metric) return null;
+      badges.push(metric.node);
+      pos = metric.end;
+      while (/\s/.test(text[pos])) pos++;
+      if (text[pos] === close) {
+        const node = document.createElement("span");
+        node.className = "md-metric-group";
+        node.append(...badges);
+        return {node, end: pos + 1};
+      }
+      METRIC_SEPARATOR.lastIndex = pos;
+      if (!METRIC_SEPARATOR.test(text)) return null;
+      pos = METRIC_SEPARATOR.lastIndex;
+    }
+    return null;
+  }
+
+  function appendInline(parent, text, depth = 0, mode = "markdown") {
     if (!text) return;
     if (depth > 6) {
       parent.append(document.createTextNode(text));
@@ -303,6 +401,15 @@
           let codeText = text.slice(i + ticks, end);
           if (codeText.length >= 2 && codeText.startsWith(" ") && codeText.endsWith(" ") && codeText.trim()) {
             codeText = codeText.slice(1, -1);
+          }
+          if (mode !== "label") {
+            const metric = metricsAt(codeText, 0);
+            const reference = metric?.end === codeText.length ? metric.node : referenceLink(codeText);
+            if (reference || mode === "plain") {
+              parent.append(reference || document.createTextNode(text.slice(i, end + ticks)));
+              i = end + ticks;
+              continue;
+            }
           }
           const code = document.createElement("code");
           code.className = "md-inline-code";
@@ -337,7 +444,7 @@
       }
 
       // Math must be recognized before Markdown escapes/emphasis.
-      if (ch === "$" || (ch === "\\" && (text[i + 1] === "(" || text[i + 1] === "["))) {
+      if (mode !== "plain" && (ch === "$" || ch === "\\")) {
         const formula = findMath(text, i);
         if (formula) {
           flush();
@@ -347,14 +454,14 @@
         }
       }
 
-      if (ch === "\\" && text[i + 1] === "$") {
+      if (mode !== "plain" && ch === "\\" && text[i + 1] === "$") {
         buffer += "$";
         i += 2;
         continue;
       }
 
       // Backslash escape for Markdown punctuation
-      if (ch === "\\" && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|>]/.test(text[i + 1])) {
+      if (mode !== "plain" && ch === "\\" && i + 1 < len && /[\\`*_{}[\]()#+\-.!~|>]/.test(text[i + 1])) {
         buffer += text[i + 1];
         i += 2;
         continue;
@@ -365,7 +472,7 @@
         const image = /^!\[([^\]\r\n]*)\]\(([^)\r\n]*)\)/.exec(text.slice(i));
         if (image) {
           const match = FIGURE_URL.exec(image[2]);
-          if (match) {
+          if (match && mode !== "plain") {
             flush();
             parent.append(figureImage(image[1], match));
           } else {
@@ -377,27 +484,42 @@
       }
 
       // Links: [label](https://...)
-      if (ch === "[") {
+      if (mode !== "label" && ch === "[") {
         const closeBracket = text.indexOf("]", i + 1);
         if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-          const closeParen = text.indexOf(")", closeBracket + 2);
-          if (closeParen !== -1) {
+          let closeParen = closeBracket + 2, level = 1;
+          for (; closeParen < len; closeParen++) {
+            if (text[closeParen] === "(") level++;
+            if (text[closeParen] === ")" && --level === 0) break;
+          }
+          if (closeParen < len) {
             const label = text.slice(i + 1, closeBracket);
             const url = text.slice(closeBracket + 2, closeParen).trim();
-            if (label && SAFE_URL.test(url)) {
+            const link = label && externalLink(url);
+            if (link) {
               flush();
-              const link = document.createElement("a");
-              link.className = "md-link";
-              link.href = url;
-              link.target = "_blank";
-              link.rel = "noopener noreferrer";
-              appendInline(link, label, depth + 1);
+              appendInline(link, label, depth + 1, "label");
               parent.append(link);
               i = closeParen + 1;
               continue;
             }
           }
         }
+      }
+
+      if (mode !== "label" && /[hH1ISsJjAaEe中新(（\[]/.test(ch)) {
+        const token = /[hH1]/.test(ch) ? bareReferenceAt(text, i) : metricsAt(text, i);
+        if (token) {
+          flush();
+          parent.append(token.node);
+          i = token.end;
+          continue;
+        }
+      }
+      if (mode === "plain") {
+        buffer += ch;
+        i++;
+        continue;
       }
 
       // Bold + Italic: ***text*** or ___text___
@@ -408,7 +530,7 @@
           flush();
           const strong = document.createElement("strong");
           const em = document.createElement("em");
-          appendInline(em, text.slice(i + 3, end), depth + 1);
+          appendInline(em, text.slice(i + 3, end), depth + 1, mode);
           strong.append(em);
           parent.append(strong);
           i = end + 3;
@@ -423,7 +545,7 @@
         if (end !== -1) {
           flush();
           const strong = document.createElement("strong");
-          appendInline(strong, text.slice(i + 2, end), depth + 1);
+          appendInline(strong, text.slice(i + 2, end), depth + 1, mode);
           parent.append(strong);
           i = end + 2;
           continue;
@@ -436,7 +558,7 @@
         if (end !== -1) {
           flush();
           const del = document.createElement("del");
-          appendInline(del, text.slice(i + 2, end), depth + 1);
+          appendInline(del, text.slice(i + 2, end), depth + 1, mode);
           parent.append(del);
           i = end + 2;
           continue;
@@ -454,7 +576,7 @@
           if (end !== -1) {
             flush();
             const em = document.createElement("em");
-            appendInline(em, text.slice(i + 1, end), depth + 1);
+            appendInline(em, text.slice(i + 1, end), depth + 1, mode);
             parent.append(em);
             i = end + 1;
             continue;
@@ -1057,5 +1179,24 @@
     renderStreaming(element, source);
   }
 
-  window.fireflyMarkdown = {render: renderMarkdown, renderStreaming};
+  // User messages and library questions stay pre-wrapped, including literal fences.
+  function renderReferences(element) {
+    const text = element.textContent;
+    if (!/(?:https?:\/\/|10\.\d{4,9}\/|\b(?:IF|[SE]?SCI|JCR|AHCI)|中科院|新锐)/i.test(text)) return;
+    const fragment = document.createDocumentFragment();
+    let fence;
+    for (const line of text.split(/(?<=\n)/)) {
+      const marker = isFence(line.trimEnd())?.[1];
+      if (fence || marker) {
+        fragment.append(document.createTextNode(line));
+        if (!fence) fence = new RegExp(`^ {0,3}${marker[0]}{${marker.length},}\\s*$`);
+        else if (fence.test(line)) fence = null;
+      } else {
+        appendInline(fragment, line, 0, "plain");
+      }
+    }
+    element.replaceChildren(fragment);
+  }
+
+  window.fireflyMarkdown = {render: renderMarkdown, renderStreaming, renderReferences, referenceLink};
 })();

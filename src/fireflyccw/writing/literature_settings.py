@@ -18,6 +18,7 @@ DEFAULTS = {
     "openalex": {"api_key": ""},
     "semantic_scholar": {"api_key": ""},
     "crossref": {"mailto": ""},
+    "easyscholar": {"secret_key": "", "auto_lookup": True},
 }
 _LOCKS_GUARD = threading.Lock()
 _LOCKS = {}
@@ -68,6 +69,7 @@ class LiteratureSettings:
             raise ValueError("文献设置数据无效。")
         data = {**existing, **{name: dict(existing[name]) for name in
                               ("openalex", "semantic_scholar", "crossref")}}
+        data["easyscholar"] = {**DEFAULTS["easyscholar"], **existing.get("easyscholar", {})}
         if "version" in payload and (type(payload["version"]) is not int or payload["version"] != 1):
             raise ValueError("文献配置版本无效。")
         if "enabled" in payload:
@@ -78,7 +80,7 @@ class LiteratureSettings:
             if not isinstance(payload["source"], str) or payload["source"] not in SOURCES:
                 raise ValueError("文献源无效。")
             data["source"] = payload["source"]
-        for provider in ("openalex", "semantic_scholar"):
+        for provider in ("openalex", "semantic_scholar", "easyscholar"):
             if provider not in payload:
                 continue
             form = payload[provider]
@@ -87,9 +89,14 @@ class LiteratureSettings:
             clear = form.get("clear_key", False)
             if type(clear) is not bool:
                 raise ValueError("清除密钥标记必须为布尔值。")
-            key = validate_key(form.get("api_key", ""))
+            field = "secret_key" if provider == "easyscholar" else "api_key"
+            key = validate_key(form.get(field, ""))
             if clear or key:
-                data[provider]["api_key"] = "" if clear else key
+                data[provider][field] = "" if clear else key
+            if provider == "easyscholar" and "auto_lookup" in form:
+                if type(form["auto_lookup"]) is not bool:
+                    raise ValueError("EasyScholar 自动查询开关必须为布尔值。")
+                data[provider]["auto_lookup"] = form["auto_lookup"]
         if "crossref" in payload:
             form = payload["crossref"]
             if not isinstance(form, dict):
@@ -103,6 +110,8 @@ class LiteratureSettings:
         for provider in ("openalex", "semantic_scholar"):
             if not data[provider]["api_key"]:
                 data[provider]["api_key"] = validate_key(self.environ.get(f"{provider.upper()}_API_KEY", ""))
+        if not data["easyscholar"]["secret_key"]:
+            data["easyscholar"]["secret_key"] = validate_key(self.environ.get("EASYSCHOLAR_SECRET_KEY", ""))
         if not data["crossref"]["mailto"]:
             try:
                 data["crossref"]["mailto"] = validate_mailto(self.environ.get("CROSSREF_MAILTO", ""))
@@ -119,6 +128,12 @@ class LiteratureSettings:
                 "has_key": has_key,
                 "key_source": "saved" if self.data[provider]["api_key"] else "env" if has_key else "none",
             }
+        es_key = config["easyscholar"]["secret_key"]
+        result["easyscholar"] = {
+            "has_key": bool(es_key),
+            "key_source": "saved" if self.data["easyscholar"]["secret_key"] else "env" if es_key else "none",
+            "auto_lookup": bool(config["easyscholar"]["auto_lookup"]),
+        }
         mailto = config["crossref"]["mailto"]
         result["crossref"] = {
             "mailto": mailto,

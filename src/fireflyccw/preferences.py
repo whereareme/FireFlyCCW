@@ -3,10 +3,12 @@
 import json
 import os
 import re
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
+from fireflyccw.api_profiles import DATA_ROOT
 from fireflyccw.autostart import (
     get_autostart_enabled,
     is_autostart_supported,
@@ -36,6 +38,8 @@ from fireflyccw.storage_cache import (
 from fireflyccw import updater
 
 
+RENDERING_MODES = ("auto", "compatible", "hardware")
+DEFAULT_RENDERING_MODE = "auto"
 DEFAULT_FONT_SIZE = 15
 MIN_FONT_SIZE = 12
 MAX_FONT_SIZE = 22
@@ -70,6 +74,25 @@ DEFAULT_MOUSE_FOLLOW_RANGE = 0
 MIN_MOUSE_FOLLOW_RANGE = 0
 MAX_MOUSE_FOLLOW_RANGE = 1500
 MOUSE_FOLLOW_FULLSCREEN = -1
+
+
+def read_saved_rendering_mode(root: Path = DATA_ROOT) -> str:
+    """Read the top-level QSettings key before QApplication initializes WebEngine."""
+    try:
+        with (Path(root) / "preferences.ini").open(encoding="utf-8-sig") as ini:
+            general = True
+            for line in ini:
+                line = line.strip()
+                if line.startswith("["):
+                    general = line.lower() == "[general]"
+                    continue
+                key, _, value = line.partition("=")
+                if general and key.strip() == "rendering_mode":
+                    mode = value.strip()
+                    return mode if mode in RENDERING_MODES else DEFAULT_RENDERING_MODE
+    except (OSError, UnicodeError):
+        pass
+    return DEFAULT_RENDERING_MODE
 
 
 def normalize_mouse_follow_range(value) -> int | None:
@@ -432,6 +455,9 @@ class PreferencesBridge(QObject):
         start_mode = self.settings.value("start_mode", "chat")
         if not isinstance(start_mode, str) or start_mode not in {"chat", "writing", "code"}:
             start_mode = "chat"
+        rendering_mode = self.settings.value("rendering_mode", DEFAULT_RENDERING_MODE)
+        if rendering_mode not in RENDERING_MODES:
+            rendering_mode = DEFAULT_RENDERING_MODE
         chat_expression_frequency = normalize_chat_expression_frequency(
             self.settings.value("chat_expression_frequency", DEFAULT_CHAT_EXPRESSION_FREQUENCY)
         )
@@ -562,6 +588,7 @@ class PreferencesBridge(QObject):
             avatar_width = 430
         return {
             "start_mode": start_mode,
+            "rendering_mode": rendering_mode,
             "chat_expression_frequency": chat_expression_frequency,
             "code_default_mode": code_default_mode,
             "code_permission_mode": code_permission_mode,
@@ -657,6 +684,10 @@ class PreferencesBridge(QObject):
             stored = _parse_firefly_theme(value)
             if stored is None:
                 return self.result(False, "流萤形态主题无效。")
+        elif name == "rendering_mode":
+            if not isinstance(value, str) or value not in RENDERING_MODES:
+                return self.result(False, "渲染模式无效，请选择自动、兼容或硬件模式。")
+            stored = value
         elif name == "code_default_mode":
             if not isinstance(value, str) or value not in CODE_DEFAULT_MODES:
                 return self.result(False, "编程默认模式无效。")
@@ -705,11 +736,11 @@ class PreferencesBridge(QObject):
         if name in {"color_preset", "firefly_theme"}:
             self.paletteChanged.emit(json.dumps(_active_palette(current), ensure_ascii=False))
         self.changed.emit(snapshot)
-        return self.result(
-            True,
-            "已保存。下次启动生效。" if name == "start_mode" else "已保存并生效。",
-            preferences=current,
-        )
+        message = {
+            "start_mode": "已保存。下次启动生效。",
+            "rendering_mode": "渲染模式已保存，重启应用后生效。",
+        }.get(name, "已保存并生效。")
+        return self.result(True, message, preferences=current)
 
     @Slot(str, str, result=str)
     def save(self, name, value):
@@ -779,6 +810,8 @@ class PreferencesBridge(QObject):
         if preset is None or any(value is None for value in colors.values()):
             return self.result(False, "配色值无效。")
         updates = {"firefly_theme": firefly_theme, "color_preset": preset, **colors}
+        if all(current[key] == value for key, value in updates.items()):
+            return self.result(True, "配色已保存并生效。", preferences=current)
         old = {key: self.settings.value(key) for key in updates}
         for key, value in updates.items():
             self.settings.setValue(key, value)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import http.client
 import importlib.metadata
@@ -12,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -27,7 +30,20 @@ DEFAULT_MANIFEST_URL = (
 )
 GITHUB_RELEASES_URL = "https://api.github.com/repos/whereareme/FireFlyCCW/releases/latest"
 DEFAULT_RELEASE_PAGE = "https://github.com/whereareme/FireFlyCCW/releases/latest"
-GITHUB_MIRRORS = ("https://gh-proxy.com/", "https://ghfast.top/")
+GITHUB_MIRRORS = (
+    "https://hk.gh-proxy.org/",
+    "https://cdn.gh-proxy.org/",
+    "https://gh-proxy.org/",
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+)
+_READ_CHUNK_SIZE = 128 * 1024
+_CHUNKED_MIN_BYTES = 2 * 1024 * 1024
+_CHUNKED_MAX_WORKERS = 4
+_LOW_SPEED_MIN_BYTES_PER_SEC = 48 * 1024
+_LOW_SPEED_GRACE_SECONDS = 8.0
+_LOW_SPEED_WINDOW_SECONDS = 6.0
+_PROGRESS_INTERVAL_SECONDS = 0.25
 PYPI_MIRRORS = (
     "https://pypi.tuna.tsinghua.edu.cn/simple",
     "https://mirrors.aliyun.com/pypi/simple/",
@@ -142,6 +158,17 @@ def _safe_url(value, *, required=False):
     return validate_update_url(str(value))
 
 
+def _check_https_response(request_url: str, response) -> str:
+    final_url = response.geturl() if hasattr(response, "geturl") else request_url
+    validate_update_url(final_url)
+    if (
+        urllib.parse.urlsplit(request_url).scheme.lower() == "https"
+        and urllib.parse.urlsplit(final_url).scheme.lower() != "https"
+    ):
+        raise UpdateError("更新地址禁止从 HTTPS 降级到 HTTP。")
+    return final_url
+
+
 def _fetch_bytes(url: str, *, timeout: int) -> bytes:
     try:
         request = urllib.request.Request(
@@ -149,10 +176,7 @@ def _fetch_bytes(url: str, *, timeout: int) -> bytes:
             headers={"User-Agent": f"FireFlyCCW/{current_app_version()}"},
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            final_url = response.geturl() if hasattr(response, "geturl") else url
-            validate_update_url(final_url)
-            if urllib.parse.urlsplit(url).scheme.lower() == "https" and urllib.parse.urlsplit(final_url).scheme.lower() != "https":
-                raise UpdateError("更新地址禁止从 HTTPS 降级到 HTTP。")
+            _check_https_response(url, response)
             return response.read()
     except urllib.error.HTTPError as error:
         failure = UpdateError(f"更新服务器返回 HTTP {error.code}。")
@@ -160,6 +184,30 @@ def _fetch_bytes(url: str, *, timeout: int) -> bytes:
         raise failure from None
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, UnicodeDecodeError, ValueError):
         raise UpdateError("无法连接更新服务器，请检查网络后重试。") from None
+
+
+def _race_candidates(candidates: list[str], worker: Callable[[str], object]):
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return worker(candidates[0])
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(len(candidates), 6),
+        thread_name_prefix="firefly-update-race",
+    )
+    futures = [executor.submit(worker, candidate) for candidate in candidates]
+    last_error = None
+    try:
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                return future.result()
+            except UpdateError as error:
+                last_error = error
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    if last_error is not None:
+        raise last_error
+    raise UpdateError("无法连接更新服务器，请检查网络后重试。")
 
 
 def _github_candidate_urls(url: str, *, allow_mirrors: bool = True, environ=None) -> list[str]:
@@ -222,12 +270,13 @@ def _github_manifest(release: dict) -> dict:
     checksums_map = {}
     if checksums and (wheel is not None or requirements is not None):
         checksum_text = None
-        for candidate in _github_candidate_urls(checksums["url"]):
-            try:
-                checksum_text = _fetch_bytes(candidate, timeout=15).decode("utf-8", "replace")
-                break
-            except UpdateError:
-                continue
+        try:
+            checksum_text = _race_candidates(
+                _github_candidate_urls(checksums["url"]),
+                lambda candidate: _fetch_bytes(candidate, timeout=10).decode("utf-8", "replace"),
+            )
+        except UpdateError:
+            checksum_text = None
         if checksum_text is not None:
             checksums_map = _parse_checksums(checksum_text)
     if wheel is not None:
@@ -304,12 +353,14 @@ def resolve_update_manifest(feed_url: str | None = None) -> dict:
     custom = feed_url or os.environ.get("FIREFLY_UPDATE_URL")
     url = validate_update_url(custom or DEFAULT_MANIFEST_URL)
     if not custom:
-        for candidate in _github_candidate_urls(DEFAULT_MANIFEST_URL):
-            try:
-                return _normalize_manifest(_fetch_json(candidate, timeout=10))
-            except UpdateError:
-                continue
-        return _normalize_manifest(_github_manifest(_fetch_json(GITHUB_RELEASES_URL, timeout=12)))
+        candidates = _github_candidate_urls(DEFAULT_MANIFEST_URL)
+        try:
+            return _race_candidates(
+                candidates,
+                lambda candidate: _normalize_manifest(_fetch_json(candidate, timeout=8)),
+            )
+        except UpdateError:
+            return _normalize_manifest(_github_manifest(_fetch_json(GITHUB_RELEASES_URL, timeout=12)))
     try:
         return _normalize_manifest(_fetch_json(url))
     except UpdateError as error:
@@ -403,6 +454,313 @@ def _find_uv(bundle_root: Path | None = None, environ=None) -> Path | None:
     return next((path.resolve() for path in candidates if path.is_file()), None)
 
 
+class _RangeUnsupported(Exception):
+    """Raised when a server ignores Range headers during chunked download."""
+
+
+def _format_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{max(1, num_bytes // 1024)} KB"
+
+
+def _format_speed(bps: float) -> str:
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{max(0, int(bps))} B/s"
+
+
+def _format_download_progress(filename: str, downloaded: int, total: int, bps: float) -> str:
+    speed = _format_speed(bps) if bps > 0 else "测速中"
+    if total > 0:
+        return f"正在下载 {filename}（{_format_size(downloaded)} / {_format_size(total)} · {speed}）…"
+    return f"正在下载 {filename}（{_format_size(downloaded)} · {speed}）…"
+
+
+def _parse_content_range_total(header: str) -> int:
+    match = re.search(r"/(\d+)\s*$", str(header or ""))
+    return int(match.group(1)) if match else 0
+
+
+def _response_status(response) -> int:
+    status = getattr(response, "status", None)
+    if status is None and hasattr(response, "getcode"):
+        status = response.getcode()
+    try:
+        return int(status) if status is not None else 200
+    except (TypeError, ValueError):
+        return 200
+
+
+def _probe_candidate(url: str, *, timeout: float = 5.0) -> dict | None:
+    started = time.monotonic()
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"FireFlyCCW/{current_app_version()}",
+            "Range": "bytes=0-0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            _check_https_response(url, response)
+            status = _response_status(response)
+            if status not in (200, 206):
+                return None
+            headers = getattr(response, "headers", {}) or {}
+            content_type = str(headers.get("Content-Type") or "").lower()
+            if content_type.startswith("text/html"):
+                return None
+            if status == 206:
+                total = _parse_content_range_total(headers.get("Content-Range", ""))
+                supports_range = total > 0
+            else:
+                try:
+                    total = int(headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+                accept_ranges = str(headers.get("Accept-Ranges") or "").lower()
+                supports_range = "bytes" in accept_ranges and total > 0
+            response.read(1)
+            return {
+                "url": url,
+                "ttfb": time.monotonic() - started,
+                "total": total,
+                "supports_range": supports_range,
+            }
+    except Exception:
+        return None
+
+
+def _order_candidates(candidates: list[str], *, probe_timeout: float = 5.0) -> list[dict]:
+    if len(candidates) <= 1:
+        return [{"url": c, "ttfb": 0.0, "total": 0, "supports_range": False} for c in candidates]
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(len(candidates), 6),
+        thread_name_prefix="firefly-update-probe",
+    )
+    future_to_url = {
+        executor.submit(_probe_candidate, candidate, timeout=probe_timeout): candidate
+        for candidate in candidates
+    }
+    probed: list[dict] = []
+    pending = set(future_to_url)
+    deadline = time.monotonic() + probe_timeout
+    grace_deadline: float | None = None
+    try:
+        while pending:
+            now = time.monotonic()
+            limit = min(deadline, grace_deadline) if grace_deadline is not None else deadline
+            wait_for = limit - now
+            if wait_for <= 0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=wait_for,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for future in done:
+                try:
+                    info = future.result()
+                except Exception:
+                    info = None
+                if info is not None:
+                    probed.append(info)
+                    if grace_deadline is None:
+                        grace_deadline = time.monotonic() + 0.45
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    probed.sort(key=lambda item: (0 if item["supports_range"] else 1, item["ttfb"]))
+    seen = {item["url"] for item in probed}
+    for candidate in candidates:
+        if candidate not in seen:
+            probed.append({"url": candidate, "ttfb": float("inf"), "total": 0, "supports_range": False})
+    return probed
+
+
+def _download_chunked(
+    candidate: str,
+    partial: Path,
+    *,
+    total: int,
+    timeout: int,
+    stage: str,
+    filename: str,
+    progress: Callable[[str, int, str], None] | None,
+    has_fallback: bool,
+) -> None:
+    workers = min(_CHUNKED_MAX_WORKERS, max(2, total // _CHUNKED_MIN_BYTES))
+    part_size = (total + workers - 1) // workers
+    ranges = []
+    for index in range(workers):
+        start = index * part_size
+        if start >= total:
+            break
+        end = min(total - 1, start + part_size - 1)
+        ranges.append((start, end))
+
+    with partial.open("wb") as output:
+        output.truncate(total)
+
+    io_lock = threading.Lock()
+    state_lock = threading.Lock()
+    abort_event = threading.Event()
+    started = time.monotonic()
+    state = {
+        "downloaded": 0,
+        "last_emit": 0.0,
+        "window_start": started,
+        "window_bytes": 0,
+    }
+    socket_timeout = min(timeout, 20) if has_fallback else timeout
+
+    def report_progress(delta: int, force: bool = False) -> None:
+        now = time.monotonic()
+        with state_lock:
+            state["downloaded"] += delta
+            state["window_bytes"] += delta
+            downloaded = state["downloaded"]
+            window_elapsed = now - state["window_start"]
+            elapsed = max(0.001, now - started)
+            if has_fallback and elapsed >= _LOW_SPEED_GRACE_SECONDS and window_elapsed >= _LOW_SPEED_WINDOW_SECONDS:
+                recent_bps = state["window_bytes"] / window_elapsed
+                state["window_start"] = now
+                state["window_bytes"] = 0
+                if recent_bps < _LOW_SPEED_MIN_BYTES_PER_SEC:
+                    abort_event.set()
+                    raise UpdateError("当前镜像下载过慢，正在切换更快的源。")
+            if progress and (force or now - state["last_emit"] >= _PROGRESS_INTERVAL_SECONDS):
+                state["last_emit"] = now
+                bps = downloaded / elapsed
+                pct = min(99, int(downloaded * 100 / total)) if total else 0
+                progress(stage, pct, _format_download_progress(filename, downloaded, total, bps))
+
+    def fetch_range(start: int, end: int, handle) -> None:
+        pos = start
+        retries = 0
+        while pos <= end:
+            if abort_event.is_set():
+                return
+            request = urllib.request.Request(
+                candidate,
+                headers={
+                    "User-Agent": f"FireFlyCCW/{current_app_version()}",
+                    "Range": f"bytes={pos}-{end}",
+                },
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+                    _check_https_response(candidate, response)
+                    if _response_status(response) != 206:
+                        raise _RangeUnsupported("Server did not return HTTP 206")
+                    while pos <= end:
+                        if abort_event.is_set():
+                            return
+                        remaining = end - pos + 1
+                        chunk = response.read(min(_READ_CHUNK_SIZE, remaining))
+                        if not chunk:
+                            break
+                        if len(chunk) > remaining:
+                            chunk = chunk[:remaining]
+                        with io_lock:
+                            handle.seek(pos)
+                            handle.write(chunk)
+                        pos += len(chunk)
+                        report_progress(len(chunk))
+                if pos <= end:
+                    raise OSError("Unexpected EOF during chunked download")
+            except (_RangeUnsupported, UpdateError):
+                abort_event.set()
+                raise
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, http.client.HTTPException) as error:
+                retries += 1
+                if retries > 2 or abort_event.is_set():
+                    abort_event.set()
+                    raise error
+
+    with partial.open("r+b") as shared_handle:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(ranges),
+            thread_name_prefix="firefly-update-chunk",
+        ) as executor:
+            futures = [executor.submit(fetch_range, start, end, shared_handle) for start, end in ranges]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+
+def _download_stream(
+    candidate: str,
+    partial: Path,
+    *,
+    timeout: int,
+    stage: str,
+    filename: str,
+    progress: Callable[[str, int, str], None] | None,
+    has_fallback: bool,
+    resume: bool,
+) -> bool:
+    headers = {"User-Agent": f"FireFlyCCW/{current_app_version()}"}
+    existing = partial.stat().st_size if (resume and partial.is_file()) else 0
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+    socket_timeout = min(timeout, 20) if has_fallback else timeout
+    request = urllib.request.Request(candidate, headers=headers)
+    supports_range = False
+    with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+        _check_https_response(candidate, response)
+        status = _response_status(response)
+        resp_headers = getattr(response, "headers", {}) or {}
+        content_range = str(resp_headers.get("Content-Range") or "")
+        accept_ranges = str(resp_headers.get("Accept-Ranges") or "").lower()
+        resuming = existing > 0 and status == 206 and content_range.startswith(f"bytes {existing}-")
+        supports_range = status == 206 or "bytes" in accept_ranges
+        if resuming:
+            total = _parse_content_range_total(content_range)
+            if not total:
+                try:
+                    total = existing + int(resp_headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+            downloaded = existing
+            mode = "ab"
+        else:
+            try:
+                total = int(resp_headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            downloaded = 0
+            mode = "wb"
+        started = time.monotonic()
+        session_bytes = 0
+        window_start = started
+        window_bytes = 0
+        last_emit = 0.0
+        with partial.open(mode) as output:
+            while chunk := response.read(_READ_CHUNK_SIZE):
+                output.write(chunk)
+                downloaded += len(chunk)
+                session_bytes += len(chunk)
+                window_bytes += len(chunk)
+                now = time.monotonic()
+                elapsed = max(0.001, now - started)
+                window_elapsed = now - window_start
+                if has_fallback and elapsed >= _LOW_SPEED_GRACE_SECONDS and window_elapsed >= _LOW_SPEED_WINDOW_SECONDS:
+                    recent_bps = window_bytes / window_elapsed
+                    window_start = now
+                    window_bytes = 0
+                    if recent_bps < _LOW_SPEED_MIN_BYTES_PER_SEC:
+                        raise UpdateError("当前镜像下载过慢，正在切换更快的源。")
+                if progress and (now - last_emit >= _PROGRESS_INTERVAL_SECONDS or (total and downloaded >= total)):
+                    last_emit = now
+                    pct = min(100, int(downloaded * 100 / total)) if total else 0
+                    progress(stage, pct, _format_download_progress(filename, downloaded, total, session_bytes / elapsed))
+    return supports_range
+
+
 def _download(
     url: str,
     path: Path,
@@ -423,27 +781,58 @@ def _download(
         except OSError:
             pass
     candidates = _github_candidate_urls(validate_update_url(url))
+    if len(candidates) > 1 and progress:
+        progress(stage, 0, f"正在测速选择最快下载源 ({path.name})…")
+    ordered = _order_candidates(candidates)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(path.suffix + ".part")
     last_error = None
     hash_mismatch = False
-    for candidate in candidates:
+    allow_resume = False
+    for index, info in enumerate(ordered):
+        candidate = info["url"]
+        has_fallback = index < len(ordered) - 1
+        used_chunked = False
         try:
-            request = urllib.request.Request(candidate, headers={"User-Agent": f"FireFlyCCW/{current_app_version()}"})
-            with urllib.request.urlopen(request, timeout=timeout) as response, partial.open("wb") as output:
-                final_url = response.geturl() if hasattr(response, "geturl") else candidate
-                validate_update_url(final_url)
-                if urllib.parse.urlsplit(candidate).scheme.lower() == "https" and urllib.parse.urlsplit(final_url).scheme.lower() != "https":
-                    raise UpdateError("下载地址禁止从 HTTPS 降级到 HTTP。")
-                total = int(response.headers.get("Content-Length") or 0)
-                downloaded = 0
-                while chunk := response.read(1024 * 1024):
-                    output.write(chunk)
-                    downloaded += len(chunk)
-                    if progress:
-                        progress(stage, int(downloaded * 100 / total) if total else 0, f"正在下载 {path.name}…")
+            if info["supports_range"] and info["total"] >= _CHUNKED_MIN_BYTES and not allow_resume:
+                used_chunked = True
+                try:
+                    _download_chunked(
+                        candidate,
+                        partial,
+                        total=info["total"],
+                        timeout=timeout,
+                        stage=stage,
+                        filename=path.name,
+                        progress=progress,
+                        has_fallback=has_fallback,
+                    )
+                except _RangeUnsupported:
+                    used_chunked = False
+                    allow_resume = _download_stream(
+                        candidate,
+                        partial,
+                        timeout=timeout,
+                        stage=stage,
+                        filename=path.name,
+                        progress=progress,
+                        has_fallback=has_fallback,
+                        resume=False,
+                    )
+            else:
+                allow_resume = _download_stream(
+                    candidate,
+                    partial,
+                    timeout=timeout,
+                    stage=stage,
+                    filename=path.name,
+                    progress=progress,
+                    has_fallback=has_fallback,
+                    resume=allow_resume,
+                )
             if sha256 and sha256_file(partial).lower() != sha256.lower():
                 partial.unlink(missing_ok=True)
+                allow_resume = False
                 hash_mismatch = True
                 logger.warning("update download sha256 mismatch candidate=%s file=%s", candidate, path.name)
                 continue
@@ -452,8 +841,20 @@ def _download(
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, http.client.HTTPException, UnicodeDecodeError, ValueError, UpdateError) as error:
             last_error = error
             logger.warning("update download attempt failed candidate=%s error=%s", candidate, error)
-            partial.unlink(missing_ok=True)
+            partial_size = partial.stat().st_size if partial.is_file() else 0
+            can_keep_partial = (
+                not used_chunked
+                and info["supports_range"]
+                and partial_size > 0
+                and (not info["total"] or partial_size < info["total"])
+            )
+            if can_keep_partial:
+                allow_resume = True
+            else:
+                partial.unlink(missing_ok=True)
+                allow_resume = False
     else:
+        partial.unlink(missing_ok=True)
         path.unlink(missing_ok=True)
         if hash_mismatch and last_error is None:
             raise UpdateError(f"{path.name} SHA-256 校验失败，更新已停止。")
@@ -487,12 +888,13 @@ def _manifest_hashes(manifest: dict) -> dict[str, str]:
         if not manifest.get("checksums_url"):
             raise UpdateError("更新清单缺少必需的 SHA-256。")
         checksum_text = None
-        for candidate in _github_candidate_urls(manifest["checksums_url"]):
-            try:
-                checksum_text = _fetch_bytes(candidate, timeout=15).decode("utf-8", "replace")
-                break
-            except UpdateError:
-                continue
+        try:
+            checksum_text = _race_candidates(
+                _github_candidate_urls(manifest["checksums_url"]),
+                lambda candidate: _fetch_bytes(candidate, timeout=10).decode("utf-8", "replace"),
+            )
+        except UpdateError:
+            checksum_text = None
         if checksum_text is None:
             raise UpdateError("无法下载 SHA-256 校验文件。")
         for name, value in _parse_checksums(checksum_text).items():

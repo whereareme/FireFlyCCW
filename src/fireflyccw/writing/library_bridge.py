@@ -9,7 +9,10 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from types import FunctionType
 from uuid import uuid4
@@ -25,20 +28,32 @@ from fireflyccw.thinking import safe_detail
 
 from . import pdf_layout
 from .journal_metrics import METRIC_FIELDS, lookup_journal_metrics
+from .journal_metrics_db import (
+    get_metrics_db_status, get_partition_scheme, import_metrics_file, set_partition_scheme, sync_online_metrics,
+)
 from .library_ai import (
-    LibraryAiError, answer_library_question, batch_translate_items, batch_translate_pdf_pages,
-    extract_paper_context_for_qa, inspect_pdf_attachment, list_available_models, resolve_library_model,
+    LibraryAiError, answer_library_question, answer_pdf_figure_question, batch_translate_items, batch_translate_pdf_pages,
+    inspect_pdf_attachment, list_available_models, parse_reader_question, prepare_library_qa_contexts,
+    resolve_library_model, scan_abbreviations, translate_docx_page,
     translate_figure_in_page_image, translate_item_metadata, translate_pdf_layout_blocks, translate_text_selection,
 )
 from .library_connectors import (
-    ConnectorError, detect_all_managers, format_citation, import_reference_file,
-    lookup_reference_metadata, push_item_to_zotero_web_api, sync_source_into_store,
+    ConnectorError, detect_all_managers, find_endnote_executable, format_citation, format_endnote_enw,
+    import_reference_file, local_source_signature, lookup_reference_metadata, push_item_to_zotero_web_api,
+    push_items_to_endnote, sync_source_into_store,
 )
-from .library_store import ITEM_FIELDS, _public_config, open_library_store
+from .library_store import (
+    ITEM_FIELDS, LIBRARY_DIR_NAME, LiteratureLibraryStore, _public_config, list_enabled_local_sources, open_library_store,
+)
 from .literature_settings import validate_key
 from .pdf_layout import (
-    PdfLayoutError, extract_pdf_outline, extract_pdf_page_layout, extract_selection_context,
-    get_pdf_page_sizes, resolve_pdf_point_selection,
+    PdfLayoutError, extract_cross_page_context, extract_pdf_abbreviations, extract_pdf_outline,
+    extract_pdf_page_layout, extract_selection_context, get_pdf_page_sizes, render_pdf_region,
+    resolve_pdf_point_selection,
+)
+from .word_reader import (
+    DOCX_MIME, LEGACY_DOC_ERROR, WordReaderError, docx_page_edges, extract_docx_context,
+    extract_docx_figure_bytes, get_docx_page, inspect_docx_attachment, is_docx_path, parse_docx_document,
 )
 
 MAX_PDF_BINARY_BYTES = 50 * 1024 * 1024
@@ -47,7 +62,7 @@ _ANNOTATION_LABELS = {"yellow": "黄", "green": "绿", "blue": "蓝", "pink": "�
 _PICKERS = {
     "endnote_local": ("选择 EndNote 文库文件", "EndNote 文库 (*.enl *.eni);;所有文件 (*)"),
     "endnote_xml": ("选择 EndNote XML 文件", "EndNote XML (*.xml);;所有文件 (*)"),
-    "import_file": ("导入文献文件", "文献与 PDF (*.bib *.ris *.enw *.xml *.json *.pdf *.enl *.sqlite);;所有文件 (*)"),
+    "import_file": ("导入文献文件", "文献与附件 (*.bib *.ris *.enw *.xml *.json *.pdf *.docx *.enl *.sqlite);;所有文件 (*)"),
     "attachment": ("选择文献附件", "常用文献附件 (*.pdf *.docx *.doc *.xlsx *.csv *.png *.jpg *.md *.txt);;所有文件 (*)"),
 }
 _ADD_FIELDS = (set(ITEM_FIELDS) - {"is_read", "last_opened_at", "trashed", "trashed_at"}) | {"auto_enrich_metrics"}
@@ -78,6 +93,11 @@ def _payload(raw):
 
 def _sync_source(store, source_id):
     try:
+        source = store.get_source(source_id)
+        if source and source["source_type"] in ("endnote_local", "zotero_local"):
+            # A write during the snapshot must still be visible to the next poll.
+            sig = local_source_signature(source["source_type"], source["location"])
+            return sync_source_into_store(store, source_id, source_signature=sig)
         return sync_source_into_store(store, source_id)
     except ConnectorError as error:
         message = _public_error(_public_config(str(error), store.get_source_secret(source_id)))
@@ -103,12 +123,47 @@ def _require_pdf_thread():
         raise _LibraryError("请在主线程读取 PDF。")
 
 
+def _attachment_type(entry):
+    path = Path(entry.get("file_path") or entry.get("filename") or "")
+    mime = entry.get("mime_type") or ""
+    if is_docx_path(path, mime):
+        return "docx"
+    if path.suffix.lower() == ".pdf" or mime.lower() == "application/pdf":
+        return "pdf"
+    return ""
+
+
+def _readable_attachment(store, attachment_id):
+    entry = _attachment(store, attachment_id, local_only=True)
+    kind = _attachment_type(entry)
+    if Path(entry["file_path"]).suffix.lower() == ".doc":
+        raise WordReaderError(LEGACY_DOC_ERROR)
+    if not kind:
+        raise _LibraryError("请选择本地 PDF 或 Word (.docx) 附件。")
+    if kind == "pdf":
+        _require_pdf_thread()
+    return {**entry, "doc_type": kind}
+
+
 def _pdf_attachment(store, attachment_id):
     _require_pdf_thread()
+    return _local_pdf_attachment(store, attachment_id)
+
+
+def _local_pdf_attachment(store, attachment_id):
     entry = _attachment(store, attachment_id, local_only=True)
-    if Path(entry["file_path"]).suffix.lower() != ".pdf" and entry["mime_type"] != "application/pdf":
+    if _attachment_type(entry) != "pdf":
         raise _LibraryError("请选择本地 PDF 附件。")
     return entry
+
+
+def _sibling(entry, attachment_id):
+    kind = _attachment_type(entry)
+    return {
+        "id": entry["id"], "filename": entry.get("filename") or Path(entry.get("file_path") or "").name,
+        "mime_type": entry.get("mime_type") or "", "is_current": entry["id"] == attachment_id,
+        "is_pdf": kind == "pdf", "is_docx": kind == "docx", "is_readable": bool(kind),
+    }
 
 
 def _cached_translation(store, attachment_id, layout):
@@ -143,6 +198,163 @@ def _read_viewer_pdf(reader, file_path, *args, **kwargs):
         source = _with_prepared_pdf(pdf_layout._pdf_source, MAX_PDF_BYTES=size)
         reader = _with_prepared_pdf(reader, _pdf_source=source)
     return reader(file_path, *args, **kwargs)
+
+
+def _pdf_page_fields(store, attachment_id, view):
+    return {
+        "width": view["page_width"], "height": view["page_height"],
+        "translation": _cached_translation(store, attachment_id, view),
+        "translated_pages": store.list_translated_pages(attachment_id),
+        "annotations": store.list_pdf_annotations(attachment_id, page_number=view["page_number"]),
+    }
+
+
+def _pdf_page(store, attachment_id, view):
+    return {"attachment_id": attachment_id, **view, **_pdf_page_fields(store, attachment_id, view)}
+
+
+class _PdfCacheReader(LiteratureLibraryStore):
+    """GUI-only read connection. Never migrate, write or wait for a SQLite lock."""
+
+    def __init__(self, root):
+        self.root = root
+        path = Path(root).absolute() / LIBRARY_DIR_NAME / "library.sqlite"
+        self.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute("SELECT 1 FROM attachments LIMIT 0")
+        except sqlite3.Error:
+            self.close()
+            raise
+
+    def response(self, request_id, attachment_id, page_number, include_image):
+        att = self.get_attachment(attachment_id)
+        if not att or att["link_mode"] == "external_url" or _attachment_type(att) != "pdf":
+            return None
+        cached = pdf_layout.cached_pdf_page_layout(att["file_path"], page_number, include_image=include_image)
+        if cached is None:
+            return None
+        fields = {"attachment_id": attachment_id, **_pdf_page_fields(self, attachment_id, cached.layout)}
+        # _encode_image emits only an ASCII data URI and base64. Copy it once,
+        # without re-escaping megabytes or widening the string for non-ASCII text.
+        return "".join(('{"ok":true,"cached":true,"request_id":', json.dumps(request_id),
+                        ',"page":{', cached.json_fields, ",", json.dumps(fields, allow_nan=False)[1:-1],
+                        ',"image_data_url":"', cached.layout["image_data_url"], '"}}'))
+
+
+@dataclass
+class _PdfRequest:
+    bridge: LibraryBridge
+    root: Path
+    request_id: str
+    attachment_id: str
+    page_number: int
+    include_image: bool
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+    def payload(self, **result):
+        return {"request_id": self.request_id, "attachment_id": self.attachment_id,
+                "page_number": self.page_number, **result}
+
+    def read(self):
+        try:
+            with open_library_store(self.root) as store:
+                att = _local_pdf_attachment(store, self.attachment_id)
+                view = _read_viewer_pdf(
+                    extract_pdf_page_layout, att["file_path"], self.page_number,
+                    include_image=self.include_image, cancel_event=self.cancel,
+                )
+                return self.payload(ok=True, page=_pdf_page(store, self.attachment_id, view))
+        except (_LibraryError, PdfLayoutError) as exc:
+            error = _public_error(exc)
+        except sqlite3.Error:
+            error = "无法读写文献库，请检查文献库状态。"
+        except Exception:
+            error = "无法读取 PDF 页面。"
+        return self.payload(ok=False, error=error)
+
+
+class _PdfPageQueue:
+    """One PDFium worker across windows. Only the drain job enters the executor."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = OrderedDict()
+        self.cancelled = deque()
+        self.executor = None
+        self.running = False
+
+    def _start(self):
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="library-pdf")
+        if not self.running:
+            self.executor.submit(self._drain)
+            self.running = True
+
+    def prepare(self):
+        # Pay the OS thread startup cost before the first scroll event.
+        with self.lock:
+            if self.executor is None:
+                self._start()
+
+    def submit(self, request):
+        key = (request.bridge, request.attachment_id, request.page_number)
+        with self.lock:
+            if request.bridge._stopping:
+                raise _LibraryError("文献库正在关闭。")
+            dropped = self.pending.pop(key, None)
+            self.pending[key] = request
+            if len(self.pending) > 6:
+                _, dropped = self.pending.popitem(last=False)
+            if dropped:
+                dropped.cancel.set()
+                self.cancelled.append((dropped.bridge, dropped.payload(ok=False, cancelled=True)))
+            self._start()
+
+    def _drain(self):
+        while True:
+            with self.lock:
+                if self.cancelled:
+                    bridge, payload = self.cancelled.popleft()
+                    request = None
+                elif self.pending:
+                    key = next(reversed(self.pending))
+                    request = self.pending[key]
+                else:
+                    self.running = False
+                    return
+            if request is None:
+                bridge._post_pdf_page_ready(payload)
+                continue
+            payload = request.read()
+            with self.lock:
+                if request.cancel.is_set():
+                    continue
+                # A newer page arrived mid-extraction. Its result goes first;
+                # this page is now a cheap layout hit if it is still needed.
+                if key != next(reversed(self.pending)):
+                    continue
+                del self.pending[key]
+            request.bridge._post_pdf_page_ready(payload)
+
+    def stop(self, bridge, deadline):
+        with self.lock:
+            for key in list(self.pending):
+                if key[0] is bridge:
+                    self.pending.pop(key).cancel.set()
+            if self.pending or self.executor is None:
+                return
+            executor, self.executor = self.executor, None
+            cleanup = executor.submit(pdf_layout.close_thread_pdf_documents)
+        try:
+            cleanup.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            pass  # The worker will still run cleanup after the current Qt call.
+        finally:
+            executor.shutdown(wait=cleanup.done())
+
+
+_PDF_PAGES = _PdfPageQueue()
 
 
 class _TaskModel:
@@ -221,14 +433,22 @@ def _copy_reference(workspace, entry):
 class LibraryBridge(QObject):
     changed = Signal(str)
     aiProgress = Signal(str)
+    pdfPageReady = Signal(str)
 
     def __init__(self, owner, parent=None, *, file_picker=None, folder_picker=None,
-                 open_path=None, reveal_path=None):
+                 open_path=None, reveal_path=None, metrics_file_picker=None, metrics_opener=None,
+                 endnote_launcher=None):
         super().__init__(parent)
         self.owner = owner
         self._tasks_lock = threading.Lock()
         self._tasks: dict[str, tuple[threading.Thread, threading.Event]] = {}
         self._stopping = False
+        self._pdf_reader = None
+        _PDF_PAGES.prepare()
+        self._metrics_sync_active = False
+        self._metrics_opener = metrics_opener
+        self._endnote_launcher = endnote_launcher
+        self.metrics_file_picker = metrics_file_picker
         self.file_picker = file_picker
         self.folder_picker = folder_picker
         self.open_path = open_path or open_library_path
@@ -264,6 +484,40 @@ class LibraryBridge(QObject):
         except RuntimeError:
             pass  # The parent window was destroyed after isValid().
 
+    @Slot(str)
+    def _emit_pdf_page_ready(self, payload_json: str):
+        if not self._stopping and isValid(self):
+            if self._pdf_reader is None:
+                self._open_pdf_reader()
+            self.pdfPageReady.emit(payload_json)
+
+    def _open_pdf_reader(self):
+        root = self.owner.root
+        if self._pdf_reader is not None and self._pdf_reader.root != root:
+            self._pdf_reader.close()
+            self._pdf_reader = None
+        if self._pdf_reader is None:
+            try:
+                self._pdf_reader = _PdfCacheReader(root)
+            except (OSError, sqlite3.Error):
+                return None
+        return self._pdf_reader
+
+    def _post_pdf_page_ready(self, payload):
+        if self._stopping or not isValid(self):
+            return
+        try:
+            payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            payload.pop("page", None)
+            payload_json = json.dumps({**payload, "ok": False, "error": "PDF 页面数据无效。"}, ensure_ascii=False)
+        try:
+            QMetaObject.invokeMethod(
+                self, "_emit_pdf_page_ready", Qt.ConnectionType.QueuedConnection, Q_ARG(str, payload_json),
+            )
+        except RuntimeError:
+            pass  # Window closed before the queued delivery.
+
     def _usage_callback(self, model_label):
         def record(**usage):
             try:
@@ -296,11 +550,12 @@ class LibraryBridge(QObject):
 
         def run():
             try:
-                if kind in ("translate_pdf_page", "batch_translate_pdf"):
+                if kind in ("translate_pdf_page", "batch_translate_pdf") and context.get("doc_type") != "docx":
                     task_model = _LayoutTaskModel(model, cancel)
                 else:
                     task_model = model if kind == "batch_translate" else _TaskModel(model, cancel)
-                with (nullcontext() if kind == "translate_selection" else open_library_store(root)) as store:
+                needs_store = kind not in ("translate_selection", "ask_pdf_figure")
+                with (open_library_store(root) if needs_store else nullcontext()) as store:
                     result = operation(store, task_model, cancel, progress)
                 status = "cancelled" if cancel.is_set() or result.get("cancelled") else "done"
                 self._post_progress({**base, "status": status, **result})
@@ -308,7 +563,8 @@ class LibraryBridge(QObject):
                 if cancel.is_set():
                     self._post_progress({**base, "status": "cancelled"})
                 else:
-                    message = _public_error(exc) if isinstance(exc, LibraryAiError) else "文献 AI 操作失败，请稍后重试。"
+                    message = (_public_error(exc) if isinstance(exc, (LibraryAiError, PdfLayoutError, WordReaderError))
+                               else "文献 AI 操作失败，请稍后重试。")
                     self._post_progress({**base, "status": "error", "error": message})
             finally:
                 with self._tasks_lock:
@@ -333,6 +589,11 @@ class LibraryBridge(QObject):
             tasks = list(self._tasks.values())
             for _, cancel in tasks:
                 cancel.set()
+        _PDF_PAGES.stop(self, deadline)
+        if self._pdf_reader is not None:
+            self._pdf_reader.close()
+            self._pdf_reader = None
+        pdf_layout.close_thread_pdf_documents()
         for thread, _ in tasks:
             if thread is not threading.current_thread():
                 thread.join(max(0.0, deadline - time.monotonic()))
@@ -352,7 +613,7 @@ class LibraryBridge(QObject):
             return json.dumps({"ok": True, **result}, ensure_ascii=False, allow_nan=False)
         except json.JSONDecodeError:
             message = "JSON 格式无效。"
-        except (_LibraryError, ConnectorError, LibraryAiError, PdfLayoutError) as error:
+        except (_LibraryError, ConnectorError, LibraryAiError, PdfLayoutError, WordReaderError) as error:
             message = _public_error(error)
         except (ValueError, TypeError):
             message = "文献参数无效，请检查必填字段和数据格式。"
@@ -410,6 +671,14 @@ class LibraryBridge(QObject):
     @Slot(str, result=str)
     def setAiConfig(self, payload_json: str):
         return self._run(lambda store: {"settings": store.save_ai_settings(_payload(payload_json))})
+
+    @Slot(result=str)
+    def getReaderTabs(self):
+        return self._run(lambda store: store.get_reader_tabs())
+
+    @Slot(str, result=str)
+    def saveReaderTabs(self, payload_json: str):
+        return self._run(lambda store: store.save_reader_tabs(_payload(payload_json)))
 
     @Slot(str, str, result=str)
     def translateItem(self, item_id: str, options_json: str = ""):
@@ -483,20 +752,42 @@ class LibraryBridge(QObject):
     @Slot(str, result=str)
     def getPdfInfo(self, attachment_id: str):
         def info(store):
-            att = _pdf_attachment(store, attachment_id)
+            att = _readable_attachment(store, attachment_id)
             path = Path(att["file_path"])
-            sizes = _read_viewer_pdf(get_pdf_page_sizes, path)
+            if att["doc_type"] == "docx":
+                details = {"page_sizes": [], **inspect_docx_attachment(path)}
+            else:
+                sizes = _read_viewer_pdf(get_pdf_page_sizes, path)
+                details = {"doc_type": "pdf", "page_sizes": sizes, "page_count": len(sizes),
+                           "size_bytes": path.stat().st_size, "outline": _read_viewer_pdf(extract_pdf_outline, path)}
             item = store.get_item(att["item_id"])
+            attachments = item["attachments"] if item else store.list_attachments(att["item_id"])
+            siblings = [_sibling(a, attachment_id) for a in attachments]
             return {
                 "attachment": att, "item_id": att["item_id"], "item_title": item["title"] if item else "",
-                "item_title_zh": item["title_zh"] if item else "",
-                "page_sizes": sizes, "page_count": len(sizes), "filename": path.name, "size_bytes": path.stat().st_size,
-                "outline": _read_viewer_pdf(extract_pdf_outline, path),
+                "item_title_zh": item["title_zh"] if item else "", "is_read": bool(item and item.get("is_read")),
+                "sibling_attachments": siblings, "siblings": siblings, "filename": path.name, **details,
                 "annotation_count": store.count_pdf_annotations(attachment_id),
+                "glossary": store.list_glossary(att["item_id"]),
                 "translated_pages": store.list_translated_pages(attachment_id),
             }
 
         return self._run(info)
+
+    @Slot(str, int, result=str)
+    def getWordPage(self, attachment_id: str, page_number: int):
+        def page(store):
+            att = _readable_attachment(store, attachment_id)
+            if att["doc_type"] != "docx":
+                raise _LibraryError("请选择本地 Word (.docx) 附件。")
+            view = get_docx_page(att["file_path"], page_number)
+            return {
+                "attachment_id": attachment_id, "doc_type": "docx", **view,
+                "translation": _cached_translation(store, attachment_id, view),
+                "translated_pages": store.list_translated_pages(attachment_id),
+            }
+
+        return self._run(page)
 
     @Slot(str, result=str)
     def getPdfBinary(self, attachment_id: str):
@@ -541,20 +832,180 @@ class LibraryBridge(QObject):
             att = _pdf_attachment(store, attachment_id)
             number = int(page_number)
             view = _read_viewer_pdf(extract_pdf_page_layout, att["file_path"], number, include_image=bool(include_image))
-            return {
-                "attachment_id": attachment_id, **view, "width": view["page_width"], "height": view["page_height"],
-                "translation": _cached_translation(store, attachment_id, view),
-                "translated_pages": store.list_translated_pages(attachment_id),
-                "annotations": store.list_pdf_annotations(attachment_id, page_number=number),
-            }
+            return _pdf_page(store, attachment_id, view)
 
         return self._run(page)
+
+    @Slot(str, str, int, bool, result=str)
+    def requestPdfPage(self, request_id: str, attachment_id: str, page_number: int, include_image: bool = False):
+        root = self.owner.root
+        if not self._stopping and pdf_layout.has_cached_pdf_page(page_number, include_image):
+            try:
+                store = self._open_pdf_reader()
+                if store is not None:
+                    hit = store.response(request_id, attachment_id, page_number, include_image)
+                    if hit is not None:
+                        return hit
+            except (sqlite3.Error, OSError, ValueError, TypeError):
+                pass  # Let the worker retry busy reads and report any errors.
+        try:
+            _PDF_PAGES.submit(_PdfRequest(self, root, request_id, attachment_id, page_number, include_image))
+        except _LibraryError as exc:
+            return json.dumps({"ok": False, "request_id": request_id, "error": str(exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "request_id": request_id, "queued": True}, ensure_ascii=False)
+
+    @Slot(str, int, float, float, float, float, result=str)
+    def renderPdfRegion(self, attachment_id: str, page_number: int, x: float, y: float, w: float, h: float):
+        def render(store):
+            att = _pdf_attachment(store, attachment_id)
+            return _read_viewer_pdf(
+                render_pdf_region, att["file_path"], int(page_number), float(x), float(y), float(w), float(h),
+            )
+
+        return self._run(render)
+
+    @Slot(str, int, str, str, result=str)
+    def askPdfFigure(self, attachment_id: str, page_number: int, figure_json: str, question: str):
+        def start(store):
+            figure = _payload(figure_json)
+            att = _readable_attachment(store, attachment_id)
+            number = int(page_number)
+            label, caption = figure.get("label", ""), figure.get("caption", "")
+            if not isinstance(label, str) or not isinstance(caption, str):
+                raise _LibraryError("图表标签和图注必须为文本。")
+            if att["doc_type"] == "docx":
+                page = get_docx_page(att["file_path"], number)
+                figure_id = figure.get("figure_id")
+                drawing = next((f for f in page["figures"] if f["figure_id"] == figure_id), None)
+                if not drawing:
+                    raise _LibraryError("本页未找到指定的 Word 插图。")
+                label = drawing["label"] or label
+                caption = drawing["caption"] or caption
+            else:
+                if not all(type(figure.get(k)) in (int, float) for k in "xywh"):
+                    raise _LibraryError("PDF 裁剪区域无效。")
+                coords = tuple(float(figure[k]) for k in "xywh")
+            item = store.get_item(att["item_id"])
+            paper_title = item["title"] if item else ""
+            ai_settings = store.get_ai_settings()
+            use_web_search = figure.get("use_web_search")
+            if not isinstance(use_web_search, bool):
+                use_web_search = ai_settings.get("qa_web_search", True)
+            search_settings = getattr(self.owner, "search_settings", None)
+            model, model_label = resolve_library_model(self.owner, ai_settings=ai_settings, task_kind="qa")
+
+            def ask(_db, task_model, cancel, _progress):
+                if att["doc_type"] == "docx":
+                    raw, mime = extract_docx_figure_bytes(att["file_path"], figure_id)
+                    image = f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+                    page_context = page["text"]
+                    location = {"figure_id": figure_id}
+                else:
+                    crop = render_pdf_region(att["file_path"], number, *coords)
+                    if cancel.is_set():
+                        return {"cancelled": True}
+                    layout = extract_pdf_page_layout(att["file_path"], number, include_image=False)
+                    image = crop["image_data_url"]
+                    page_context = layout["raw_text"]
+                    location = {"rect": {k: crop[k] for k in "xywh"}}
+                result = answer_pdf_figure_question(
+                    task_model, image_data_url=image, question=question,
+                    label=label, caption=caption, page_number=number, page_context=page_context[:5000],
+                    paper_title=paper_title, use_web_search=use_web_search, search_settings=search_settings,
+                    cancel_event=cancel, on_usage=self._usage_callback(model_label),
+                )
+                return {**result, "image_data_url": image, **location}
+
+            return self._start_task("ask_pdf_figure", model, model_label, ask,
+                                    attachment_id=attachment_id, page_number=number, doc_type=att["doc_type"])
+
+        return self._run(start)
+
+    def _start_docx_translation(self, store, att, first, last, force, *, batch):
+        attachment_id = att["id"]
+        pages = parse_docx_document(att["file_path"])["pages"]
+        if batch and last <= 0:
+            last = len(pages)
+        if not 1 <= first <= last <= len(pages):
+            raise _LibraryError(f"请选择有效的 Word 页码范围（共 {len(pages)} 页）。")
+        kind = "batch_translate_pdf" if batch else "translate_pdf_page"
+        context = {"attachment_id": attachment_id, "doc_type": "docx", "page_count": len(pages)}
+        if batch:
+            context.update(total=last - first + 1, start_page=first, end_page=last)
+        else:
+            context["page_number"] = first
+            if not force and (cached := _cached_translation(store, attachment_id, pages[first - 1])):
+                result = {**context, "task_id": uuid4().hex, "cached": True, "blocks": cached["blocks"],
+                          "translated_text": cached["translated_text"], "model_label": cached["model_label"],
+                          "source_hash": cached["source_hash"],
+                          "translated_pages": store.list_translated_pages(attachment_id)}
+                self._post_progress({**result, "ok": True, "kind": kind, "status": "done"})
+                return result
+
+        item = store.get_item(att["item_id"])
+        title = item["title"] if item else ""
+        glossary = store.list_glossary(att["item_id"])
+        model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
+        usage = self._usage_callback(label)
+
+        def translate(db, task_model, cancel, progress):
+            def request(number):
+                return translate_docx_page(
+                    task_model, pages[number - 1], paper_title=title, glossary=glossary,
+                    **docx_page_edges(pages, number), cancel_event=cancel, on_usage=usage,
+                    on_progress=None if batch else progress,
+                )
+
+            def save(number, result):
+                if not cancel.is_set():
+                    db.save_pdf_translation(attachment_id, number, model_label=label, **result)
+
+            if not batch:
+                result = request(first)
+                save(first, result)
+                return {**result, "ok": True, "cached": False,
+                        "translated_pages": db.list_translated_pages(attachment_id)}
+
+            # Only model calls run in parallel. The task thread owns the SQLite connection.
+            stats = {"translated": 0, "cached": 0, "failed": 0}
+
+            def report(number, key):
+                stats[key] += 1
+                progress({**stats, "done": sum(stats.values()), "page_number": number,
+                          "translated_pages": db.list_translated_pages(attachment_id)})
+
+            with ThreadPoolExecutor(max_workers=min(4, context["total"])) as pool:
+                pending = {}
+                for number in range(first, last + 1):
+                    if cancel.is_set():
+                        break
+                    if not force and _cached_translation(db, attachment_id, pages[number - 1]):
+                        report(number, "cached")
+                    else:
+                        pending[pool.submit(request, number)] = number
+                for future in as_completed(pending):
+                    if cancel.is_set():
+                        for task in pending:
+                            task.cancel()
+                        break
+                    number = pending[future]
+                    try:
+                        save(number, future.result())
+                    except Exception:
+                        report(number, "failed")
+                    else:
+                        report(number, "translated")
+            return {**stats, "cancelled": cancel.is_set(), "translated_pages": db.list_translated_pages(attachment_id)}
+
+        return {**context, **self._start_task(kind, model, label, translate, **context)}
 
     @Slot(str, int, bool, result=str)
     def translatePdfPage(self, attachment_id: str, page_number: int, force: bool = False):
         def start(store):
-            att = _pdf_attachment(store, attachment_id)
+            att = _readable_attachment(store, attachment_id)
             number = int(page_number)
+            if att["doc_type"] == "docx":
+                return self._start_docx_translation(store, att, number, number, force, batch=False)
             layout = extract_pdf_page_layout(att["file_path"], number, include_image=False)
             context = {"attachment_id": attachment_id, "page_number": number, "page_count": layout["page_count"]}
             if not force and (cached := _cached_layout(store, attachment_id, layout)):
@@ -566,11 +1017,14 @@ class LibraryBridge(QObject):
                     "model_label": cached.get("model_label", ""),
                 })
                 return {"task_id": task_id, "cached": True}
+            cross_page_context = extract_cross_page_context(att["file_path"], number)
+            glossary = store.list_glossary(att["item_id"])
             model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
 
             def translate(db, task_model, _cancel, progress):
                 result = translate_pdf_layout_blocks(
                     task_model, db, att, layout, force=bool(force), model_label=label, on_usage=self._usage_callback(label),
+                    cross_page_context=cross_page_context, glossary=glossary,
                     on_partial=lambda blocks: progress({"status": "partial", "blocks": blocks}),
                 )
                 return {**result, "translated_pages": db.list_translated_pages(attachment_id)}
@@ -582,7 +1036,9 @@ class LibraryBridge(QObject):
     @Slot(str, int, int, bool, result=str)
     def batchTranslatePdfPages(self, attachment_id: str, start_page: int = 1, end_page: int = 0, force: bool = False):
         def start(store):
-            att = _pdf_attachment(store, attachment_id)
+            att = _readable_attachment(store, attachment_id)
+            if att["doc_type"] == "docx":
+                return self._start_docx_translation(store, att, int(start_page), int(end_page), force, batch=True)
             page_count = inspect_pdf_attachment(att["file_path"])["page_count"]
             first, last = int(start_page), int(end_page)
             if last <= 0:
@@ -594,6 +1050,11 @@ class LibraryBridge(QObject):
                 extract_pdf_page_layout(att["file_path"], number, include_image=False)
                 for number in range(first, last + 1)
             ]
+            cross_page_map = {
+                number: extract_cross_page_context(att["file_path"], number)
+                for number in range(first, last + 1)
+            }
+            glossary = store.list_glossary(att["item_id"])
             model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
 
             def translate(db, task_model, cancel, progress):
@@ -602,6 +1063,7 @@ class LibraryBridge(QObject):
 
                 result = batch_translate_pdf_pages(
                     task_model, db, att, layout_pages, force=bool(force), model_label=label,
+                    cross_page_map=cross_page_map, glossary=glossary,
                     cancel_event=cancel, on_progress=report, on_usage=self._usage_callback(label),
                 )
                 return {**result, "translated_pages": db.list_translated_pages(attachment_id)}
@@ -638,6 +1100,10 @@ class LibraryBridge(QObject):
         return self._run(start)
 
     @Slot(str, result=str)
+    def translatePdfSelection(self, payload_json: str):
+        return self.translateSelection(payload_json)
+
+    @Slot(str, result=str)
     def translateSelection(self, payload_json: str):
         def start(store):
             data = _payload(payload_json)
@@ -650,8 +1116,14 @@ class LibraryBridge(QObject):
             paper_title = data.get("paper_title", "")
             context_text = (data.get("context_text") or "").strip()
             attachment_id = data.get("attachment_id")
-            if "context_text" not in data and attachment_id and (number := int(data.get("page_number") or 0)) >= 1:
-                att = _pdf_attachment(store, attachment_id)
+            att = _readable_attachment(store, attachment_id) if attachment_id else None
+            glossary = store.list_glossary(att["item_id"]) if att else []
+            if att and att["doc_type"] == "docx":
+                number = int(data.get("page_number") or 1)
+                context_text = extract_docx_context(att["file_path"], number, text) or context_text
+                if not paper_title:
+                    paper_title = (store.get_item(att["item_id"]) or {}).get("title", "")
+            elif "context_text" not in data and att and (number := int(data.get("page_number") or 0)) >= 1:
                 layout = extract_pdf_page_layout(att["file_path"], number, include_image=False)
                 context_text = extract_selection_context(
                     layout["raw_text"], text, start_idx=int(data.get("start_idx", -1)),
@@ -673,7 +1145,7 @@ class LibraryBridge(QObject):
 
                 result = translate_text_selection(
                     task_model, text, action=action, paper_title=paper_title, context_text=context_text,
-                    on_usage=self._usage_callback(label), on_delta=on_delta,
+                    glossary=glossary, on_usage=self._usage_callback(label), on_delta=on_delta,
                 )
                 return {"result_text": result, "context_used": bool(context_text)}
 
@@ -681,6 +1153,50 @@ class LibraryBridge(QObject):
             return {"task_id": task["task_id"]}
 
         return self._run(start)
+
+    @Slot(str, result=str)
+    def listPdfGlossary(self, item_id: str):
+        return self._run(lambda store: {"terms": store.list_glossary(item_id)})
+
+    @Slot(str, result=str)
+    def savePdfGlossaryTerm(self, payload_json: str):
+        def save(store):
+            data = _payload(payload_json)
+            item_id = data.get("item_id")
+            attachment_id = data.get("attachment_id", "")
+            if not item_id and attachment_id:
+                att = store.get_attachment(attachment_id)
+                if not att:
+                    raise _LibraryError("文献附件不存在。")
+                item_id = att["item_id"]
+            term = store.upsert_glossary_term(
+                item_id, data.get("abbr", ""), attachment_id=attachment_id, full_en=data.get("full_en", ""),
+                meaning_zh=data.get("meaning_zh", ""), note=data.get("note", ""), page_number=data.get("page_number"),
+            )
+            return {"term": term, "terms": store.list_glossary(term["item_id"])}
+
+        return self._run(save, mutation=True)
+
+    @Slot(str, result=str)
+    def deletePdfGlossaryTerm(self, term_id: str):
+        def delete(store):
+            term = store.get_glossary_term(term_id)
+            deleted = store.delete_glossary_term(term_id)
+            return {"deleted": deleted, "terms": store.list_glossary(term["item_id"]) if term else []}
+
+        return self._run(delete, mutation=True)
+
+    @Slot(str, result=str)
+    def scanPdfAbbreviations(self, attachment_id: str):
+        def scan(store):
+            att = _readable_attachment(store, attachment_id)
+            if att["doc_type"] == "docx":
+                candidates = scan_abbreviations(att["file_path"], att["mime_type"])
+            else:
+                candidates = _read_viewer_pdf(extract_pdf_abbreviations, att["file_path"])
+            return {"candidates": candidates, "existing": store.list_glossary(att["item_id"])}
+
+        return self._run(scan)
 
     @Slot(str, int, result=str)
     def listPdfAnnotations(self, attachment_id: str, page_number: int = 0):
@@ -738,39 +1254,54 @@ class LibraryBridge(QObject):
         return self._run(export)
 
     @Slot(str, result=str)
-    def askLibraryPapers(self, payload_json: str):
+    @Slot(str, str, str, result=str)
+    def askLibraryPapers(self, item_ids_json: str, question: str = "", extra_context: str = ""):
         def start(store):
-            data = _payload(payload_json)
+            # The original web client sends one JSON object, including conversation history.
+            raw = json.loads(item_ids_json)
+            data = raw if isinstance(raw, dict) else {"item_ids": raw, "question": question}
             ids = data.get("item_ids")
-            question = data.get("question")
+            query = data.get("question")
             if (not isinstance(ids, list) or not 1 <= len(ids) <= 8
                     or not all(isinstance(key, str) and key.strip() for key in ids)):
                 raise _LibraryError("请选择 1 至 8 篇文献。")
-            if not isinstance(question, str) or not question.strip():
+            if not isinstance(query, str) or not query.strip():
                 raise _LibraryError("请输入文献问题。")
-            question = question.strip()
+            query = query.strip()
             ids = list(dict.fromkeys(string_list(ids)))
-            model, label = resolve_library_model(
-                self.owner, ai_settings=store.get_ai_settings(), force_writing=bool(data.get("use_writing_model", True)),
-            )
-            # Match answer_library_question's evidence budget, but read Qt PDFs here.
+            extra = data.get("extra_context", extra_context)
+            if isinstance(extra, str) and extra.lstrip().startswith("{"):
+                try:
+                    extra = json.loads(extra)
+                except json.JSONDecodeError:
+                    pass  # A plain-text excerpt can also start with a brace.
+            if isinstance(extra, dict):
+                data = {**data, **extra}
+                extra = ""
+            context_text = data.get("context", data.get("context_text", extra))
+            if not isinstance(context_text, str):
+                context_text = ""
+            _, page, _ = parse_reader_question(query)
+            focus_page = data.get("focus_page")
+            if type(focus_page) is not int or focus_page < 1:
+                focus_page = page
+            ai_settings = store.get_ai_settings()
+            use_web_search = data.get("use_web_search")
+            if not isinstance(use_web_search, bool):
+                use_web_search = ai_settings.get("qa_web_search", True)
+            search_settings = getattr(self.owner, "search_settings", None)
+            model, label = resolve_library_model(self.owner, ai_settings=ai_settings, task_kind="qa")
             _require_pdf_thread()
-            budget = min(18000, 28000 // len(ids))
-            contexts = {}
-            for key in ids:
-                item = store.get_item(key)
-                if not item:
-                    raise _LibraryError("所选文献不存在，请刷新文献库后重试。")
-                contexts[key] = extract_paper_context_for_qa(item, question, max_chars=budget)
+            contexts = prepare_library_qa_contexts(
+                model, store, ids, query, focus_page=focus_page, attachment_id=data.get("attachment_id"),
+                context_text=context_text,
+            )
 
-            def prepared(item, question, *, max_chars):
-                return contexts[item["id"]].copy()
-
-            answer = _with_prepared_pdf(answer_library_question, extract_paper_context_for_qa=prepared)
-
-            def ask(db, task_model, _cancel, _progress):
-                return answer(
-                    task_model, db, ids, question, history=data.get("history"),
+            def ask(db, task_model, cancel, _progress):
+                return answer_library_question(
+                    task_model, db, ids, query, history=data.get("history"), prepared_contexts=contexts,
+                    context_text=context_text, focus_page=focus_page, use_web_search=use_web_search,
+                    search_settings=search_settings, cancel_event=cancel,
                     model_label=label, on_usage=self._usage_callback(label),
                 )
 
@@ -846,6 +1377,34 @@ class LibraryBridge(QObject):
 
         return self._run(sync, mutation=True)
 
+    @Slot(bool, result=str)
+    def syncStaleSources(self, force: bool = False):
+        def sync(_):
+            stale = []
+            for source in list_enabled_local_sources(self.owner.root):
+                sig = local_source_signature(source["source_type"], source["location"])
+                if sig and (force or sig != source["config"].get("last_source_signature", "")):
+                    stale.append(source["id"])
+
+            synced, errors = [], []
+            summary = dict.fromkeys(("sources", "added", "updated", "attachments"), 0)
+            if stale:
+                with open_library_store(self.owner.root) as store:
+                    for key in stale:
+                        try:
+                            counts = _sync_source(store, key)
+                        except _LibraryError as error:
+                            errors.append({"source_id": key, "error": str(error)})
+                            continue
+                        synced.append({"source_id": key, **counts})
+                        for field in ("added", "updated", "attachments"):
+                            summary[field] += counts.get(field, 0)
+                summary["sources"] = len(synced)
+                self.notify_updated("library")
+            return {"synced": synced, "changed": bool(synced), "summary": summary, "errors": errors}
+
+        return self._run(sync, use_store=False)
+
     @Slot(str, bool, result=str)
     def removeSource(self, source_id: str, remove_items: bool = False):
         return self._run(lambda store: {
@@ -867,6 +1426,104 @@ class LibraryBridge(QObject):
     @Slot(str, result=str)
     def deleteCollection(self, collection_id: str):
         return self._run(lambda store: {"deleted": store.delete_collection(collection_id)}, mutation=True)
+
+    @Slot(str, result=str)
+    def setItemCollections(self, payload_json: str):
+        def update(store):
+            data = _payload(payload_json)
+            ids = data.get("item_ids")
+            if ids is None:
+                ids = [data.get("item_id", "")]
+            ids = string_list(ids)
+            collection_ids = data.get("collection_ids") or []
+            if not isinstance(collection_ids, list) or any(not isinstance(value, str) for value in collection_ids):
+                raise _LibraryError("分类 ID 必须为字符串列表。")
+            items = []
+            for item_id in ids:
+                items.extend(store.set_item_collections(item_id, collection_ids))
+            return {"updated": len(items), "items": items,
+                    "endnote_pending": store.export_state()["counts"].get("endnote_pending", 0)}
+
+        return self._run(update, mutation=True)
+
+    @Slot(str, result=str)
+    def getEndNoteSyncQueue(self, source_id: str = ""):
+        def queue(store):
+            rows = store.list_outbox(source_id=source_id)
+            counts = {action: sum(row["action"] == action for row in rows) for action in ("add", "move", "trash")}
+            exe = find_endnote_executable()
+            return {
+                "endnote_available": bool(exe),
+                "endnote_exe": str(exe) if exe else "",
+                "pending": rows,
+                "counts": {**counts, "total": len(rows)},
+            }
+
+        return self._run(queue)
+
+    @Slot(str, result=str)
+    def pushToEndNote(self, payload_json: str = ""):
+        def push(store):
+            data = _payload(payload_json)
+            source_id = data.get("source_id", "")
+            pending = store.list_outbox(source_id=source_id)
+            item_ids = string_list(data.get("item_ids") or [])
+            wanted_ids = set(item_ids)
+            wanted_outbox = set(string_list(data.get("outbox_ids") or []))
+            selected = [
+                row for row in pending if row["action"] == "add"
+                and (not wanted_ids and not wanted_outbox
+                     or row["item_id"] in wanted_ids or row["id"] in wanted_outbox)
+            ]
+            if item_ids:
+                items = [store.get_item(item_id) for item_id in item_ids]
+                items = [item for item in items if item and not item.get("trashed")]
+            else:
+                items = [store.get_item(row["item_id"]) for row in selected if row["item_id"]]
+                items = [item for item in items if item]
+            if not items:
+                raise _LibraryError("没有待推送到 EndNote 的新增文献。")
+            result = push_items_to_endnote(
+                items, out_dir=Path(self.owner.root) / LIBRARY_DIR_NAME,
+                launcher=self._endnote_launcher, group_label=data.get("group_label", ""),
+            )
+            if selected:
+                store.mark_outbox_status([row["id"] for row in selected], "sent")
+            return {
+                **result,
+                "message": f"已通过 EndNote 官方 .enw 通道发送 {result['pushed']} 篇文献，EndNote 将自动导入。",
+            }
+
+        return self._run(push, mutation=True)
+
+    @Slot(str, result=str)
+    def exportEndNoteSyncGuide(self, source_id: str = ""):
+        def export(store):
+            rows = store.list_outbox(source_id=source_id)
+            lines = ["EndNote 同步核对清单", ""]
+            additions = []
+            for row in rows:
+                year = row.get("year") or "年份未知"
+                title = row.get("title") or row.get("detail", {}).get("title") or "无标题文献"
+                if row["action"] == "add":
+                    lines.append(f"[新增] {title}（{year}）")
+                    if row.get("item_id") and (item := store.get_item(row["item_id"])):
+                        additions.append(item)
+                elif row["action"] == "move":
+                    target = "、".join(row.get("detail", {}).get("target_collection_names") or []) or "未分组"
+                    lines.append(f"[改分组] {title}（{year}）→ {target}")
+                else:
+                    lines.append(f"[删除] {title}（{year}）→ EndNote 待核对删除/回收站状态")
+            enw_path = ""
+            if additions:
+                result = push_items_to_endnote(
+                    additions, out_dir=Path(self.owner.root) / LIBRARY_DIR_NAME,
+                    launcher=lambda _exe, _path: True, group_label="",
+                )
+                enw_path = result["enw_path"]
+            return {"text": "\n".join(lines), "enw_path": enw_path, "count": len(rows)}
+
+        return self._run(export)
 
     @Slot(str, result=str)
     def saveItem(self, payload_json: str):
@@ -903,6 +1560,30 @@ class LibraryBridge(QObject):
                 except Exception:
                     return {"ok": False, "item": item,
                             "error": "文献已保存到本地，写回 Zotero 失败，请检查网络、文库 ID 和密钥写入权限。"}
+            if data.get("push_to_endnote") or store._endnote_sources_for_item(item["id"]) or (
+                    item.get("source_id") and (source := store.get_source(item["source_id"]))
+                    and source["source_type"] == "endnote_local"):
+                queued = store.record_endnote_add(item["id"])
+                if data.get("push_to_endnote") and not queued:
+                    endnote_sources = [source for source in store.list_sources()
+                                       if source["source_type"] == "endnote_local"]
+                    if endnote_sources:
+                        source = endnote_sources[0]
+                        queued = [store.record_outbox(
+                            source["id"], "add", item_id=item["id"],
+                            external_key=item.get("external_key", ""),
+                            detail={"title": item.get("title", ""), "year": item.get("year"),
+                                    "doi": item.get("doi", "")},
+                        )]
+                if data.get("push_to_endnote"):
+                    pushed = push_items_to_endnote(
+                        [item], out_dir=Path(self.owner.root) / LIBRARY_DIR_NAME,
+                        launcher=self._endnote_launcher, group_label=data.get("group_label", ""),
+                    )
+                    if queued:
+                        store.mark_outbox_status([row["id"] for row in queued], "sent")
+                    return {"item": item, **pushed,
+                            "message": f"已通过 EndNote 官方 .enw 通道发送 {pushed['pushed']} 篇文献，EndNote 将自动导入。"}
             return {"item": item}
 
         return self._run(save, mutation=True)
@@ -913,9 +1594,11 @@ class LibraryBridge(QObject):
             data = lookup_reference_metadata(
                 query_or_doi, literature_settings=getattr(self.owner, "literature_settings", None),
             )
-            return {"item": store.add_item(
+            item = store.add_item(
                 **data, collection_ids=[collection_id] if collection_id else None, project_id=self._project_id(),
-            )}
+            )
+            queued = store.record_endnote_add(item["id"])
+            return {"item": item, "endnote_pending": len(queued)}
 
         return self._run(lookup, mutation=True)
 
@@ -925,8 +1608,18 @@ class LibraryBridge(QObject):
             chosen = file_path or self._pick("import_file")
             if not chosen:
                 return {"cancelled": True, "added": 0, "items": []}
-            snapshot = import_reference_file(chosen)
-            copy_pdf = Path(chosen).suffix.lower() == ".pdf"
+            path = Path(chosen).expanduser()
+            if path.suffix.lower() == ".doc":
+                raise WordReaderError(LEGACY_DOC_ERROR)
+            if is_docx_path(path):
+                if not path.is_file():
+                    raise _LibraryError("找不到要导入的 Word 文件。")
+                snapshot = {"items": [{"title": path.stem, "attachments": [
+                    {"file_path": str(path.resolve()), "mime_type": DOCX_MIME},
+                ]}]}
+            else:
+                snapshot = import_reference_file(chosen)
+            copy_file = path.suffix.lower() in (".pdf", ".docx")
             added = []
             for entry in snapshot["items"]:
                 fields = {key: entry[key] for key in _ADD_FIELDS if key in entry}
@@ -939,11 +1632,12 @@ class LibraryBridge(QObject):
                     if not path:
                         continue
                     item["attachments"].append(store.add_attachment(
-                        item["id"], path, copy_file=copy_pdf and attachment.get("link_mode") != "external_url",
+                        item["id"], path, copy_file=copy_file and attachment.get("link_mode") != "external_url",
                         title=attachment.get("title", ""), mime_type=attachment.get("mime_type", ""),
                         link_mode=attachment.get("link_mode", ""), external_key=attachment.get("external_key", ""),
                     ))
                 added.append(item)
+                store.record_endnote_add(item["id"])
             return {"cancelled": False, "added": len(added), "items": added}
 
         return self._run(load, mutation=True)
@@ -951,6 +1645,20 @@ class LibraryBridge(QObject):
     @Slot(str, result=str)
     def markOpened(self, item_id: str):
         return self._run(lambda store: {"item": store.mark_opened(item_id)}, mutation=True)
+
+    @Slot(str, result=str)
+    def recordOpened(self, item_id: str):
+        return self._run(lambda store: {"item": store.record_opened(item_id)}, mutation=True)
+
+    @Slot(str, bool, result=str)
+    def setItemsRead(self, item_ids_json: str, is_read: bool):
+        def update(store):
+            raw = item_ids_json.strip()
+            ids = json.loads(raw) if raw.startswith(("[", '"')) else raw
+            result = store.set_read_status(ids, bool(is_read))
+            return {"updated": result["updated"], "is_read": result["is_read"], "item": result.get("item")}
+
+        return self._run(update, mutation=True)
 
     @Slot(str, result=str)
     def trashItem(self, item_id: str):
@@ -963,6 +1671,12 @@ class LibraryBridge(QObject):
     @Slot(str, result=str)
     def deleteItem(self, item_id: str):
         return self._run(lambda store: {"deleted": store.delete_item_permanently(item_id)}, mutation=True)
+
+    @Slot(str, result=str)
+    def dismissEndNoteQueue(self, outbox_id: str = ""):
+        return self._run(lambda store: {
+            "dismissed": store.mark_outbox_status(outbox_id, "dismissed"),
+        }, mutation=True)
 
     @Slot(result=str)
     def emptyTrash(self):
@@ -1020,7 +1734,7 @@ class LibraryBridge(QObject):
                     continue
                 metrics = lookup_journal_metrics(
                     item["journal"], issn=item["issn"], extra=item["extra"], tags=item["tags"],
-                    allow_online=bool(allow_online),
+                    allow_online=bool(allow_online), data_root=self.owner.root,
                 )
                 changes = {key: metrics[key] for key in fields if metrics.get(key) and metrics[key] != item[key]}
                 if changes:
@@ -1031,6 +1745,144 @@ class LibraryBridge(QObject):
             return {"updated": count, "item": updated_item}
 
         return self._run(refresh, mutation=True)
+
+    @Slot(result=str)
+    def getJournalMetricsStatus(self):
+        return self._run(lambda _: {
+            **get_metrics_db_status(self.owner.root), "syncing": bool(self._metrics_sync_active),
+        }, use_store=False)
+
+    def _refresh_metrics(self, root, *, scheme=None, fields=METRIC_FIELDS, allow_online=False):
+        scheme = scheme or get_partition_scheme(root)
+        updates = {}
+        with open_library_store(root) as store:
+            items = store.list_items(limit=sys.maxsize)
+            for item in items:
+                metrics = lookup_journal_metrics(
+                    item["journal"], issn=item["issn"], extra=item["extra"], tags=item["tags"],
+                    allow_online=allow_online, data_root=root, partition_scheme=scheme, prefer_local_db=True,
+                )
+                changes = {k: metrics[k] for k in fields if metrics.get(k) and metrics[k] != item[k]}
+                if changes:
+                    updates[item["id"]] = changes
+            count = store.update_item_metrics(updates) if updates else 0
+        return count, len(items)
+
+    @Slot(str, bool, result=str)
+    def setJournalPartitionScheme(self, scheme: str, refresh_existing: bool = True):
+        def change(_):
+            root = self.owner.root
+            set_partition_scheme(scheme, root)
+            count = 0
+            if refresh_existing:
+                count, _ = self._refresh_metrics(root, scheme=scheme, fields=("cas_partition",))
+                if count:
+                    self.notify_updated("library")
+            return {"partition_scheme": scheme, "updated_items": count, "status": get_metrics_db_status(root)}
+
+        return self._run(change, use_store=False)
+
+    def _pick_metrics_files(self):
+        title, flt = "导入期刊分区 / JCR 文件", "CSV/JSON 文件 (*.csv *.json);;所有文件 (*)"
+        if self.metrics_file_picker:
+            return self.metrics_file_picker(title, "", flt)
+        if self.file_picker and self.parent() is None:
+            return self.file_picker(title, "", flt)
+        from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
+        if not isinstance(QApplication.instance(), QApplication):
+            return []
+        parent = self.parent() if isinstance(self.parent(), QWidget) else None
+        return QFileDialog.getOpenFileNames(parent, title, "", flt)[0]
+
+    @Slot(str, result=str)
+    def importJournalMetricsFiles(self, paths_json: str = ""):
+        def load(_):
+            raw = paths_json.strip()
+            if raw:
+                paths = json.loads(raw) if raw.startswith(("[", '"')) else raw
+            else:
+                paths = self._pick_metrics_files()
+            if isinstance(paths, tuple) and paths and isinstance(paths[0], list):
+                paths = paths[0]
+            if isinstance(paths, (str, Path)):
+                paths = [paths] if paths else []
+            if not paths:
+                return {"cancelled": True}
+            if not isinstance(paths, (tuple, list)) or not all(isinstance(p, (str, Path)) for p in paths):
+                raise _LibraryError("请选择 CSV 或 JSON 期刊指标文件。")
+            root = self.owner.root
+            try:
+                results = [import_metrics_file(p, data_root=root) for p in paths]
+            except ValueError as error:
+                raise _LibraryError(str(error)) from error
+            return {"imported": results, "status": get_metrics_db_status(root)}
+
+        return self._run(load, use_store=False)
+
+    @Slot(bool, result=str)
+    def syncOnlineJournalMetrics(self, refresh_existing: bool = True):
+        root = self.owner.root
+        task_id = uuid4().hex
+        cancel = threading.Event()
+        base = {"task_id": task_id, "kind": "metrics_sync", "updated_items": 0, "metrics_status": None}
+
+        def progress(event):
+            if cancel.is_set():
+                raise InterruptedError("期刊同步已停止。")
+            self._post_progress({**base, **event, "status": "running", "percent": int(event["percent"] * .95)})
+
+        def run():
+            try:
+                base["metrics_status"] = get_metrics_db_status(root)
+                result = sync_online_metrics(data_root=root, on_progress=progress, opener=self._metrics_opener)
+                base["metrics_status"] = result["status"]
+                count = 0
+                if refresh_existing and not cancel.is_set():
+                    self._post_progress({**base, "status": "running", "percent": 96,
+                                         "message": "正在刷新文献期刊指标。"})
+                    count, _ = self._refresh_metrics(root)
+                    self.notify_updated("library")
+                message = "期刊指标库同步完成。" + "；".join(result["warnings"])
+                final = {**base, "status": "done", "percent": 100, "message": message, "updated_items": count,
+                         "synced": result["synced"], "warnings": result["warnings"]}
+            except Exception as exc:
+                message = _public_error(exc) or "期刊指标库同步失败。"
+                final = {**base, "status": "error", "percent": 100, "message": message, "error": message}
+            finally:
+                with self._tasks_lock:
+                    self._metrics_sync_active = False
+                    self._tasks.pop(task_id, None)
+            self._post_progress(final)
+
+        def start(_):
+            thread = threading.Thread(target=run, name="library-metrics-sync", daemon=True)
+            with self._tasks_lock:
+                if self._stopping:
+                    raise _LibraryError("文献库正在关闭。")
+                if self._metrics_sync_active:
+                    raise _LibraryError("期刊指标库正在同步中，请稍候。")
+                self._metrics_sync_active = True
+                self._tasks[task_id] = thread, cancel
+                try:
+                    thread.start()
+                except Exception:
+                    self._metrics_sync_active = False
+                    self._tasks.pop(task_id, None)
+                    raise
+            return {"task_id": task_id, "started": True}
+
+        return self._run(start, use_store=False)
+
+    @Slot(bool, result=str)
+    def refreshAllJournalMetrics(self, allow_online: bool = False):
+        def refresh(_):
+            root = self.owner.root
+            count, total = self._refresh_metrics(root, allow_online=bool(allow_online))
+            if count:
+                self.notify_updated("library")
+            return {"updated": count, "total": total, "status": get_metrics_db_status(root)}
+
+        return self._run(refresh, use_store=False)
 
     @Slot(str, str, result=str)
     def exportCitations(self, item_ids_json: str, fmt: str = "bibtex"):
