@@ -422,7 +422,11 @@ def resolve_update_manifest(feed_url: str | None = None) -> dict:
 
 def source_checkout(source_root: Path | None = None) -> bool:
     source_root = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[2]
-    return (source_root / "pyproject.toml").is_file() and (source_root / ".git").exists()
+    # GitHub source ZIPs also use editable installs. uv sync would undo
+    # an in-place wheel upgrade when the source launcher runs again.
+    return (source_root / "pyproject.toml").is_file() and (
+        (source_root / ".git").exists() or (source_root / "src/fireflyccw/cli.py").is_file()
+    )
 
 
 def deployment_info(*, source_root: Path | None = None, bundle_root: Path | None = None) -> dict:
@@ -442,7 +446,12 @@ def deployment_info(*, source_root: Path | None = None, bundle_root: Path | None
     except importlib.metadata.PackageNotFoundError:
         installed_distribution = False
     if source:
-        reason = "当前以源码模式运行，请使用 git pull 更新，或点击前往发布页下载安装包。"
+        root = Path(source_root) if source_root is not None else Path(__file__).resolve().parents[2]
+        if (root / ".git").exists():
+            reason = "当前以源码模式运行，请退出后使用 git pull 更新，再重新启动。"
+        else:
+            reason = ("当前以源码模式运行。请退出流萤，将新版解压到新目录，复制原目录的 "
+                      ".fireflycw 文件夹及 .env 文件（如有）到新目录，再启动。建议使用 Windows 便携包，后续可在应用内更新。")
     elif (app_root is not None and app_root.is_dir()) or installed_distribution:
         reason = ""
     else:
@@ -820,6 +829,7 @@ def _download(
     stage: str,
     progress: Callable[[str, int, str], None] | None,
     sha256: str = "",
+    mirrors: tuple[str, ...] = (),
 ) -> Path:
     if sha256 and not _SHA256_RE.fullmatch(sha256):
         raise UpdateError(f"{path.name} 缺少有效的 SHA-256。")
@@ -832,6 +842,7 @@ def _download(
         except OSError:
             pass
     candidates = _github_candidate_urls(validate_update_url(url))
+    candidates.extend(validate_update_url(mirror) for mirror in mirrors if mirror not in candidates)
     if len(candidates) > 1 and progress:
         progress(stage, 0, f"正在测速选择最快下载源 ({path.name})…")
     ordered = _order_candidates(candidates)
@@ -842,6 +853,8 @@ def _download(
     allow_resume = False
     for index, info in enumerate(ordered):
         candidate = info["url"]
+        if index and progress:
+            progress(stage, 0, f"正在切换下载源（{index + 1}/{len(ordered)}）…")
         has_fallback = index < len(ordered) - 1
         used_chunked = False
         try:
@@ -955,10 +968,15 @@ def _manifest_hashes(manifest: dict) -> dict[str, str]:
     return hashes
 
 
-def _format_command_error(error: Exception) -> str:
+def _command_error_detail(error: Exception) -> str:
     detail = getattr(error, "stderr", None) or getattr(error, "stdout", None) or str(error)
     detail = re.sub(r"[\r\n\t]+", " ", str(detail)).strip()
-    return detail[:160] or "未知错误"
+    return detail or "未知错误"
+
+
+def _format_command_error(error: Exception) -> str:
+    detail = _command_error_detail(error)
+    return detail if len(detail) <= 320 else detail[:80] + " … " + detail[-235:]
 
 
 def _run(command: list[str], *, runner=None, env=None):
@@ -993,8 +1011,10 @@ def _clean_install_env(environ=None) -> dict[str, str]:
 
 
 def _lock_failure(error: Exception) -> bool:
-    text = _format_command_error(error).lower()
-    return isinstance(error, PermissionError) or any(value in text for value in ("os error 5", "os error 32", "access is denied", "being used by another process"))
+    text = _command_error_detail(error).lower()
+    return (isinstance(error, PermissionError) or bool(re.search(r"(?:os error |winerror )(?:5|32)\b", text))
+            or "access is denied" in text or "being used by another process" in text)
+
 
 def _install_requirements(req_path: Path, *, uv: Path | None, runner=None, environ=None):
     environ = os.environ if environ is None else environ
@@ -1139,7 +1159,7 @@ def apply_hot_update(
                 time.sleep(0.5)
             else:
                 break
-    if install_error is not None and (uv is None or shutil.which("pip", path=install_env.get("PATH"))):
+    if install_error is not None and uv and not _lock_failure(install_error) and shutil.which("pip", path=install_env.get("PATH")):
         fallback = [target_python, "-m", "pip", "install", "--break-system-packages", "--no-index", "--no-deps", "--force-reinstall", str(wheel)]
         try:
             _run(fallback, runner=runner, env=install_env)
@@ -1149,6 +1169,9 @@ def apply_hot_update(
     if install_error is not None:
         reason = _format_command_error(install_error)
         if app_root is None or not app_root.is_dir():
+            if _lock_failure(install_error):
+                raise UpdateError("无法替换旧版文件，请退出所有流萤进程，确认目录可写后再试。"
+                                  f"如从命令行启动，请使用 python -m fireflyccw.cli desktop。{reason}") from install_error
             raise UpdateError(f"FireFlyCCW wheel 安装失败：{reason}") from install_error
         destination = _safe_child(app_root, wheel.name)
         _atomic_copy(wheel, destination)

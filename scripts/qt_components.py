@@ -8,49 +8,7 @@ import zipfile
 from importlib import metadata
 from pathlib import Path
 
-
-def component(name: str) -> str | None:
-    # Keep native libraries used indirectly by WebEngine, including Positioning,
-    # Quick, Qml, OpenGL and PrintSupport. Only their optional clients move.
-    if name.startswith("resources/") and ".debug." in name:
-        return None
-    if name.startswith("translations/"):
-        if name.endswith(("_zh_CN.qm", "_zh_TW.qm", "_en.qm", "/en-US.pak", "/zh-CN.pak", "/zh-TW.pak")):
-            return "base"
-        return "languages"
-    if name.endswith((".lib", ".pyi")) or name.startswith((
-        "include/", "lib/", "glue/", "doc/", "typesystems/", "metatypes/", "scripts/",
-        "plugins/designer/", "designer.exe", "assistant.exe", "linguist.exe", "uic.exe",
-        "rcc.exe", "lrelease.exe", "lupdate.exe", "QtDesigner", "Qt6Designer", "Qt6Help", "QtHelp",
-        "QtUiTools", "plugins/sqldrivers/",
-    )):
-        return "dev"
-    if name.startswith(("Qt6Pdf", "QtPdf", "plugins/imageformats/qpdf.", "qml/QtQuick/Pdf/")):
-        return "pdf"
-    if name.startswith(("QtBluetooth.", "Qt6Bluetooth.")):
-        return "bluetooth"
-    if name == "Qt6SerialPort.dll":  # Also required by the NMEA positioning plugin.
-        return "base"
-    if name.startswith(("QtSerial", "Qt6Serial", "plugins/canbus/")):
-        return "serial"
-    if name.startswith(("Qt6Location", "QtLocation", "QtPositioning", "Qt6PositioningQuick",
-                        "plugins/geoservices/", "plugins/position/", "qml/QtLocation/", "qml/QtPositioning/")):
-        return "maps"
-    if name.startswith(("QtCharts", "Qt6Charts", "QtDataVisualization", "Qt6DataVisualization",
-                        "qml/QtCharts/", "qml/QtDataVisualization/")):
-        return "charts"
-    if name.startswith(("Qt3D", "Qt63D", "QtGraphs", "Qt6Graphs", "qml/QtGraphs/", "Qt6Quick3D", "QtQuick3D", "balsam", "qml/Qt3D/",
-                        "qml/QtQuick3D/", "qml/QtQuick/Scene", "plugins/assetimporters/",
-                        "plugins/geometryloaders/", "plugins/renderers/", "plugins/renderplugins/",
-                        "plugins/sceneparsers/", "plugins/qmltooling/qmldbg_quick3dprofiler.")):
-        return "3d"
-    if name.startswith(("qml/", "qmlcachegen", "qmlformat", "qmlimportscanner", "qmllint", "qmlls",
-                        "qmltyperegistrar", "qsb.exe", "svgtoqml", "plugins/qmllint/", "plugins/qmltooling/",
-                        "Qt6QmlCompiler", "Qt6QuickControls", "Qt6QuickDialogs", "Qt6QuickTemplates",
-                        "Qt6QuickVectorImage", "QtQuickControls", "QtQuickTest", "Qt6QuickTest",
-                        "Qt6Labs", "Qt6VirtualKeyboard", "plugins/platforminputcontexts/")):
-        return "qml"
-    return "base"
+from fireflyccw.qt_catalog import component
 
 
 def build_qt(staging: Path, output: Path, requirements: Path, base_url: str):

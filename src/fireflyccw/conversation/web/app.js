@@ -2500,7 +2500,8 @@ function renderUpdateResult(result) {
     $("hot-update").hidden = !result.available || !result.can_hot_update;
     if ($("view-update-notes")) $("view-update-notes").hidden = !result.available;
     $("open-release-page").hidden = !result.available || !updateReleaseUrl;
-    updateStatusText(result.available ? "发现新版本" : "当前已是最新版本", result.available ? "available" : "ok");
+    const hint = !result.can_hot_update && result.hot_update_reason;
+    updateStatusText(result.available ? (hint || "发现新版本") : "当前已是最新版本", result.available ? "available" : "ok");
     if (result.available) {
       const skipped = String(preferencesState.skipped_update_version || "").trim().replace(/^v/i, "");
       const latest = String(result.latest_version || "").trim().replace(/^v/i, "");
@@ -4211,68 +4212,142 @@ function bindBrowserPreview(button, id, describe, ready) {
   return hide;
 }
 
-function bindComponents(bridge) {
-  const card = $("qt-components");
-  if (!card || !bridge) return;
+async function copyComponentLink(url, status) {
+  const copied = await window.fireflyCopyText(url);
+  status.textContent = copied
+    ? "已复制下载链接。下载 ZIP 后选择「离线导入」，无需解压。"
+    : "未能复制，请手动复制链接 " + url;
+}
+
+function confirmRemoval(name, detail) {
+  return window.fireflyUI.confirm({
+    title: "卸载" + name, message: "确定要卸载「" + name + "」吗？",
+    detail, confirmText: "卸载", cancelText: "取消", danger: true,
+  });
+}
+
+function bindComponents(bridge, browser) {
+  if (!$("qt-components") || !bridge) return;
   const labels = {
     pdf: "PDF 阅读", "3d": "3D 建模与渲染", bluetooth: "蓝牙通信", serial: "串口通信",
     maps: "地图与定位", charts: "图表", qml: "QML 开发工具",
     languages: "额外语言资源", dev: "开发辅助工具",
   };
-  const buttons = new Map();
+  const mib = n => (n / 1048576).toFixed(2) + " MiB";
+  const refresh = $("components-refresh");
+  const rows = new Map();
+  function createRow(key, label) {
+    const row = document.createElement("div");
+    row.className = "component-row";
+    row.innerHTML = '<div class="update-card-heading"><span class="preference-label"></span><span class="update-badge"></span></div><p></p><div class="update-actions"></div>';
+    row.querySelector(".preference-label").textContent = label;
+    const notice = document.createElement("p");
+    notice.className = "component-notice";
+    notice.setAttribute("role", "status");
+    row.append(notice);
+    $(key === "pdf" ? "qt-reader" : "qt-tools").append(row);
+    rows.set(key, row);
+    return row;
+  }
   function render(state) {
-    if (!state?.supported) return;
-    card.hidden = false;
+    if (!state) return;
+    const packages = state.packages || {};
+    const items = Object.values(packages);
+    const installed = items.filter(item => item.installed).length;
+    refresh.disabled = Boolean(state.active);
+    $("qt-component-count").hidden = !items.length;
+    $("qt-component-count").textContent = "已安装 " + installed + " / " + items.length;
+    $("qt-extras").hidden = !items.length;
+    const total = items.reduce((sum, item) => sum + item.disk, 0);
+    const help = state.managed ? "下载失败会自动换源，也可导入原始 ZIP。" :
+      "当前环境由 Python 管理依赖，此处仅显示组件状态和占用。";
+    $("qt-component-help").textContent = items.length ? "Qt " + state.version + " · 组件占用 " + mib(total) + "。" + help : "";
     for (const [key, label] of Object.entries(labels)) {
-      const item = state.packages[key];
-      if (!item) continue;
-      if (!buttons.has(key)) {
-        const row = document.createElement("div");
-        row.className = "preference-row";
-        row.innerHTML = '<div><span class="preference-label"></span><p></p></div><button type="button" class="secondary-button"></button>';
-        row.querySelector("span").textContent = label;
-        const hint = key === "pdf" ? "用于读取聊天附件、文献库和审阅中的 PDF。" : "";
-        row.querySelector("p").textContent = hint + "下载 " + (item.size / 1048576).toFixed(2) + " MiB";
-        const button = row.querySelector("button");
-        button.onclick = () => bridge.install(key);
-        button.setAttribute("aria-label", "安装" + label);
-        buttons.set(key, button);
-        $(key === "pdf" ? "qt-reader" : "qt-tools").append(row);
+      const item = packages[key];
+      if (!item) { if (rows.has(key)) rows.get(key).hidden = true; continue; }
+      const row = rows.get(key) || createRow(key, label);
+      row.hidden = false;
+      const busy = state.active === key;
+      const notice = row.querySelector(".component-notice");
+      notice.textContent = (state.active || state.last) === key ? state.message : "";
+      const badge = row.querySelector(".update-badge");
+      badge.textContent = busy ? "处理中" : item.installed ? "已安装" : item.partial ? "不完整" : "未安装";
+      const bytes = item.disk ? "占用 " + mib(item.disk) : "";
+      const size = !item.installed && item.size ? "下载 " + mib(item.size) : "";
+      const description = key === "pdf" ? "用于聊天附件、文献库和审阅中的 PDF。" : "";
+      row.querySelector("p").textContent = description + [bytes, size].filter(Boolean).join(" · ");
+      const actions = row.querySelector(".update-actions");
+      const mode = !state.managed ? "readonly" : item.installed ? "remove" : "install";
+      const actionKey = [mode, item.partial, item.url].join("|");
+      if (row.dataset.mode !== actionKey) {
+        actions.replaceChildren();
+        row.dataset.mode = actionKey;
+        function action(title, fn, primary = false) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = primary ? "secondary-button" : "text-button";
+          button.textContent = title;
+          button.setAttribute("aria-label", title + " " + label);
+          button.onclick = fn;
+          actions.append(button);
+        }
+        if (mode === "remove") {
+          action("卸载", async () => {
+            const detail = key === "pdf" ? "卸载后将无法读取 PDF，已有附件和笔记会保留。" : "使用此组件的扩展可能暂时无法工作。";
+            if (await confirmRemoval(label, detail + "可随时重新安装。")) bridge.uninstall(key);
+          });
+        } else if (mode === "install") {
+          action(item.partial ? "修复安装" : "下载安装", () => bridge.install(key), true);
+          action("离线导入", () => bridge.importArchive(key));
+          action("复制下载链接", () => copyComponentLink(item.url, notice));
+        }
       }
-      const button = buttons.get(key);
-      button.disabled = Boolean(state.active) || item.installed;
-      button.textContent = item.installed ? "已安装" : state.active === key ? "安装中…" : "下载安装";
+      for (const b of actions.children) b.disabled = Boolean(state.active);
     }
-    $("qt-component-status").textContent = (labels[state.active] || "") + state.message;
+    $("qt-component-status").textContent = (state.active || state.last) === "scan" ? state.message : "";
   }
   bridge.changed.connect(render);
-  bridge.state(render);
+  refresh.onclick = () => {
+    bridge.refresh();
+    if (browser?.videoRuntimeState) browser.videoRuntimeState(renderVideoRuntime);
+  };
+  bridge.refresh();
+}
+
+function renderVideoRuntime(raw) {
+  const state = parseBridgePayload(raw);
+  if (!state?.supported) return;
+  $("video-runtime-card").hidden = false;
+  const busy = state.installing;
+  $("video-runtime-badge").textContent = state.removing ? "卸载中" : busy ? "安装中" :
+    state.installed ? (state.enabled ? "已安装" : "已停用") : "未安装";
+  $("video-runtime-status").textContent = state.message || (state.installed
+    ? "占用约 321 MiB。" + (state.enabled ? "打开视频时才会启动。" : "已停用，已打开的页面可继续使用。")
+    : "下载约 151 MiB，安装后占用约 321 MiB。支持自动换源，也可导入 " + state.archive + "。");
+  for (const id of ["install", "import", "copy", "toggle", "remove"]) {
+    const button = $("video-runtime-" + id);
+    button.hidden = ["toggle", "remove"].includes(id) ? !state.installed : state.installed;
+    button.disabled = busy;
+  }
+  $("video-runtime-install").textContent = busy ? "安装中…" : "安装视频内核";
+  $("video-runtime-toggle").textContent = state.enabled ? "停用视频内核" : "启用视频内核";
+  $("video-runtime-copy").onclick = () => copyComponentLink(state.url, $("video-runtime-status"));
 }
 
 function bindVideoRuntime(browser) {
-  const card = $("video-runtime-card");
-  if (!card || !browser?.videoRuntimeState) return;
-  const install = $("video-runtime-install");
-  const toggle = $("video-runtime-toggle");
-  const render = raw => {
-    const state = parseBridgePayload(raw);
-    if (!state?.supported) return;
-    card.hidden = false;
-    $("video-runtime-badge").textContent = state.installing ? "安装中" :
-      state.installed ? (state.enabled ? "已安装" : "已停用") : "未安装";
-    $("video-runtime-status").textContent = state.message || (state.installed
-      ? (state.enabled ? "打开视频时才会启动。" : "已停用，已打开的页面可继续使用。")
-      : "仅在你点击安装后下载，也可以用系统浏览器打开视频。");
-    install.hidden = state.installed;
-    install.disabled = state.installing;
-    install.textContent = state.installing ? "安装中…" : "安装视频内核";
-    toggle.hidden = !state.installed;
-    toggle.textContent = state.enabled ? "停用视频内核" : "启用视频内核";
-    toggle.onclick = () => browser.setVideoEnabled(!state.enabled);
+  if (!$("video-runtime-card") || !browser?.videoRuntimeState) return;
+  $("video-runtime-install").onclick = () => browser.installVideoRuntime();
+  $("video-runtime-import").onclick = () => browser.importVideoRuntime();
+  $("video-runtime-toggle").onclick = () => browser.videoRuntimeState(raw => {
+    browser.setVideoEnabled(!parseBridgePayload(raw).enabled);
+  });
+  $("video-runtime-remove").onclick = async () => {
+    if (await confirmRemoval("视频内核", "卸载后仍可用系统浏览器看视频，已保存的浏览器数据会保留。")) {
+      browser.uninstallVideoRuntime();
+    }
   };
-  install.onclick = () => browser.installVideoRuntime();
-  browser.videoRuntimeChanged.connect(render);
-  browser.videoRuntimeState(render);
+  browser.videoRuntimeChanged.connect(renderVideoRuntime);
+  browser.videoRuntimeState(renderVideoRuntime);
 }
 function bindBrowser(browserBridge) {
   const button = $("browser-window-toggle");
@@ -4328,7 +4403,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
   preferencesBridge = channel.objects.preferences;
   bindBrowser(channel.objects.browser);
   bindVideoRuntime(channel.objects.browser);
-  bindComponents(channel.objects.components);
+  bindComponents(channel.objects.components, channel.objects.browser);
   window.FireflyMemory?.init(channel.objects.memory, bridge);
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
   window.FireflyReading?.init(channel.objects.reading, bridge);

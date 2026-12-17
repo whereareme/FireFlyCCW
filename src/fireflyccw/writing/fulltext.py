@@ -22,14 +22,8 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Proxy
 
 from langchain_core.tools import tool
 from PySide6.QtCore import QBuffer, QIODevice, QSize
+
 from fireflyccw.qt_pdf import pdf_document
-
-
-try:
-    from PySide6.QtPdf import QPdfDocument
-except ImportError:
-    QPdfDocument = None
-
 from fireflyccw.review.store import _excluded_name, _is_link
 from fireflyccw.storage_cache import prune_paper_cache
 from fireflyccw.writing.literature import _cancelled, _config, _doi, _redact
@@ -71,7 +65,7 @@ def extract_pdf_pages(path: Path) -> list[str]:
     with path.open("rb") as stream:
         if stream.read(5) != b"%PDF-":
             raise FulltextError("文件不是有效的 PDF。")
-    pdf_type = QPdfDocument or pdf_document(FulltextError)
+    pdf_type = pdf_document(FulltextError)
     doc = pdf_type()
     try:
         error = doc.load(str(path))
@@ -695,7 +689,7 @@ def render_pdf_page_image(pdf_path: Path, page: int, *, region: str = "full",
     with pdf_path.open("rb") as stream:
         if stream.read(5) != b"%PDF-":
             raise FulltextError("文件不是有效的 PDF。")
-    pdf_type = QPdfDocument or pdf_document(FulltextError)
+    pdf_type = pdf_document(FulltextError)
     doc = pdf_type()
     try:
         if doc.load(str(pdf_path)) != pdf_type.Error.None_ or doc.status() != pdf_type.Status.Ready:
@@ -866,7 +860,7 @@ def execute_view_pdf_page(*, page: int = 1, file_path: str = "", doi: str = "",
         directory = Path(figures_dir) if figures_dir is not None else _DEFAULT_CACHE.parent / "figures"
         _atomic_bytes(directory / figure_id, png)
         excerpt = ""
-        pdf_type = QPdfDocument or pdf_document(FulltextError)
+        pdf_type = pdf_document(FulltextError)
         doc = pdf_type()
         try:
             if doc.load(str(path)) == pdf_type.Error.None_:

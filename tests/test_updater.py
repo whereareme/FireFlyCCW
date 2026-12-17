@@ -173,6 +173,21 @@ def test_source_checkout_hot_update_guard(tmp_path):
         )
 
 
+def test_source_zip_detects_update_without_replacing_editable_install(tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").touch()
+    cli = tmp_path / "src/fireflyccw/cli.py"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    monkeypatch.setattr(updater, "resolve_update_manifest", lambda _: {
+        "version": "0.4.1", "wheel": {"filename": "fireflyccw-0.4.1-py3-none-any.whl"},
+    })
+    result = updater.check_for_updates(current="0.3.7", source_root=tmp_path)
+    assert result["available"] and not result["can_hot_update"]
+    assert "便携包" in result["hot_update_reason"] and "git pull" not in result["hot_update_reason"]
+    with pytest.raises(updater.UpdateError, match="源码模式"):
+        updater.apply_hot_update(result["manifest"], data_root=tmp_path, source_root=tmp_path)
+
+
 def test_restart_flag_for_standalone_preferences(tmp_path):
     from PySide6.QtCore import QObject
     from fireflyccw.preferences import PreferencesBridge
@@ -797,7 +812,8 @@ def test_hot_update_defers_wheel_install_on_windows_file_lock_and_reports_reason
     monkeypatch.setattr("time.sleep", lambda _s: None)
 
     def fail_locked(command, *, runner=None, env=None):
-        raise subprocess.CalledProcessError(1, command, stderr="error: Access is denied. (os error 5)")
+        detail = "error: failed to remove file " + "folder/" * 55 + "Scripts/fireflyccw.exe: 拒绝访问。 (os error 5)"
+        raise subprocess.CalledProcessError(1, command, stderr=detail)
 
     monkeypatch.setattr(updater, "_run", fail_locked)
     monkeypatch.setattr(updater, "deployment_info", lambda **kwargs: {
@@ -821,7 +837,7 @@ def test_hot_update_defers_wheel_install_on_windows_file_lock_and_reports_reason
         "can_hot_update": True, "hot_update_reason": "",
         "app_root": None, "bundle_root": None, "venv_root": None,
     })
-    with pytest.raises(updater.UpdateError, match="Access is denied"):
+    with pytest.raises(updater.UpdateError, match=r"退出所有流萤进程.*fireflyccw\.exe.*os error 5"):
         updater.apply_hot_update({
             "version": "0.1.4",
             "wheel": {"filename": wheel_path.name, "url": "https://example.com/wheel.whl", "sha256": wheel_hash},

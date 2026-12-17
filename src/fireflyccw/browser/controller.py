@@ -2071,6 +2071,16 @@ class BrowserBridge(QObject):
     def installVideoRuntime(self):
         self._controller.video_runtime.install()
 
+    @Slot()
+    def importVideoRuntime(self):
+        self._controller.video_runtime.import_archive(QApplication.activeWindow())
+
+    @Slot()
+    def uninstallVideoRuntime(self):
+        window = self._controller._window
+        engine = window.media_engine if window else None
+        self._controller.video_runtime.uninstall(bool(engine and (engine.views or engine.process)))
+
     @Slot(bool)
     def setVideoEnabled(self, enabled):
         self._controller.video_runtime.set_enabled(enabled)

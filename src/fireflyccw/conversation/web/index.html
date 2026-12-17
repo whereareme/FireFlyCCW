@@ -1339,28 +1339,41 @@
         <div><label for="launch-at-startup">开机自动启动</label><p id="launch-at-startup-help">登录 Windows 时自动启动 FireFlyCCW 桌面端。</p></div>
         <input id="launch-at-startup" type="checkbox" role="switch">
       </div>
-      <section id="video-runtime-card" class="update-card" aria-labelledby="video-runtime-title" hidden>
+      <section id="component-manager" class="update-card" aria-labelledby="component-manager-title">
         <div class="update-card-heading">
-          <div><h3 id="video-runtime-title">视频内核（可选）</h3>
-            <p>用于在应用内播放抖音、B 站等网站的视频。下载约 151 MiB，安装后占用约 321 MiB。聊天、桌宠和普通网页无需安装。</p>
+          <h3 id="component-manager-title">组件管理</h3>
+          <button type="button" class="text-button" id="components-refresh">刷新状态</button>
+        </div>
+        <section id="video-runtime-card" aria-labelledby="video-runtime-title" hidden>
+          <div class="update-card-heading">
+            <div><span class="preference-label" id="video-runtime-title">视频内核</span>
+              <p>在应用内播放抖音、B 站等网站的视频。聊天、桌宠和普通网页无需安装。</p>
+            </div>
+            <span id="video-runtime-badge" class="update-badge"></span>
           </div>
-          <span id="video-runtime-badge" class="update-badge"></span>
-        </div>
-        <p id="video-runtime-status" role="status" aria-live="polite"></p>
-        <div class="update-actions">
-          <button type="button" id="video-runtime-install" class="secondary-button">安装视频内核</button>
-          <button type="button" id="video-runtime-toggle" class="text-button"></button>
-        </div>
-      </section>
-      <section id="qt-components" class="update-card" aria-labelledby="qt-components-title" hidden>
-        <h3 id="qt-components-title">可选组件</h3>
-        <div id="qt-reader"></div>
-        <details id="qt-extras">
-          <summary>更多 Qt 组件与开发工具</summary>
-          <p>仅在扩展或开发需要时下载。安装这些库不会新增应用菜单。</p>
-          <div id="qt-tools"></div>
-        </details>
-        <p id="qt-component-status" role="status" aria-live="polite"></p>
+          <p id="video-runtime-status" role="status" aria-live="polite"></p>
+          <div class="update-actions">
+            <button type="button" id="video-runtime-install" class="secondary-button">安装视频内核</button>
+            <button type="button" id="video-runtime-import" class="text-button">离线导入</button>
+            <button type="button" id="video-runtime-copy" class="text-button">复制下载链接</button>
+            <button type="button" id="video-runtime-toggle" class="text-button"></button>
+            <button type="button" id="video-runtime-remove" class="text-button">卸载</button>
+          </div>
+        </section>
+        <section id="qt-components" aria-labelledby="qt-components-title">
+          <div class="update-card-heading">
+            <span class="preference-label" id="qt-components-title">可选组件</span>
+            <span id="qt-component-count" class="update-badge" hidden></span>
+          </div>
+          <p id="qt-component-help"></p>
+          <div id="qt-reader"></div>
+          <details id="qt-extras" hidden>
+            <summary>更多 Qt 组件与开发工具</summary>
+            <p>仅在扩展或开发需要时下载。安装这些库不会新增应用菜单。</p>
+            <div id="qt-tools"></div>
+          </details>
+          <p id="qt-component-status" role="status" aria-live="polite"></p>
+        </section>
       </section>
       <section id="update-settings-card" class="update-card" aria-labelledby="update-settings-title">
         <div class="update-card-heading">

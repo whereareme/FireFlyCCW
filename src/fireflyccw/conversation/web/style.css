@@ -2513,9 +2513,18 @@ textarea::placeholder { color: var(--muted); }
   background: var(--surface-subtle);
   box-shadow: var(--shadow-card);
 }
+#component-manager .update-card-heading { align-items: center; }
+#component-manager .text-button { padding: 0; font-size: var(--xs); }
+#component-manager .update-actions { gap: 10px 16px; margin-top: 8px; }
+#component-manager .update-actions:empty { display: none; }
+#component-manager .update-badge { white-space: nowrap; }
+#video-runtime-card, #qt-components { margin-top: 13px; padding-top: 13px; border-top: 1px solid var(--line); }
+#qt-components .component-row { padding: 12px 0; }
+#qt-tools .component-row + .component-row { border-top: 1px solid var(--line); }
+#qt-components .component-row .preference-label { font-weight: 500; }
+#qt-components p, #video-runtime-status { overflow-wrap: anywhere; }
 #qt-extras summary { cursor: pointer; color: var(--ink); font-size: var(--small); }
-#qt-components .preference-row p { font-size: var(--xs); }
-#qt-component-status:empty { display: none; }
+#qt-component-status:empty, .component-notice:empty { display: none; }
 .update-card-heading,
 .update-progress-meta,
 .update-feed-form,

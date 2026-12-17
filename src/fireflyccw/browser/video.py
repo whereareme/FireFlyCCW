@@ -10,13 +10,14 @@ from pathlib import Path
 import secrets
 import tempfile
 import threading
-from urllib.request import urlopen
 from zipfile import ZipFile
 
 from PySide6.QtCore import QEventLoop, QObject, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QWindow
 from PySide6.QtNetwork import QHostAddress, QTcpServer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+
+from fireflyccw import updater
 
 if os.name == "nt":
     from ctypes.wintypes import HWND
@@ -30,6 +31,7 @@ if os.name == "nt":
 
 _VERSION = "44.7.0"
 _ARCHIVE = f"electron-v{_VERSION}-win32-x64.zip"
+_MIRROR_URL = f"https://npmmirror.com/mirrors/electron/{_VERSION}/{_ARCHIVE}"
 _SHA256 = "eee30dc8fa1f5ea95490e59f44e46ea68dd24c6e93d22facf70fe5c2d4c2665c"
 
 
@@ -39,29 +41,46 @@ def runtime_exe():
     return Path(os.environ["LOCALAPPDATA"]) / "FireFlyCCW" / "video" / _VERSION / "electron.exe"
 
 
-def _install_runtime(progress):
+def _runtime_archive(folder, progress, offline):
+    if offline is not None:
+        return offline
+    cache = Path(os.environ["LOCALAPPDATA"]) / "electron/Cache"
+    for cached in cache.glob("*/" + _ARCHIVE):
+        try:
+            if updater.sha256_file(cached) == _SHA256:
+                return cached
+        except OSError:
+            continue
+    try:
+        return updater._download(
+            f"https://github.com/electron/electron/releases/download/v{_VERSION}/{_ARCHIVE}",
+            folder / _ARCHIVE, sha256=_SHA256, stage="downloading", timeout=15,
+            mirrors=(
+                _MIRROR_URL,
+                f"https://mirrors.huaweicloud.com/electron/{_VERSION}/{_ARCHIVE}",
+            ),
+            progress=lambda stage, percent, text: progress(text.replace(_ARCHIVE, "视频内核")),
+        )
+    except updater.UpdateError as exc:
+        reason = "下载文件校验失败" if "SHA-256" in str(exc) else "多个下载源均未成功"
+        raise RuntimeError(f"{reason}，可重试或离线导入 {_ARCHIVE}。") from exc
+
+
+def _install_runtime(progress, offline=None):
     exe = runtime_exe()
     if not exe:
         raise RuntimeError("视频内核当前仅适配 Windows x64。")
-    local = Path(os.environ["LOCALAPPDATA"])
     target, base = exe.parent, exe.parent.parent
     if exe.is_file():
         return exe
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base) as folder:
         stage = Path(folder) / "engine"
-        cached = next((local / "electron" / "Cache").glob("*/" + _ARCHIVE), None)
-        archive = cached or Path(folder) / _ARCHIVE
-        if not cached:
-            url = f"https://github.com/electron/electron/releases/download/v{_VERSION}/{_ARCHIVE}"
-            with urlopen(url, timeout=30) as response, archive.open("wb") as out:
-                while chunk := response.read(1024 * 1024):
-                    out.write(chunk)
-                    progress(f"已下载 {out.tell() / 1048576:.1f} MiB")
+        archive = _runtime_archive(Path(folder), progress, offline)
         progress("正在校验安装包…")
         with archive.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != _SHA256:
-                raise RuntimeError("浏览器内核校验失败，请检查下载文件。")
+                raise RuntimeError(f"文件校验失败，请使用完整的 {_ARCHIVE}。")
             progress("正在解压视频内核…")
             with ZipFile(stream) as package:
                 for name in package.namelist():
@@ -90,6 +109,7 @@ class VideoRuntime(QObject):
         self.settings = QSettings(str(root / "preferences.ini"), QSettings.Format.IniFormat)
         self.enabled = self.settings.value("video_enabled", True, type=bool)
         self.installing = False
+        self.removing = False
         self.message = ""
         self._progress.connect(self._status)
         self._finished.connect(self._done)
@@ -97,17 +117,18 @@ class VideoRuntime(QObject):
     def state(self):
         exe = runtime_exe()
         return dict(supported=bool(exe), installed=bool(exe and exe.is_file()), enabled=self.enabled,
-                    installing=self.installing, message=self.message)
+                    installing=self.installing, removing=self.removing, message=self.message,
+                    archive=_ARCHIVE, url=_MIRROR_URL)
 
     def unavailable(self):
         state = self.state()
         if not state["supported"]:
             return "视频内核当前仅适配 Windows x64。"
         if self.installing:
-            return "视频内核正在安装，请稍后重试。"
+            return "视频内核正在卸载，请稍后重试。" if self.removing else "视频内核正在安装，请稍后重试。"
         if not self.enabled or not state["installed"]:
             action = "启用" if state["installed"] else "安装"
-            return f"视频内核未{action}，请在「设置 → 常规 → 视频内核」中{action}后重试。"
+            return f"视频内核未{action}，请在「设置 → 常规 → 组件管理」中{action}后重试。"
         return ""
 
     def _status(self, text):
@@ -115,7 +136,7 @@ class VideoRuntime(QObject):
         self.changed.emit()
 
     def _done(self, error):
-        self.installing = False
+        self.installing = self.removing = False
         self._status(error)
 
     def set_enabled(self, enabled):
@@ -129,7 +150,47 @@ class VideoRuntime(QObject):
         self.enabled = enabled
         self._status("")
 
-    def install(self):
+    def uninstall(self, in_use):
+        exe = runtime_exe()
+        if self.installing or not exe or not exe.is_file():
+            return
+        if in_use:
+            self._status("请先关闭所有视频标签页，再卸载视频内核。")
+            return
+        self.installing = self.removing = True
+        self._status("正在卸载视频内核…")
+
+        def remove():
+            try:
+                # Only the private versioned runtime, never the browser profile or download cache.
+                target = exe.parent
+                expected = Path(os.environ["LOCALAPPDATA"]).resolve() / "FireFlyCCW/video" / _VERSION
+                if (target.resolve() != expected or (target / "version").read_text().strip() != _VERSION):
+                    raise ValueError("视频内核目录或版本不匹配。")
+                with tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+                    target.rename(Path(scratch) / "engine")
+                message = "视频内核已卸载，浏览器数据已保留。"
+            except (ValueError, OSError) as exc:
+                message = f"卸载失败，请关闭视频后重试。{exc}"
+            try:
+                self._finished.emit(message)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=remove, daemon=True, name="video-remove").start()
+
+    def import_archive(self, parent):
+        if self.installing or self.state()["installed"]:
+            return False
+        file, _ = QFileDialog.getOpenFileName(
+            parent, f"选择视频内核 {_ARCHIVE}", "", "Electron 压缩包 (*.zip)"
+        )
+        if not file:
+            return False
+        self.install(Path(file))
+        return True
+
+    def install(self, offline=None):
         if self.installing or not runtime_exe():
             return
         if not self.enabled:
@@ -141,11 +202,14 @@ class VideoRuntime(QObject):
             return
         self.installing = True
         self._status("正在准备安装包…")
-        threading.Thread(target=self._worker, daemon=True, name="video-install").start()
+        threading.Thread(target=self._worker, args=(offline,), daemon=True, name="video-install").start()
 
-    def _worker(self):
+    def _worker(self, offline):
         try:
-            _install_runtime(self._progress.emit)
+            if offline is None:
+                _install_runtime(self._progress.emit)
+            else:
+                _install_runtime(self._progress.emit, offline)
             message = ""
         except Exception as exc:
             message = f"安装失败，请重试。{exc}"
@@ -320,6 +384,10 @@ class MediaView(QWidget):
         self.external_button = QPushButton("用系统浏览器打开")
         self.external_button.setObjectName("mediaExternal")
         buttons.addWidget(self.install_button)
+        self.offline_button = QPushButton("离线导入")
+        self.offline_button.setToolTip(f"选择 {_ARCHIVE}，无需解压")
+        self.offline_button.clicked.connect(self._import_and_open)
+        buttons.addWidget(self.offline_button)
         buttons.addWidget(self.external_button)
         layout.addWidget(self.options, 1, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         self.install_button.clicked.connect(self._install_and_open)
@@ -337,6 +405,9 @@ class MediaView(QWidget):
         self.waiting_for_install = True
         self.engine.runtime.install()
 
+    def _import_and_open(self):
+        self.waiting_for_install = self.engine.runtime.import_archive(self)
+
     def _runtime_changed(self):
         if self.tab in self.engine.views:
             return
@@ -351,13 +422,15 @@ class MediaView(QWidget):
         self.options.show()
         self.install_button.setVisible(state["supported"])
         self.install_button.setEnabled(not runtime.installing)
+        self.offline_button.setVisible(state["supported"] and not state["installed"])
+        self.offline_button.setEnabled(not runtime.installing)
         action = "打开视频" if runtime.enabled else "启用并打开"
         if not state["installed"]:
             action = "安装并打开" if runtime.enabled else "启用并安装"
         self.install_button.setText(action)
         text = runtime.message or reason or "视频内核已就绪。"
         if runtime.installing:
-            self.install_button.setText("安装中…")
+            self.install_button.setText("卸载中…" if runtime.removing else "安装中…")
         elif runtime.message:
             self.waiting_for_install = False
         if state["supported"] and not state["installed"] and not runtime.installing:

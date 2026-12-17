@@ -143,7 +143,7 @@ def test_launcher_syncs_dependencies_before_running_desktop(tmp_path: Path):
     log_text = log_file.read_text(encoding="utf-8", errors="replace")
     assert "uv 0.0.0-test" in log_text
     assert "synced:sync --locked --inexact downloads=automatic" in log_text
-    assert "ran:run --locked --no-sync fireflyccw desktop" in log_text
+    assert "ran:run --locked --no-sync python -m fireflyccw.cli desktop" in log_text
     assert "simulated-desktop-failure" in log_text
     assert "Process exited with code 42." in log_text
 

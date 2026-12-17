@@ -127,20 +127,21 @@ class PDFExtractionTests(IsolatedTest):
         with self.path.open("wb") as stream:
             stream.write(b"%PDF-")
             stream.truncate(ft.MAX_PDF_BYTES + 1)
-        with patch.object(ft, "QPdfDocument") as document:
+        with patch.object(ft, "pdf_document") as document:
             with self.assertRaisesRegex(ft.FulltextError, "35 MB"):
                 ft.extract_pdf_pages(self.path)
             document.assert_not_called()
 
     def test_close_even_on_load_or_extraction_failure(self):
-        real = ft.QPdfDocument
+        real = ft.pdf_document()
         for ready in (False, True):
             document = Mock()
             document.load.return_value = real.Error.None_ if ready else real.Error.InvalidFileFormat
             document.status.return_value = real.Status.Ready
             document.pageCount.return_value = 2
             document.getAllText.side_effect = RuntimeError("extract failed")
-            with patch.object(ft, "QPdfDocument") as factory:
+            with patch.object(ft, "pdf_document", return_value=Mock()) as loader:
+                factory = loader.return_value
                 factory.Error = real.Error
                 factory.Status = real.Status
                 factory.return_value = document

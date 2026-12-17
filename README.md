@@ -118,9 +118,11 @@ uv run --locked fireflyccw code --project <name> [--workspace <dir>]
 - **安装包（`FireFlyCCW-v<version>-windows-setup.exe`）**：图形化安装向导，免管理员权限，自动创建指向原生 `FireFlyCCW.exe` 的桌面与开始菜单快捷方式；首次打开会弹出图形化进度条自动从国内镜像源下载依赖（不再显示黑框终端），后续无黑框秒开；用户数据保存在 `%APPDATA%\FireFlyCCW\.fireflycw\`，升级或卸载保留数据。
 - **便携包（`FireFlyCCW-v<version>-windows-portable.zip`）**：已预装独立 Python 3.12 与基础运行依赖，完整解压到任意普通文件夹后直接双击 `FireFlyCCW.exe`（兼容保留 `start-fireflyccw.cmd`）即可离线无黑框启动；用户数据与日志（`.fireflycw\`）全部保存在便携目录内，可直接拷贝带走。
 
-**可选组件。** 新版 Windows 安装包和便携包自带基础界面及 WebEngine。要读取 PDF 附件、审阅 PDF 或在文献库打开 PDF，请在「设置 → 常规 → 可选组件」安装 PDF 阅读组件，完成后可直接重试。3D、蓝牙、串口、地图与定位、图表、QML 工具、额外语言资源和开发辅助工具也可分别下载。这些扩展提供 Qt 库或工具，安装后不会新增对应的应用菜单。源码环境和已有的完整安装仍可继续使用原有依赖。
+**可选组件。** 新版 Windows 安装包和便携包自带基础界面及 WebEngine。要读取 PDF 附件、审阅 PDF 或在文献库打开 PDF，请在「设置 → 常规 → 组件管理」安装 PDF 阅读组件，完成后可直接重试。3D、蓝牙、串口、地图与定位、图表、QML 工具、额外语言资源和开发辅助工具也可分别下载。这些扩展提供 Qt 库或工具，安装后不会新增对应的应用菜单。源码环境的 Qt 依赖由 Python 管理，组件列表只展示状态和占用空间。
 
-**视频内核可选安装。** 聊天、桌宠和普通网页都无需安装。需要在应用内观看视频时，可在「设置 → 常规 → 视频内核」点击「安装视频内核」，也可以在视频页选择「安装并打开」或「用系统浏览器打开」。仅在你选择安装后才会下载（约 151 MiB，安装后约 321 MiB）。已安装的内核可以在同一位置停用，停用会保留文件和已打开的页面。
+**视频内核可选安装。** 聊天、桌宠和普通网页都无需安装。需要在应用内观看视频时，可在「设置 → 常规 → 组件管理」点击「安装视频内核」，也可以在视频页选择「安装并打开」或「用系统浏览器打开」。仅在你选择安装后才会下载（约 151 MiB，安装后约 321 MiB）。已安装的内核可以在同一位置停用，停用会保留文件和已打开的页面。关闭所有视频标签页后也可卸载内核，浏览器数据会保留。
+
+视频内核和 9 个 Qt 组件均支持自动切换下载源。网络受限时，可在组件旁点击「复制下载链接」，在能访问该地址的设备上下载原始 ZIP，传到本机后点击「离线导入」，无需解压。程序会校验文件，版本不匹配或文件损坏时会停止安装。
 
 > 本地自行构建便携包与安装包（默认内置 `uv.exe` 与独立 Python 3.12；安装了 Inno Setup 6 时自动生成 `.exe`）：
 > ```powershell
@@ -128,6 +130,8 @@ uv run --locked fireflyccw code --project <name> [--workspace <dir>]
 > ```
 
 ### Windows 源码一键启动（自动下载依赖）
+
+用 Git 克隆的源码请在退出后执行 `git pull`。用 GitHub「Download ZIP」下载的源码请解压新版到新目录。要改用应用内更新，可以下载 Windows 便携包，解压后先退出旧版（包括托盘），把旧源码目录中的 `.fireflycw` 文件夹和 `.env` 文件（如有）复制到新版 `FireFlyCCW.exe` 旁边，再双击启动。请保留旧目录直至确认聊天和配置都在，无需复制 `.venv`。
 
 下载并**完整解压**项目到本地普通文件夹（不要在压缩包预览中直接双击）后，直接双击 `start-fireflyccw.cmd`（或兼容别名 `start-live2d.cmd`）即可：
 
@@ -179,7 +183,7 @@ notepad .env
 
 ```powershell
 # Live2D 与三模式对话窗口；打开界面无需 API Key，实际发送需要配置
-uv run --locked fireflyccw desktop
+uv run --locked python -m fireflyccw.cli desktop
 
 # 聊天：默认会话
 uv run --locked fireflyccw chat
@@ -203,7 +207,7 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 
 ## 三模式对话窗口
 
-双击 `start-fireflyccw.cmd`，或运行 `uv run --locked fireflyccw desktop`。
+双击 `start-fireflyccw.cmd`，或运行 `uv run --locked python -m fireflyccw.cli desktop`。
 
 - 左侧显示当前模式的会话记录，点击“新对话 / 新的写作”新建；支持 `Ctrl+N`。
 - 顶部切换聊天、写作与编程，分别保留已选会话和当前窗口内的输入草稿。
@@ -282,7 +286,7 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 真实渲染验证：
 
 ```powershell
-uv run --locked fireflyccw desktop --check --screenshot .fireflycw/live2d-check.png
+uv run --locked python -m fireflyccw.cli desktop --check --screenshot .fireflycw/live2d-check.png
 ```
 
 检查会短暂打开窗口，验证 WebGL、表情、视线和口型后退出；成功时保存透明 PNG 截图。

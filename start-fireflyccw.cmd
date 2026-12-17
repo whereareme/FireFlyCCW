@@ -95,8 +95,8 @@ goto :finish
 :sync_ok
 
 echo [FireFlyCCW] [3/3] Starting FireFlyCCW desktop...
-call :log "[FireFlyCCW] Running fireflyccw desktop"
-call "%UV_BIN%" run --locked --no-sync fireflyccw desktop %* >> "%LOG_FILE%" 2>&1
+call :log "[FireFlyCCW] Running python -m fireflyccw.cli desktop"
+call "%UV_BIN%" run --locked --no-sync python -m fireflyccw.cli desktop %* >> "%LOG_FILE%" 2>&1
 set "EXIT_CODE=%ERRORLEVEL%"
 call :log "[FireFlyCCW] Process exited with code %EXIT_CODE%."
 
