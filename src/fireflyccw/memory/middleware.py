@@ -347,7 +347,7 @@ class CodeMemoryMiddleware(AgentMiddleware):
     def _repo_docs_mtime(self):
         values = []
         root = Path(self.workspace_root) if self.workspace_root is not None else None
-        for name in ("AGENTS.md", "CLAUDE.md"):
+        for name in ("AGENTS.md", "CLAUDE.md", ".fireflycw/PROJECT_GUIDE.md"):
             try:
                 path = root / name if root is not None else None
                 stat = path.lstat() if path is not None else None

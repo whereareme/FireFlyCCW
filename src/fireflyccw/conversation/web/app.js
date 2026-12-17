@@ -67,9 +67,9 @@ function isCurrentCompacting(s) {
   return Boolean(s?.compacting && (!s?.busy || s.busy === s.active));
 }
 function canSendInCurrent(s) {
-  if (!s || isCurrentCompacting(s)) return false;
+  if (!s || isCurrentCompacting(s) || s.current_cancelling) return false;
   if (s.mode === "chat") return true;
-  return !isCurrentBusy(s) && !s.project_busy_by;
+  return (!isCurrentBusy(s) || s.current_accepts_followups) && !s.project_busy_by;
 }
 function splitChatBubbles(text, mode, streaming = false) {
   if (mode !== "chat" || !text.includes("[[")) return [text];
@@ -211,7 +211,7 @@ const searchQuotaState = {
   keenable: {status: "idle"},
   tavily: {status: "idle"},
 };
-let preferencesBridge, preferencesState = {start_mode: "chat", send_key: "enter"};
+let preferencesBridge, preferencesState = {start_mode: "chat", send_key: "enter", followup_mode: "steer"};
 let liveWatchWindows = [];
 let updateManifest = null;
 let updateReleaseUrl = "";
@@ -671,13 +671,7 @@ function renderThinkingReasoning(container, rawText) {
     }
   });
 }
-function updateThinking(card, value, live) {
-  const summaryText = card.querySelector(".thinking-summary-text") || card.querySelector("summary");
-  summaryText.textContent = thinkingSummary(value, live);
-  const body = card.querySelector(".thinking-body");
-  const trace = value.trace && typeof value.trace === "object" ? value.trace : value;
-  const todos = Array.isArray(trace?.todos) ? trace.todos : [];
-  const traceTodos = card.querySelector(".trace-todos");
+function renderTaskPlan(traceTodos, todos) {
   const todoSignature = JSON.stringify(todos);
   if (traceTodos.dataset.signature !== todoSignature) {
     traceTodos.dataset.signature = todoSignature;
@@ -705,6 +699,14 @@ function updateThinking(card, value, live) {
     }
   }
   traceTodos.hidden = !todos.length;
+}
+function updateThinking(card, value, live) {
+  const summaryText = card.querySelector(".thinking-summary-text") || card.querySelector("summary");
+  summaryText.textContent = thinkingSummary(value, live);
+  const body = card.querySelector(".thinking-body");
+  const trace = value.trace && typeof value.trace === "object" ? value.trace : value;
+  const todos = Array.isArray(trace?.todos) ? trace.todos : [];
+  renderTaskPlan(card.querySelector(".trace-todos"), todos);
   const list = card.querySelector(".thinking-steps");
   const steps = Array.isArray(value.steps) ? value.steps : Array.isArray(trace?.steps) ? trace.steps : [];
   const signature = JSON.stringify(steps);
@@ -713,7 +715,7 @@ function updateThinking(card, value, live) {
     list.replaceChildren();
     for (const step of steps) {
       const row = document.createElement("li");
-      row.className = `thinking-step ${["running", "done", "error"].includes(step.status) ? step.status : "error"}`;
+      row.className = `thinking-step ${["running", "done", "skipped", "error"].includes(step.status) ? step.status : "error"}`;
       if (step.subgraph) row.classList.add("trace-step-subgraph");
       const heading = document.createElement("div");
       heading.className = "thinking-step-heading";
@@ -727,7 +729,8 @@ function updateThinking(card, value, live) {
       }
       const status = document.createElement("span");
       status.className = "thinking-step-status";
-      status.textContent = step.status === "running" ? "进行中" : step.status === "done" ? "完成" : "失败";
+      status.textContent = step.status === "running" ? "进行中" : step.status === "done" ? "完成"
+        : step.status === "skipped" ? "已跳过" : "失败";
       heading.append(label, status);
       row.append(heading);
       if (step.detail || step.result) {
@@ -824,6 +827,7 @@ function renderChatBubbles(host, bubbles, streaming) {
 }
 function renderLive(value, enter = true) {
   const key = `${value.conversation_id}:${value.message_id}`;
+  if (value.mode === "code") window.FireflyCode.renderTask(value);
   const messages = $("messages");
   const follow = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100;
   if (!liveView || liveView.key !== key || !liveView.block.isConnected) {
@@ -1018,10 +1022,33 @@ function renderAttachments(container, attachments, editable = false) {
     container.append(card);
   }
 }
+function followupShortcut() {
+  return preferencesState.send_key === "ctrl_enter" ? "Ctrl + Alt + Enter" : "Ctrl + Enter";
+}
+function followupAction(text, invert = false) {
+  if (!state?.current_accepts_followups || !isCurrentBusy(state)) return null;
+  const current = state?.mode === "code" && state.running_code_workflow;
+  const changed = current && (current.mode !== state.code_mode || current.web_search !== state.code_web_search);
+  if (changed || state.attachments?.length || (state.mode === "code" && /^\/(plan|review|test|fix)(?:\s|$)/.test(text.trim()))) {
+    return {steer: false, title: changed ? "编程设置已更改，本条消息将排队" : "附件和模式命令将在任务完成后发送"};
+  }
+  const steer = (preferencesState.followup_mode !== "queue") !== invert;
+  const title = steer ? `引导当前任务（${followupShortcut()} 排队）` : `排队（${followupShortcut()} 引导当前任务）`;
+  return {steer, title};
+}
+function updateSendButton() {
+  const text = $("input").value.trim();
+  const action = followupAction(text);
+  const send = $("send");
+  send.disabled = !bridge || !canSendInCurrent(state) || (!text && !state.attachments?.length)
+    || Boolean(action && ["/compact", "/compose"].includes(text));
+  send.title = action?.title || "发送消息";
+  send.setAttribute("aria-label", send.title);
+}
 function resizeInput() {
   $("input").style.height = "auto";
   $("input").style.height = `${Math.min(180, $("input").scrollHeight)}px`;
-  $("send").disabled = !bridge || !canSendInCurrent(state) || (!$("input").value.trim() && !state.attachments?.length);
+  updateSendButton();
 }
 function conversationAction(label, title, callback, conversationId = "") {
   const action = document.createElement("button");
@@ -1485,6 +1512,12 @@ function messageBlock(item, mode, enter) {
   const block = document.createElement("article");
   block.className = `message ${item.role}`;
   block.dataset.messageId = String(item.id);
+  if (item.delivery) {
+    const label = document.createElement("span");
+    label.className = "message-delivery";
+    label.textContent = item.delivery === "queued" ? "完成后追加" : "本轮插话";
+    block.append(label);
+  }
   if (enter) block.classList.add("message-enter");
   if (item.role === "assistant") {
     const label = assistantLabel(mode);
@@ -1497,6 +1530,13 @@ function messageBlock(item, mode, enter) {
     attachments.className = "attachments message-attachments";
     renderAttachments(attachments, item.attachments);
     block.append(attachments);
+  }
+  if (mode === "code" && item.code_context_refs?.length) {
+    const refs = document.createElement("div");
+    refs.className = "code-context-chips message-code-refs";
+    refs.setAttribute("aria-label", "随消息发送的代码引用");
+    window.FireflyCode.fillContextChips(refs, item.code_context_refs);
+    block.append(refs);
   }
   if (hasThinkingTrace(item.thinking)) {
     block.append(thinkingCard(item.thinking, `${state.active}:${item.id}`));
@@ -1683,7 +1723,7 @@ function render(raw) {
   }
   state = next;
   window.FireflyCode?.syncState?.(state);
-  document.body.dataset.appMode = state.mode;
+  if (document.body.dataset.appMode !== state.mode) document.body.dataset.appMode = state.mode;
   window.FireflyCode.syncMode(state.mode);
   emojiPicker?.setMode?.(state.mode);
   updateCompanionPresence(state);
@@ -1758,7 +1798,7 @@ function render(raw) {
   let position = messages.firstChild;
   for (const [index, item] of state.messages.entries()) {
     const signature = JSON.stringify([
-      item.role, item.status, item.content, item.review, item.attachments,
+      item.role, item.status, item.content, item.review, item.attachments, item.code_context_refs, item.delivery,
     ]);
     const thinkingSignature = JSON.stringify(item.thinking);
     let cached = renderedMessages.get(item.id);
@@ -1821,10 +1861,11 @@ function render(raw) {
   window.turnNavUI?.sync(state);
   resizeInput();
   $("composer").setAttribute("aria-busy", String(isCurrentBusy(state)));
-  const queued = state.mode === "chat" ? Number(state.current_queued_count || 0) : 0;
+  const queued = Number(state.current_queued_count || 0);
   const pill = $("chat-queued-pill");
   pill.hidden = !(queued > 0);
-  const status = pill.hidden ? "" : `已排队 ${queued} 条追问，回复后自动接上`;
+  const status = pill.hidden ? "" : state.mode === "chat" ? `已排队 ${queued} 条追问，回复后自动接上`
+    : `已排队 ${queued} 条，当前任务完成后依次执行`;
   if (pill.textContent !== status) pill.textContent = status;
   syncArchivedToolbar("chat");
   syncArchivedToolbar("writing");
@@ -1921,8 +1962,14 @@ function notifyTyping(isTyping) {
 function queueSubmission(text) {
   const key = draftKey(state);
   if (!submitted.has(key)) submitted.set(key, []);
-  submitted.get(key).push({text, wasBusy: isCurrentBusy(state)});
+  const entry = {text, wasBusy: isCurrentBusy(state)};
+  submitted.get(key).push(entry);
+  return entry;
 }
+window.fireflySubmitCodeFeedback = (text, done) => {
+  if (!bridge?.sendCodeFeedback || state?.mode !== "code" || !state.active_project) return done(false);
+  bridge.sendCodeFeedback(state.active_project, state.active || "", text, done);
+};
 function acceptSubmission(mode, id) {
   const key = `${mode}:${id}`;
   // The first acceptance can precede the snapshot assigning a new conversation its ID.
@@ -1943,6 +1990,7 @@ function acceptSubmission(mode, id) {
   if (!entry.wasBusy) window.fireflyAmbientEffects?.burstFrom($("send"));
   if ($("input").value === text) {
     $("input").value = "";
+    if (mode === "code") window.FireflyCode.hideCompletions();
     resizeInput();
   }
 }
@@ -1965,24 +2013,43 @@ bindReadingModes();
 $("attach").onclick = () => bridge?.selectFiles();
 $("composer").addEventListener("submit", event => {
   event.preventDefault();
+  submitComposer();
+});
+function submitComposer(invert = false) {
   emojiPicker?.close?.();
   if (!bridge || !canSendInCurrent(state) || (!$("input").value.trim() && !state.attachments?.length)) return;
   const text = $("input").value;
-  queueSubmission(text);
+  if ($("send").disabled) return;
+  const entry = queueSubmission(text);
+  const key = draftKey(state);
+  const onReceipt = accepted => {
+    if (accepted) return;
+    const queue = submitted.get(key);
+    const index = queue?.indexOf(entry) ?? -1;
+    if (index >= 0) queue.splice(index, 1);
+    if (!queue?.length) submitted.delete(key);
+  };
   notifyTyping(false);
-  if (state.mode === "chat" && text.length <= 120 && !state.attachments?.length && !text.trimStart().startsWith("/")
+  const action = followupAction(text, invert);
+  if (action) {
+    bridge.sendDuringRun(state.active, text, action.steer, onReceipt);
+    $("input").focus();
+  } else if (state.mode === "chat" && text.length <= 120 && !state.attachments?.length && !text.trimStart().startsWith("/")
       && typeof bridge.sendWithBurst === "function") {
     bridge.sendWithBurst(text, 1050);
   } else {
-    bridge.send(text);
+    bridge.send(text, onReceipt);
   }
-});
+}
 $("input").addEventListener("keydown", event => {
+  if (event.isComposing || event.keyCode === 229) return;
   if (window.FireflyCode?.onInputKeydown?.(event)) return;
-  const send = preferencesState.send_key === "ctrl_enter" ? event.ctrlKey || event.metaKey : true;
-  if (event.key === "Enter" && send && !event.shiftKey && !event.isComposing) {
-    event.preventDefault(); $("composer").requestSubmit();
-  }
+  if (event.key !== "Enter" || event.shiftKey) return;
+  const ctrl = event.ctrlKey || event.metaKey;
+  const ctrlSend = preferencesState.send_key === "ctrl_enter";
+  if (ctrlSend && !ctrl) return;
+  event.preventDefault();
+  if (!event.repeat) submitComposer(ctrlSend ? event.altKey : ctrl);
 });
 $("collapse").onclick = () => {
   closeFireflyThemePopover();
@@ -2150,6 +2217,10 @@ function applyPreferences(raw) {
   }
   $("start-mode").value = preferencesState.start_mode;
   $("send-key").value = preferencesState.send_key;
+  const mode = preferencesState.followup_mode === "queue" ? "queue" : "steer";
+  $("followup-mode").querySelector(`input[value="${mode}"]`).checked = true;
+  $("followup-shortcut").textContent = followupShortcut();
+  updateSendButton();
   if ($("chat-expression-frequency")) {
     $("chat-expression-frequency").value = preferencesState.chat_expression_frequency || "balanced";
   }
@@ -2938,6 +3009,7 @@ if ($("theme-toggle")) $("theme-toggle").onclick = () => {
 };
 $("start-mode").onchange = () => preferencesBridge.setValue("start_mode", $("start-mode").value, preferenceResult);
 $("send-key").onchange = () => preferencesBridge.setValue("send_key", $("send-key").value, preferenceResult);
+$("followup-mode").onchange = event => preferencesBridge.setValue("followup_mode", event.target.value, preferenceResult);
 if ($("chat-expression-frequency")) {
   $("chat-expression-frequency").onchange = () =>
     preferencesBridge.setValue("chat_expression_frequency", $("chat-expression-frequency").value, preferenceResult);
@@ -4078,12 +4150,185 @@ $("settings-form").addEventListener("submit", event => {
     settingsStatus(result.message, result.ok ? "success" : "error");
   });
 });
+function bindBrowserPreview(button, id, describe, ready) {
+  const preview = document.createElement("aside");
+  preview.id = id;
+  preview.className = "browser-preview";
+  preview.setAttribute("role", "tooltip");
+  preview.hidden = true;
+  preview.innerHTML = `
+    <div class="browser-preview-heading">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18M6 7h1M9 7h1"/></svg>
+      <strong></strong><span></span>
+    </div>
+    <div class="browser-preview-frame"><span></span><img alt="网页预览" hidden></div>`;
+  document.body.append(preview);
+  const image = preview.querySelector("img");
+  const title = preview.querySelector("strong");
+  const message = preview.querySelector(".browser-preview-frame span");
+  let timer, seq = 0;
+  function hide() {
+    clearTimeout(timer);
+    seq++;
+    preview.hidden = image.hidden = true;
+    image.removeAttribute("src");
+    button.removeAttribute("aria-describedby");
+  }
+  function refresh() {
+    const info = describe();
+    if (!info || document.hidden || !button.matches(":hover") || !button.getClientRects().length) return hide();
+    const rect = button.getBoundingClientRect();
+    if (preview.hidden) {
+      title.textContent = info.title;
+      message.textContent = "正在获取画面…";
+      preview.hidden = false;
+      button.setAttribute("aria-describedby", id);
+    }
+    preview.querySelector(".browser-preview-heading span").textContent = info.label;
+    const {width, height} = preview.getBoundingClientRect();
+    const left = Math.min(rect.left + (rect.width - width) / 2, innerWidth - width - 10);
+    const top = rect.bottom + height + 18 <= innerHeight ? rect.bottom + 8 : rect.top - height - 8;
+    preview.style.left = Math.max(10, left) + "px";
+    preview.style.top = Math.max(10, top) + "px";
+    info.request(++seq);
+  }
+  ready.connect((request, jpeg, pageTitle) => {
+    if (request !== seq || preview.hidden) return;
+    const info = describe();
+    if (!info) return hide();
+    title.textContent = pageTitle || info.title;
+    if (jpeg) image.src = "data:image/jpeg;base64," + jpeg;
+    image.hidden = !jpeg;
+    message.textContent = jpeg ? "" : info.empty || "暂时无法预览，点击可打开网页";
+    timer = setTimeout(refresh, 1000);
+  });
+  button.addEventListener("mouseenter", () => { timer = setTimeout(refresh, 250); });
+  button.addEventListener("mouseleave", hide);
+  button.addEventListener("click", hide);
+  window.addEventListener("blur", hide);
+  document.addEventListener("visibilitychange", hide);
+  document.addEventListener("keydown", e => { if (e.key === "Escape") hide(); }, true);
+  return hide;
+}
+
+function bindComponents(bridge) {
+  const card = $("qt-components");
+  if (!card || !bridge) return;
+  const labels = {
+    pdf: "PDF 阅读", "3d": "3D 建模与渲染", bluetooth: "蓝牙通信", serial: "串口通信",
+    maps: "地图与定位", charts: "图表", qml: "QML 开发工具",
+    languages: "额外语言资源", dev: "开发辅助工具",
+  };
+  const buttons = new Map();
+  function render(state) {
+    if (!state?.supported) return;
+    card.hidden = false;
+    for (const [key, label] of Object.entries(labels)) {
+      const item = state.packages[key];
+      if (!item) continue;
+      if (!buttons.has(key)) {
+        const row = document.createElement("div");
+        row.className = "preference-row";
+        row.innerHTML = '<div><span class="preference-label"></span><p></p></div><button type="button" class="secondary-button"></button>';
+        row.querySelector("span").textContent = label;
+        const hint = key === "pdf" ? "用于读取聊天附件、文献库和审阅中的 PDF。" : "";
+        row.querySelector("p").textContent = hint + "下载 " + (item.size / 1048576).toFixed(2) + " MiB";
+        const button = row.querySelector("button");
+        button.onclick = () => bridge.install(key);
+        button.setAttribute("aria-label", "安装" + label);
+        buttons.set(key, button);
+        $(key === "pdf" ? "qt-reader" : "qt-tools").append(row);
+      }
+      const button = buttons.get(key);
+      button.disabled = Boolean(state.active) || item.installed;
+      button.textContent = item.installed ? "已安装" : state.active === key ? "安装中…" : "下载安装";
+    }
+    $("qt-component-status").textContent = (labels[state.active] || "") + state.message;
+  }
+  bridge.changed.connect(render);
+  bridge.state(render);
+}
+
+function bindVideoRuntime(browser) {
+  const card = $("video-runtime-card");
+  if (!card || !browser?.videoRuntimeState) return;
+  const install = $("video-runtime-install");
+  const toggle = $("video-runtime-toggle");
+  const render = raw => {
+    const state = parseBridgePayload(raw);
+    if (!state?.supported) return;
+    card.hidden = false;
+    $("video-runtime-badge").textContent = state.installing ? "安装中" :
+      state.installed ? (state.enabled ? "已安装" : "已停用") : "未安装";
+    $("video-runtime-status").textContent = state.message || (state.installed
+      ? (state.enabled ? "打开视频时才会启动。" : "已停用，已打开的页面可继续使用。")
+      : "仅在你点击安装后下载，也可以用系统浏览器打开视频。");
+    install.hidden = state.installed;
+    install.disabled = state.installing;
+    install.textContent = state.installing ? "安装中…" : "安装视频内核";
+    toggle.hidden = !state.installed;
+    toggle.textContent = state.enabled ? "停用视频内核" : "启用视频内核";
+    toggle.onclick = () => browser.setVideoEnabled(!state.enabled);
+  };
+  install.onclick = () => browser.installVideoRuntime();
+  browser.videoRuntimeChanged.connect(render);
+  browser.videoRuntimeState(render);
+}
+function bindBrowser(browserBridge) {
+  const button = $("browser-window-toggle");
+  const badge = $("browser-status-badge");
+  if (!button || !badge) return;
+  button.hidden = !browserBridge;
+  if (!browserBridge) return;
+  let status = {};
+  document.body.insertAdjacentHTML("beforeend", `
+    <section id="browser-verification" role="alert" hidden>
+      <strong>浏览器正在等待你接管</strong>
+      <p></p>
+      <button class="primary" type="button">接管并验证</button>
+      <button type="button">中止操作</button>
+    </section>`);
+  const prompt = $("browser-verification");
+  const hidePreview = bindBrowserPreview(button, "browser-preview", () => ({
+    title: status.activeTitle || "FireFly 浏览器",
+    label: status.awaitingTakeover ? "等待接管" : status.visible ? "网页预览" : "后台预览",
+    empty: status.tabCount ? "" : "暂无网页，点击打开浏览器",
+    request: id => browserBridge.requestPreview(id)
+  }), browserBridge.previewReady);
+  const open = () => status.awaitingTakeover ? browserBridge.takeOver() : browserBridge.openWindow();
+  button.addEventListener("click", open);
+  prompt.querySelector(".primary").onclick = open;
+  prompt.querySelector("button:last-child").onclick = () => browserBridge.cancelAi();
+  function updateBrowserStatus(raw) {
+    const next = parseBridgePayload(raw);
+    if (!next) return;
+    if ((next.visible && next.activeTabId !== status.activeTabId) ||
+        next.awaitingTakeover !== status.awaitingTakeover || (status.tabCount && !next.tabCount)) hidePreview();
+    status = next;
+    const browsing = status?.aiBusy;
+    const takeover = status?.awaitingTakeover || status?.userTakeover;
+    badge.hidden = !takeover && !browsing;
+    badge.dataset.state = takeover ? "takeover" : browsing ? "busy" : "idle";
+    button.removeAttribute("title");
+    button.setAttribute("aria-label", takeover ? "接管浏览器" : browsing ? "查看流萤正在操作的网页" : "打开内置浏览器");
+    prompt.hidden = !status.awaitingTakeover || (status.userTakeover && status.visible);
+    if (!prompt.hidden) {
+      prompt.querySelector("p").textContent = (status.takeoverReason || "网页需要人工验证") +
+        "。完成后点击「交回 AI 继续」。";
+    }
+  }
+  browserBridge.changed.connect(updateBrowserStatus);
+  browserBridge.state(updateBrowserStatus);
+}
 new QWebChannel(qt.webChannelTransport, channel => {
   bridge = channel.objects.bridge;
   window.FireflyCode?.bind(bridge);
   bindArchivedToolbars();
   settingsBridge = channel.objects.settings;
   preferencesBridge = channel.objects.preferences;
+  bindBrowser(channel.objects.browser);
+  bindVideoRuntime(channel.objects.browser);
+  bindComponents(channel.objects.components);
   window.FireflyMemory?.init(channel.objects.memory, bridge);
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
   window.FireflyReading?.init(channel.objects.reading, bridge);

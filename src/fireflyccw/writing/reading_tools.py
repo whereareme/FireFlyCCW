@@ -85,7 +85,7 @@ def reading_tools(data_root: Path, project_id: str, *, on_change=None) -> list:
         query: str = "", species: str = "", stage: str = "",
         section_key: str = "", limit: int = 8,
     ) -> dict:
-        """检索当前写作项目已沉淀的领域地图和文献卡片，优先用于横向比较和 Related Work。"""
+        """检索当前项目的领域地图和文献卡片。查询已读状态、汇总已读文献请用 search_literature_library。"""
         return _run(factory, lambda store: store.search_notes(
             query, species=species, stage=stage, section_key=section_key, limit=limit,
         ))

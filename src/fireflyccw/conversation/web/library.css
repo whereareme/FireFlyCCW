@@ -82,7 +82,13 @@
 .lib-toolbar > :first-child { flex: 1 1 250px; }
 #writing-library-count { flex: 1; color: var(--muted); font-size: 11px; }
 #writing-library-refresh { flex: none; }
-.lib-search { flex: 2 1 275px; }
+.lib-search { flex: 2 1 420px; }
+.lib-search > button { flex: none; }
+#library-filters label, #library-columns label { display: inline-flex; align-items: center; gap: 4px; }
+#library-filters input[type=number] { width: 76px; }
+#library-filters .ff-select { width: auto; min-width: 110px; }
+#library-columns { gap: 8px 14px; }
+#library-columns input { accent-color: var(--accent); }
 .lib-toolbar .lib-wrap { gap: 2px; }
 .lib-toolbar button:not(.lib-primary) { background: var(--surface); }
 .lib-toolbar .lib-ai-tools { padding: 2px; border-radius: 8px; background: var(--lib-tint); }
@@ -291,10 +297,14 @@ body.lib-resizing-panel, body.lib-resizing-panel * {
   white-space: nowrap;
 }
 .lib-table th + th { border-left: 1px solid var(--line); }
-.lib-table th:nth-child(2) { width: 20%; }
-.lib-table th:nth-child(3) { width: 15%; }
-.lib-table th:nth-child(4) { width: 25%; }
-.lib-table th:last-child { width: 89px; }
+.lib-table th[data-column=zh] { width: 20%; }
+.lib-table th[data-column=authors] { width: 15%; }
+.lib-table th[data-column=journal] { width: 25%; }
+.lib-table th[data-column=tools] { width: 89px; }
+.lib-table th[data-column=year], .lib-table th[data-column=if] { width: 62px; }
+.lib-table th button[data-sort] { padding: 2px 0; background: transparent; }
+.lib-table th[aria-sort]:not([aria-sort=none]) button { color: var(--accent); }
+.lib-columns .lib-table:has(th[data-column=year]:not([hidden]), th[data-column=if]:not([hidden])) { min-width: 900px; }
 .lib-table td { padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
 .lib-item { cursor: pointer; }
 .lib-item.is-read { background: color-mix(in srgb, var(--success) 4%, transparent); }
@@ -455,7 +465,30 @@ body.lib-resizing-panel, body.lib-resizing-panel * {
 
 .lib-inspector-tabs { padding: 8px; border-bottom: 1px solid var(--line); }
 .lib-inspector-tabs button:not(:last-child) { flex: 1; }
-#library-details-pane, #library-qa-pane {
+#library-inspector > .lib-inspector-tabs { gap: 2px; padding-inline: 4px; }
+#library-inspector > .lib-inspector-tabs button { padding-inline: 4px; }
+#library-card-pane { flex: 1; }
+#library-card-pane .lib-card-actions {
+  position: sticky;
+  top: -10px;
+  z-index: 1;
+  padding: 7px 0;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 10px;
+}
+#library-inspector #library-card-pane .ff-select { width: 100%; margin-block: 8px; }
+#library-card-pane .lib-card-title { display: block; font-size: 13px; line-height: 1.5; font-weight: 600; }
+#library-card-pane .lib-card-generate { color: var(--accent); background: var(--accent-soft); }
+#library-card-pane .lib-card-source-label { margin-top: 9px; }
+#library-card-pane .lib-card-field { margin-top: 15px; }
+#library-card-pane textarea { margin-top: 5px; field-sizing: content; min-height: 54px; }
+#library-card-pane .lib-card-preview { padding: 8px; margin-top: 5px; background: var(--lib-tint); border-radius: 6px; }
+#library-card-pane .lib-card-preview p { white-space: pre-wrap; }
+#library-card-pane details { margin: 4px 0; color: var(--ink-secondary); }
+#library-card-pane summary { cursor: pointer; color: var(--accent); }
+#library-card-pane .lib-card-actions :last-child { margin-left: auto; }
+#library-details-pane, #library-qa-pane, #library-card-pane {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -476,6 +509,20 @@ body.lib-resizing-panel, body.lib-resizing-panel * {
 #library-files .lib-file { flex-wrap: wrap; margin-top: 4px; border-bottom: 1px solid var(--line); }
 #library-files .lib-file-actions { width: 100%; flex-wrap: wrap; }
 #library-files .lib-file-actions svg { width: 12px; height: 12px; }
+#library-files .lib-file { padding: 5px 0; }
+#library-files .lib-file button.lib-file-name { flex-basis: 45%; }
+#library-files .lib-file-actions .lib-primary-choice { color: var(--accent); }
+#library-duplicate-report {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--lib-tint);
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
+}
+#library-duplicate-report strong { display: block; }
+#library-duplicate-report button { max-width: 100%; }
 .lib-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; margin-top: 14px; }
 .lib-wide { grid-column: 1 / -1; }
 :is(.lib-fields, .lib-dialog, #library-folder-form) label {
@@ -891,6 +938,7 @@ body.library-workspace-open .workspace-body > :is(.chat-column, .writing-sidebar
 .lib-pdf-pane + .lib-pdf-pane { box-shadow: inset 1px 0 var(--line-strong); }
 .lib-pdf-slot {
   position: relative;
+  contain: layout paint style;
   margin-inline: auto;
   background: var(--paper-bg);
   box-shadow: 0 1px 3px var(--line-strong);
@@ -982,6 +1030,7 @@ body.library-workspace-open .workspace-body > :is(.chat-column, .writing-sidebar
   pointer-events: none;
 }
 .lib-pdf-marks { z-index: 2; }
+.lib-pdf-stage[data-translated="true"] .lib-pdf-marks { z-index: 5; }
 .lib-pdf-abbr-layer {
   position: absolute;
   inset: 0;
@@ -1141,18 +1190,34 @@ body > canvas.hiddenCanvasElement { position: fixed; visibility: hidden; pointer
 .lib-pdf-trans-block {
   box-sizing: border-box;
   overflow: hidden;
-  padding: 1px 3px;
+  padding: 1px 6px 2px 4px;
   background: var(--paper-bg);
   color: var(--paper-ink);
   font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
   line-height: 1.46;
-  letter-spacing: .01em;
   text-align: left;
   text-align-last: left;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 .lib-pdf-trans-block.lib-centered { text-align: center; text-align-last: center; }
+.lib-pdf-trans-block sup, #library-pdf-preview sup {
+  font-size: .72em;
+  line-height: 0;
+  vertical-align: super;
+  padding-inline: .04em;
+}
+.lib-pdf-trans-block.lib-indented { text-indent: 2em; }
+.lib-pdf-trans-block.lib-indented.lib-masked { z-index: 1; }
+.lib-pdf-trans-block.lib-vertical {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  line-height: 1.15;
+  padding: 2px 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
 .lib-pdf-trans-block[data-kind=heading] {
   font-weight: 700;
   line-height: 1.32;
@@ -1160,6 +1225,12 @@ body > canvas.hiddenCanvasElement { position: fixed; visibility: hidden; pointer
   align-content: safe center;
   color: var(--paper-heading);
 }
+.lib-pdf-trans-block[data-kind=heading]:not(.lib-single-line) {
+  text-wrap: balance;
+  line-break: strict;
+  align-content: start;
+}
+.lib-pdf-trans-block .lib-title-word { display: inline-block; white-space: nowrap; }
 .lib-pdf-trans-block .lib-pdf-runin { font-weight: 700; color: var(--paper-runin); }
 .lib-pdf-trans-block[data-kind=figure_caption] { line-height: 1.36; color: var(--paper-ink); }
 .lib-pdf-trans-block:is([data-kind=table], [data-kind=figure_label]) { line-height: 1.16; padding: 0 2px; }
@@ -1213,11 +1284,18 @@ body > canvas.hiddenCanvasElement { position: fixed; visibility: hidden; pointer
 .lib-side-content { flex: 1; min-height: 0; overflow: auto; padding: 12px; scrollbar-width: thin; }
 #library-pdf-glossary > .lib-row { justify-content: space-between; }
 #library-glossary-scan { background: var(--lib-tint); color: var(--accent); }
+#library-glossary-batch { width: 100%; margin-top: 8px; }
+#library-glossary-status:not(:empty) { margin-top: 6px; line-height: 1.6; overflow-wrap: anywhere; }
+#library-glossary-status:not(.lib-error) { color: var(--muted); }
 #library-glossary-suggestions { margin-top: 10px; border-block: 1px solid var(--line); }
 #library-glossary-suggestions summary { padding: 7px 1px; cursor: pointer; color: var(--ink-secondary); }
 #library-glossary-candidates { max-height: 190px; overflow: auto; scrollbar-width: thin; }
 #library-glossary-candidates .lib-row { padding-block: 5px; border-top: 1px solid var(--line); }
-#library-glossary-candidates button { margin-left: auto; color: var(--accent); }
+#library-glossary-candidates .lib-row > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+#library-glossary-candidates .lib-term-page { white-space: nowrap; color: var(--muted); }
+#library-glossary-candidates .lib-term-actions { display: grid; margin-left: auto; }
+#library-glossary-candidates button { color: var(--accent); padding: 3px 5px; font-size: 11px; }
+#library-glossary-candidates button:first-child { color: var(--muted); }
 #library-glossary-filter { margin: 10px 0 7px; }
 #library-glossary-list > .lib-muted { padding: 8px 3px; line-height: 1.8; }
 #library-glossary-list .lib-card { padding: 8px 10px; }
@@ -1244,6 +1322,7 @@ body > canvas.hiddenCanvasElement { position: fixed; visibility: hidden; pointer
   min-width: 0;
 }
 .lib-glossary-form .lib-row { justify-content: flex-end; }
+.lib-glossary-form .lib-glossary-ai { margin-right: auto; color: var(--accent); background: var(--lib-tint); }
 #library-reader-view .lib-glossary-form input { padding: 4px 7px; }
 #library-pdf-results .lib-answer { margin-block: 8px; overflow-x: auto; }
 #library-pdf-results .lib-answer p { white-space: normal; }
@@ -1394,6 +1473,27 @@ body > canvas.hiddenCanvasElement { position: fixed; visibility: hidden; pointer
   background: var(--bg-elevated);
   box-shadow: var(--shadow-dialog);
   scrollbar-width: thin;
+}
+#library-selection-popover > .lib-row {
+  align-items: center;
+  gap: 5px;
+}
+#library-selection-popover > .lib-row:first-child {
+  padding-bottom: 6px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+}
+#library-selection-popover > .lib-row > button {
+  min-height: 25px;
+  border-radius: 13px;
+  white-space: nowrap;
+}
+#library-selection-popover > .lib-row > button:is(:hover, :focus-visible) {
+  background: var(--surface-hover);
+}
+#library-selection-popover > .lib-row > button:nth-last-child(2) {
+  color: var(--accent);
+  background: var(--lib-tint);
 }
 #library-selection-popover textarea { margin: 8px 0; min-width: min(260px, 70%); }
 #library-selection-popover.lib-selection-above { transform: translate(-50%, -100%); }

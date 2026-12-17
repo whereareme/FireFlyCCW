@@ -156,6 +156,44 @@ def test_busy_chat_burst_typing_queue_and_acceptance(js):
     """) == [True] * 5
 
 
+def test_running_task_steer_or_enqueue(js):
+    assert js("""
+        bridge.sendDuringRun = (id, text, steer, done) => {
+          calls.push([id, text, steer]);
+          acceptSubmission(state.mode, id);
+          done(true);
+        };
+        const press = (key, options = {}) => $('input').dispatchEvent(new KeyboardEvent('keydown',
+          {key, bubbles:true, cancelable:true, ...options}));
+        const running = {mode:'code', current_busy:true, current_accepts_followups:true, busy_ids:['a']};
+        snapshot(running);
+        typeText('现在补充');
+        const ready = ['send','stop'].every(id => $(id).offsetWidth && !$(id).disabled);
+        press('Enter', {isComposing:true});
+        press('Enter', {shiftKey:true});
+        press('Tab');
+        press('Enter');
+        typeText('下一轮'); press('Enter', {ctrlKey:true});
+        typeText('补充两句'); $('send').click();
+        applyPreferences({...preferencesState, followup_mode:'queue'});
+        typeText('再追加'); $('send').click();
+        typeText('临时引导'); press('Enter', {ctrlKey:true});
+        typeText('仍然排队'); press('Enter');
+        applyPreferences({...preferencesState, send_key:'ctrl_enter'});
+        typeText('默认发送'); press('Enter'); press('Enter', {ctrlKey:true});
+        typeText('临时切换'); press('Enter', {ctrlKey:true, altKey:true});
+        applyPreferences({...preferencesState, send_key:'enter'});
+        snapshot({...running, current_queued_count:2});
+        const queued = $('chat-queued-pill').textContent;
+        snapshot({...running, current_cancelling:true, current_accepts_followups:false});
+        typeText('停止中'); press('Enter');
+        return [ready, calls, queued, $('input').value, $('send').disabled];
+    """) == [True, [['a', '现在补充', True], ['a', '下一轮', False], ['a', '补充两句', True],
+                    ['a', '再追加', False], ['a', '临时引导', True], ['a', '仍然排队', False],
+                    ['a', '默认发送', False], ['a', '临时切换', True]],
+             '已排队 2 条，当前任务完成后依次执行', '停止中', True]
+
+
 def test_burst_navigation_and_completed_bubbles(js):
     assert js("""
         snapshot({messages: ['first', 'second', '**reply**[[msg]][[sticker:cake]]', 'next', 'plain']

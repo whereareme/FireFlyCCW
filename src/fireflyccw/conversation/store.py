@@ -11,7 +11,7 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from fireflyccw.thinking import bounded_thinking
+from fireflyccw.thinking import TOOL_REPLY_FALLBACK, bounded_thinking, is_tool_markup
 from fireflyccw.storage_cache import clean_figures, read_cache_policy
 
 
@@ -70,6 +70,9 @@ class ConversationStore:
                 ("messages", "status", "TEXT NOT NULL DEFAULT 'sent'"),
                 ("messages", "thinking_json", "TEXT NOT NULL DEFAULT ''"),
                 ("messages", "review_json", "TEXT NOT NULL DEFAULT ''"),
+                ("messages", "code_refs_json", "TEXT NOT NULL DEFAULT ''"),
+                ("messages", "code_workflow_json", "TEXT NOT NULL DEFAULT ''"),
+                ("messages", "queued_after", "INTEGER"),
                 ("messages", "created_at", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}
@@ -384,10 +387,12 @@ class ConversationStore:
     def messages(self, key: str) -> list[dict]:
         messages = []
         for row in self.db.execute(
-            "SELECT id,role,content,status,thinking_json,review_json,created_at FROM messages "
-            "WHERE conversation_id=? ORDER BY id", (key,)
+            "SELECT id,role,content,status,thinking_json,review_json,code_refs_json,code_workflow_json,created_at FROM messages "
+            "WHERE conversation_id=? ORDER BY COALESCE(queued_after,id), queued_after IS NOT NULL, id", (key,)
         ):
             message = dict(row)
+            if message["role"] == "assistant" and is_tool_markup(message["content"]):
+                message["content"] = TOOL_REPLY_FALLBACK
             raw = message.pop("thinking_json")
             try:
                 message["thinking"] = bounded_thinking(json.loads(raw)) if raw else None
@@ -399,6 +404,22 @@ class ConversationStore:
                 message["review"] = review if isinstance(review, dict) else None
             except (ValueError, TypeError, OverflowError):
                 message["review"] = None
+            raw = message.pop("code_refs_json")
+            if raw:
+                try:
+                    refs = json.loads(raw)
+                    if isinstance(refs, list) and all(isinstance(ref, dict) for ref in refs):
+                        message["code_context_refs"] = refs
+                except (ValueError, TypeError):
+                    pass
+            raw = message.pop("code_workflow_json")
+            if raw:
+                try:
+                    workflow = json.loads(raw)
+                    if isinstance(workflow, dict):
+                        message["code_workflow"] = workflow
+                except (ValueError, TypeError):
+                    pass
             messages.append(message)
         return messages
 
@@ -540,7 +561,8 @@ class ConversationStore:
         return cur.rowcount > 0
 
     def append(self, key: str, role: str, content: str, thinking: dict | None = None,
-               review: dict | None = None, *, superseded_error_id: int | None = None) -> int:
+               review: dict | None = None, *, superseded_error_id: int | None = None,
+               queued_ids=()) -> int:
         item = self.get(key)
         thinking = bounded_thinking(thinking)
         raw = json.dumps(thinking, ensure_ascii=False) if thinking else ""
@@ -557,6 +579,13 @@ class ConversationStore:
                 "VALUES (?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
                 (key, role, content, raw, review_raw),
             )
+            # Queue entries already have stable IDs for their attachments and retries.
+            # Show them after the reply that released them, even after reopening the app.
+            if queued_ids:
+                self.db.executemany(
+                    "UPDATE messages SET queued_after=? WHERE conversation_id=? AND id=? AND role='user'",
+                    [(cursor.lastrowid, key, message_id) for message_id in queued_ids],
+                )
             self.db.execute("UPDATE conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%f','now') WHERE id=?", (key,))
             if item["project_id"]:
                 self.db.execute("UPDATE projects SET updated_at=strftime('%Y-%m-%dT%H:%M:%f','now') WHERE id=?",
@@ -577,8 +606,9 @@ class ConversationStore:
             )
         return cursor.rowcount > 0
 
-    def submit(self, key: str, text: str) -> int:
-        """Create a user message and bind only the current draft attachments atomically."""
+    def submit(self, key: str, text: str, *, code_refs: list[dict] | None = None,
+               code_workflow: dict | None = None, attach_drafts: bool = True) -> int:
+        """Store a user turn with its workflow and any attachments submitted with it."""
         item = self.get(key)
         with self.db:
             first = not self.db.execute(
@@ -586,15 +616,17 @@ class ConversationStore:
                 + (" AND role='user'" if item["mode"] in PROJECT_MODES else "") + " LIMIT 1", (key,)
             ).fetchone()
             cursor = self.db.execute(
-                "INSERT INTO messages(conversation_id,role,content,status,created_at) "
-                "VALUES (?,'user',?,'sending',strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-                (key, text),
+                "INSERT INTO messages(conversation_id,role,content,status,created_at,code_refs_json,code_workflow_json) "
+                "VALUES (?,'user',?,'sending',strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?)",
+                (key, text, json.dumps(code_refs, ensure_ascii=False) if code_refs else "",
+                 json.dumps(code_workflow) if code_workflow else ""),
             )
             message_id = cursor.lastrowid
-            self.db.execute(
-                "UPDATE attachments SET message_id=? WHERE conversation_id=? AND message_id IS NULL",
-                (message_id, key),
-            )
+            if attach_drafts:
+                self.db.execute(
+                    "UPDATE attachments SET message_id=? WHERE conversation_id=? AND message_id IS NULL",
+                    (message_id, key),
+                )
             if first and item.get("kind") != DESKTOP_COMPANION_KIND and not item.get("custom_title"):
                 title = text or next((a["name"] for a in self.attachments(key)), "附件")
                 self.db.execute("UPDATE conversations SET title=? WHERE id=?", (" ".join(title.split())[:24], key))
@@ -603,6 +635,13 @@ class ConversationStore:
                 self.db.execute("UPDATE projects SET updated_at=strftime('%Y-%m-%dT%H:%M:%f','now') WHERE id=?",
                                 (item["project_id"],))
         return message_id
+
+    def update_code_refs(self, key: str, message_id: int, refs: list[dict]):
+        with self.db:
+            self.db.execute(
+                "UPDATE messages SET code_refs_json=? WHERE conversation_id=? AND id=? AND role='user'",
+                (json.dumps(refs, ensure_ascii=False), key, message_id),
+            )
 
     def set_message_status(self, key: str, message_id: int, status: str):
         if status not in {"sending", "sent", "failed"}:

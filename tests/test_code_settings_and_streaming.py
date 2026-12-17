@@ -8,7 +8,7 @@ from PySide6.QtCore import QSettings
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from fireflyccw.preferences import CODE_DEFAULT_MODES, PreferencesBridge
-from fireflyccw.thinking import ThinkingStream, tool_step
+from fireflyccw.thinking import ThinkingStream, bounded_thinking, tool_step
 from fireflyccw.conversation import window as conversation_window
 from fireflyccw.conversation.window import RequestWorker
 
@@ -76,10 +76,14 @@ def test_thinking_stream_subgraphs_todos_and_safe_step_details():
         "model": {
             "messages": [AIMessage(content="subagent chatter", tool_calls=[{
                 "name": "delete", "args": {"path": "secret.txt"}, "id": "delete-1",
+            }, {
+                "name": "write_todos", "args": {"todos": [{"content": "子任务", "status": "pending"}]},
+                "id": "nested-plan",
             }])],
             "todos": [{"content": "子代理内部待办不应覆盖主任务", "status": "pending"}],
         },
     }, namespace=("tools:uuid-1",))
+    assert stream.snapshot()["todos"][0]["content"] == "检查"
     stream.consume("updates", {"tools": {"messages": [
         ToolMessage(content="done", tool_call_id="delete-1"),
     ]}}, namespace=("tools:uuid-1",))
@@ -100,6 +104,9 @@ def test_thinking_stream_subgraphs_todos_and_safe_step_details():
     assert delete["subgraph"] is True
     assert delete["agent_label"] == "explorer"
     assert delete["status"] == "done"
+    saved = bounded_thinking(snap)
+    assert saved["todos"] == snap["todos"]
+    assert next(step for step in saved["steps"] if step["tool"] == "delete")["agent_label"] == "explorer"
     assert tool_step({"name": "write_todos", "args": {"todos": [{}, {}]}})["detail"] == "共 2 项任务"
 
 

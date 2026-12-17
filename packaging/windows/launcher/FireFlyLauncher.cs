@@ -747,6 +747,12 @@ namespace FireFlyCCWLauncher
             args.Add(_ctx.VenvPython);
             args.Add("--requirement");
             args.Add(_ctx.ReqFile);
+            string qtExclude = Path.Combine(_ctx.AppDir, "qt", "exclude.txt");
+            if (File.Exists(qtExclude))
+            {
+                args.Add("--excludes");
+                args.Add(qtExclude);
+            }
             if (!string.IsNullOrEmpty(indexUrl))
             {
                 args.Add("--default-index");

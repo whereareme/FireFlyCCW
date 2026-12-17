@@ -377,6 +377,19 @@ def is_sensitive_window(title: str, process_name: str = "", extra_keywords: str 
     return False
 
 
+def needs_low_load(fg: ForegroundInfo) -> bool:
+    """Full-screen apps and windowed Unreal games share the reduced capture budget."""
+    if fg.is_self:
+        return False
+    process = fg.process_name.casefold()
+    if fg.is_fullscreen or process.endswith("-win64-shipping.exe"):
+        return True
+    # Protected games may not expose their executable name.
+    if process:
+        return process in {"valorant.exe", "wuthering waves.exe", "wutheringwaves.exe"}
+    return fg.title.strip().casefold() in {"鸣潮", "wuthering waves", "valorant", "无畏契约"}
+
+
 def get_foreground_context() -> ForegroundInfo:
     """Inspect active desktop window, fullscreen state and user idle time on Windows."""
     if sys.platform != "win32":
@@ -1686,6 +1699,7 @@ class ScreenCompanionController(QObject):
         self._live_window_missing = False
         self._live_window_missing_ticks = 0
         self._live_last_reaction_at = 0.0
+        self._last_live_request_at = None
         self._live_last_fp = b""
         self._live_last_window_sig = ""
         self._live_buffer = VisualRingBuffer(window_seconds=self.live_watch_buffer_seconds)
@@ -1994,9 +2008,17 @@ class ScreenCompanionController(QObject):
             result.append(item.to_dict() if hasattr(item, "to_dict") else dict(item) if isinstance(item, Mapping) else {})
         return [item for item in result if item]
 
+    def _set_live_interval(self, reduced: bool):
+        interval = get_pace_config(self.live_watch_pace).sample_interval_ms
+        if reduced:
+            interval = max(4000, interval)
+        if self._live_sample_timer.interval() != interval:
+            self._live_sample_timer.setInterval(interval)
+
     def _sync_live_timer(self):
         if self.live_watch_active and not self.live_watch_paused:
-            self._live_sample_timer.start(get_pace_config(self.live_watch_pace).sample_interval_ms)
+            self._set_live_interval(False)
+            self._live_sample_timer.start()
         else:
             self._live_sample_timer.stop()
 
@@ -2048,6 +2070,7 @@ class ScreenCompanionController(QObject):
             self._live_window_missing = False
             self._live_window_missing_ticks = 0
             self._live_last_reaction_at = 0.0
+            self._last_live_request_at = None
             self._snooze_until = 0.0
         self.live_watch_active = True
         self.live_watch_paused = False
@@ -2134,7 +2157,8 @@ class ScreenCompanionController(QObject):
         if self._worker is not None or self.bubble_engaged or self._voice_busy or self.model_factory is None:
             return False
         now = time.monotonic() if now is None else now
-        frame_sequence = self._build_frame_sequence(now)
+        reduced = needs_low_load(fg)
+        frame_sequence = self._build_frame_sequence(now, max_frames=2 if reduced else None)
         if not frame_sequence:
             return False
         latest_jpeg = frame_sequence[-1]["jpeg_bytes"]
@@ -2176,6 +2200,7 @@ class ScreenCompanionController(QObject):
         worker.finished.connect(self._on_worker_cleanup)
         self._worker = worker
         worker.start()
+        self._last_live_request_at = now
         return True
 
     def _on_live_sample_tick(self):
@@ -2219,7 +2244,6 @@ class ScreenCompanionController(QObject):
                 is_self=bool(getattr(win_info, "is_self", False)),
                 idle_seconds=fg_sys.idle_seconds,
             )
-            image = self._window_capture_provider(self.live_watch_locked_hwnd, screen)
         else:
             fg = self.foreground_provider()
             if is_sensitive_window(fg.title, fg.process_name, self.ignore_keywords):
@@ -2232,9 +2256,16 @@ class ScreenCompanionController(QObject):
             if fg.is_self:
                 logger.debug("Live watch skipped: foreground is self")
                 return
-            if fg.is_fullscreen and not self.live_watch_allow_fullscreen:
-                logger.debug("Live watch skipped: fullscreen disabled (%s)", fg.process_name)
-                return
+        reduced = needs_low_load(fg)
+        self._set_live_interval(reduced)
+        if fg.is_fullscreen and not self.live_watch_allow_fullscreen:
+            logger.debug("Live watch skipped: fullscreen disabled (%s)", fg.process_name)
+            return
+        if reduced and (self._worker is not None or self.bubble_engaged or self._voice_busy):
+            return
+        if self.live_watch_scope == "window" and self.live_watch_locked_hwnd > 0:
+            image = self._window_capture_provider(self.live_watch_locked_hwnd, screen)
+        else:
             image = _capture_screen_image(screen)
 
         state_changed = False
@@ -2264,7 +2295,10 @@ class ScreenCompanionController(QObject):
                 self._last_visual_activity_at = now
         latest = self._live_buffer.latest()
         if latest is None or window_switched or diff.score >= 0.02 or (now - latest.captured_at) >= 8.0:
-            jpeg, _ = _encode_screen_snapshot(image, max_width=LIVE_WATCH_FRAME_WIDTH, quality=LIVE_WATCH_FRAME_QUALITY)
+            jpeg, _ = _encode_screen_snapshot(
+                image, max_width=768 if reduced else LIVE_WATCH_FRAME_WIDTH,
+                quality=60 if reduced else LIVE_WATCH_FRAME_QUALITY,
+            )
             if jpeg:
                 pushed = self._live_buffer.push(
                     BufferedFrame(
@@ -2304,6 +2338,10 @@ class ScreenCompanionController(QObject):
             user_idle_seconds=effective_idle,
             away_idle_seconds=AWAY_IDLE_SECONDS,
         )
+        # Bound automatic uploads independently of the speaking cooldown. Manual
+        # questions and explicit screen checks are still handled immediately.
+        if reduced and self._last_live_request_at is not None and now - self._last_live_request_at < 30:
+            return
         if decision.should_trigger:
             self._run_live_watch_check(fg, screen, trigger_reason=decision.reason_label, now=now)
 
@@ -2506,7 +2544,7 @@ class ScreenCompanionController(QObject):
         self._record_activity(fg, now)
 
         if not manual:
-            if self.skip_fullscreen and fg.is_fullscreen:
+            if self.skip_fullscreen and needs_low_load(fg):
                 logger.debug("Screen companion skipped: fullscreen (%s)", fg.process_name)
                 return False
             if fg.is_self:

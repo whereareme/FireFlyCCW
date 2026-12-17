@@ -1,5 +1,5 @@
 ---
-name: code-engineering
+name: coding
 description: 本地代码仓库的规划、实现、排错与审查；先读取真实代码，做最小完整修改并核验结果。不用于学术写作或日常角色聊天。
 ---
 

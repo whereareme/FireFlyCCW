@@ -15,7 +15,6 @@
     "code-light": {wing: "#3269c2", edge: "#8ea0e0", halo: "#7fa8de", body: "#264f94", alpha: 0.34, composite: "source-over"},
   };
   const random = (min, max) => min + Math.random() * (max - min);
-  const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
   const MAX_CANVAS_PIXELS = 3_000_000;
   const mode = () => document.body.dataset.appMode === "writing" ? "writing" : document.body.dataset.appMode === "code" ? "code" : "chat";
   const theme = () => document.documentElement.dataset.theme === "light" ? "light" : "dark";
@@ -367,13 +366,18 @@
     if (!ctx) return;
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let reducedMotion = motion.matches;
-    const dragging = () => document.body.classList.contains("window-dragging");
+    const dragging = () => document.body.classList.contains("window-dragging")
+      || document.body.classList.contains("game-in-foreground")
+      || document.body.classList.contains("is-resizing-sidebar")
+      || document.body.classList.contains("lib-resizing-panel");
+    const isWelcome = () => !main.classList || main.classList.contains("empty");
     let pageActive = true, rafId = null, resizePending = false, lastTime = 0, elapsed = 0, fade = 0;
     let width = 0, height = 0, columnWidth = 0, dpr = 1, currentMode = "", currentKey = "";
-    let focus = main.classList.contains("empty") ? 0 : 1;
+    let painted = false;
     let frameCount = 0, burstCount = 0;
     let pointer = null;
     const butterflies = [], fireflies = [], sparks = [], transientButterflies = [], themeParticles = [];
+    const hasEffects = () => isWelcome() || sparks.length > 0 || transientButterflies.length > 0;
 
     function populate() {
       const nextMode = mode();
@@ -396,7 +400,7 @@
       const particleCount = currentMode === "writing" ? 12 : currentMode === "code" ? 18 : 22;
       for (let i = 0; i < particleCount; i++) {
         fireflies.push({u: Math.random(), v: Math.random(), phase: random(0, Math.PI * 2),
-          size: random(0.8, 1.6), side: i % 2, color: i % 3, star: i % 7 === 0});
+          size: random(0.8, 1.6), color: i % 3, star: i % 7 === 0});
       }
       if (currentMode === "chat") {
         const activeTheme = fireflyTheme();
@@ -413,7 +417,10 @@
     function active() {
       return pageActive && !document.hidden && !reducedMotion && !dragging()
         && (resizePending || (width > 0 && height > 0))
-        && !document.body.classList.contains("reviewing") && !settings?.open
+        && !document.body.classList.contains("reviewing")
+        && !document.body.classList.contains("library-workspace-open")
+        && !settings?.open
+        && !(typeof document.querySelector === "function" && Boolean(document.querySelector("dialog[open]")))
         && (!review || review.hidden || review.dataset.presentation === "docked");
     }
 
@@ -448,7 +455,7 @@
     }
 
     function burstFrom(targetOrPoint) {
-      if (!active()) return;
+      if (!active()) { sync(); return; }
       const bounds = main.getBoundingClientRect();
       let x, y;
       if (targetOrPoint instanceof Element) {
@@ -461,7 +468,9 @@
         x = targetOrPoint?.x - bounds.left;
         y = targetOrPoint?.y - bounds.top;
       }
-      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > width || y < 0 || y > height) return;
+      // An idle chat defers backing-store resizes until the next burst.
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > main.clientWidth || y < 0 || y > main.clientHeight) return;
+      populate();
       burstCount++;
       const activeTheme = fireflyTheme();
       const sparkCount = activeTheme === "spring" ? 14 : activeTheme === "afterflare" ? 16 : activeTheme === "sam" ? 18 : 12;
@@ -472,6 +481,7 @@
       }
       if (transientButterflies.length >= 3) transientButterflies.shift();
       transientButterflies.push({x, y, age: 0, phase: random(0, 6), kind: activeTheme});
+      sync();
     }
 
     function sparkle(x, y, size, opacity, color, star, pal) {
@@ -519,23 +529,12 @@
       }
     }
 
-    function render(dt) {
-      const pal = palette();
-      if (!pal.sprite) prepare(pal);
-      const writing = currentMode === "writing";
-      const coding = currentMode === "code";
+    function renderWelcome(dt, pal, writing, coding) {
       elapsed += dt * (writing ? 0.65 : coding ? 0.85 : 1);
-      fade = Math.min(1, fade + dt * 2);
-      focus += ((main.classList.contains("empty") ? 0 : 1) - focus) * Math.min(1, dt * 3);
-      const lane = clamp((columnWidth - 780) / 2 - 12, 16, 72);
-      ctx.clearRect(0, 0, width, height);
-      ctx.globalCompositeOperation = pal.composite;
       const codeNodes = coding ? [] : null;
       for (const p of fireflies) {
         const drift = Math.sin(elapsed * 0.28 + p.phase);
-        const wideX = columnWidth * (0.06 + p.u * 0.88) + drift * (coding ? 10 : 6);
-        const edgeX = p.side ? columnWidth - 10 - p.u * lane : 10 + p.u * lane;
-        const x = wideX * (1 - focus) + edgeX * focus;
+        const x = columnWidth * (0.06 + p.u * 0.88) + drift * (coding ? 10 : 6);
         const span = Math.max(80, height - 110);
         let y;
         let edgeFade = 1;
@@ -567,7 +566,7 @@
             const dy = codeNodes[i].y - codeNodes[j].y;
             const d = Math.hypot(dx, dy);
             if (d < 120) {
-              ctx.globalAlpha = (1 - d / 120) * 0.14 * fade * (1 - focus * 0.35);
+              ctx.globalAlpha = (1 - d / 120) * 0.14 * fade;
               ctx.beginPath();
               ctx.moveTo(codeNodes[i].x, codeNodes[i].y);
               ctx.lineTo(codeNodes[j].x, codeNodes[j].y);
@@ -612,11 +611,9 @@
       }
       for (const b of butterflies) {
         const t = elapsed * (writing ? 0.15 : coding ? 0.22 : 0.19) + b.phase;
-        const wideX = columnWidth * (b.side ? 0.79 : 0.21) + Math.sin(t) * Math.min(writing ? 78 : 65, columnWidth * 0.085);
-        const edgeX = b.side ? columnWidth - 12 - lane * 0.5 : 12 + lane * 0.5;
-        let x = wideX * (1 - focus) + (edgeX + Math.sin(t) * lane * 0.22) * focus;
+        let x = columnWidth * (b.side ? 0.79 : 0.21) + Math.sin(t) * Math.min(writing ? 78 : 65, columnWidth * 0.085);
         let y;
-        let itemOpacity = pal.alpha * (1 - focus * 0.25);
+        let itemOpacity = pal.alpha;
         if (writing) {
           // Graceful falling quill-feather S-arc
           const drop = ((elapsed * 0.032 + b.phase * 0.17) % 1 + 1) % 1;
@@ -658,6 +655,17 @@
           b.dust = random(1.6, 3.4);
         }
       }
+    }
+
+    function render(dt) {
+      const pal = palette();
+      if (!pal.sprite) prepare(pal);
+      const writing = currentMode === "writing";
+      const coding = currentMode === "code";
+      fade = Math.min(1, fade + dt * 2);
+      ctx.clearRect(0, 0, width, height);
+      ctx.globalCompositeOperation = pal.composite;
+      if (isWelcome()) renderWelcome(dt, pal, writing, coding);
       for (let i = sparks.length - 1; i >= 0; i--) {
         const p = sparks[i];
         p.age += dt;
@@ -695,34 +703,42 @@
 
     function frame(now) {
       rafId = null;
+      if (!active() || !hasEffects()) { sync(); return; }
       // Resizing clears the backing store, so redraw in this same frame.
-      const resizing = resizePending && !dragging();
+      const resizing = resizePending;
       if (resizing) resize();
-      if (!active()) { sync(); return; }
+      if (!width || !height) { sync(); return; }
       // Ambient motion needs only 30fps, including on high-refresh displays.
       if (resizing || !lastTime || now - lastTime >= 1000 / 30) {
         const dt = lastTime ? Math.min(0.05, (now - lastTime) / 1000) : 0;
         lastTime = now;
         render(dt);
+        // The frame that expires the last particle already cleared the canvas.
+        painted = hasEffects();
+        if (!painted) {
+          lastTime = fade = 0;
+          return;
+        }
       }
       rafId = requestAnimationFrame(frame);
     }
 
     function sync() {
       populate();
-      if (!active()) {
+      if (!active() || !hasEffects()) {
         if (rafId !== null) cancelAnimationFrame(rafId);
         rafId = null;
         lastTime = 0;
+        pointer = null;
+        sparks.length = transientButterflies.length = 0;
         if (dragging()) {
           // Keep the last frame and fade level, even across a monitor/DPR change.
           resizePending = true;
           return;
         }
         fade = 0;
-        pointer = null;
-        sparks.length = transientButterflies.length = 0;
-        ctx.clearRect(0, 0, width, height);
+        if (painted) ctx.clearRect(0, 0, width, height);
+        painted = false;
       } else if (rafId === null) {
         lastTime = 0;
         rafId = requestAnimationFrame(frame);
@@ -730,7 +746,7 @@
     }
 
     main.addEventListener("pointermove", event => {
-      if (!active() || event.pointerType === "touch") return;
+      if (!isWelcome() || event.pointerType === "touch" || !active()) return;
       const rect = main.getBoundingClientRect();
       pointer = {x: event.clientX - rect.left, y: event.clientY - rect.top};
     }, {passive: true});
@@ -739,8 +755,11 @@
     observer.observe(main, {attributes: true, attributeFilter: ["class"]});
     observer.observe(document.body, {attributes: true, attributeFilter: ["class", "data-app-mode"]});
     observer.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme", "data-firefly-theme"]});
-    if (settings) observer.observe(settings, {attributes: true, attributeFilter: ["open"]});
-    if (review) observer.observe(review, {attributes: true, attributeFilter: ["hidden"]});
+    const dialogs = typeof document.querySelectorAll === "function" ? document.querySelectorAll("dialog") : [settings];
+    for (const dialog of dialogs) {
+      if (dialog) observer.observe(dialog, {attributes: true, attributeFilter: ["open"]});
+    }
+    if (review) observer.observe(review, {attributes: true, attributeFilter: ["hidden", "data-presentation"]});
     const resizeObserver = new ResizeObserver(scheduleResize);
     resizeObserver.observe(main);
     if (column) resizeObserver.observe(column);

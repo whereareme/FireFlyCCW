@@ -38,7 +38,7 @@ from fireflyccw.storage_cache import (
 from fireflyccw import updater
 
 
-RENDERING_MODES = ("auto", "compatible", "hardware")
+RENDERING_MODES = ("auto", "compatible", "d3d11_compatible", "hardware")
 DEFAULT_RENDERING_MODE = "auto"
 DEFAULT_FONT_SIZE = 15
 MIN_FONT_SIZE = 12
@@ -586,6 +586,9 @@ class PreferencesBridge(QObject):
             avatar_width = width_getter() if callable(width_getter) else 430
         except Exception:
             avatar_width = 430
+        followup_mode = self.settings.value("followup_mode", "steer")
+        if followup_mode not in ("queue", "steer"):
+            followup_mode = "steer"
         return {
             "start_mode": start_mode,
             "rendering_mode": rendering_mode,
@@ -594,6 +597,7 @@ class PreferencesBridge(QObject):
             "code_permission_mode": code_permission_mode,
             **code_settings,
             "send_key": self.settings.value("send_key", "enter"),
+            "followup_mode": followup_mode,
             "theme": theme,
             "firefly_theme": firefly_theme,
             "font_size": font_size,
@@ -686,7 +690,7 @@ class PreferencesBridge(QObject):
                 return self.result(False, "流萤形态主题无效。")
         elif name == "rendering_mode":
             if not isinstance(value, str) or value not in RENDERING_MODES:
-                return self.result(False, "渲染模式无效，请选择自动、兼容或硬件模式。")
+                return self.result(False, "渲染模式无效，请选择自动、兼容、D3D11 兼容或硬件模式。")
             stored = value
         elif name == "code_default_mode":
             if not isinstance(value, str) or value not in CODE_DEFAULT_MODES:
@@ -709,6 +713,7 @@ class PreferencesBridge(QObject):
                 "start_mode": {"chat", "writing", "code"},
                 "chat_expression_frequency": set(CHAT_EXPRESSION_FREQUENCIES),
                 "send_key": {"enter", "ctrl_enter"},
+                "followup_mode": {"queue", "steer"},
                 "theme": {"dark", "light"},
             }
             if (name not in allowed or not isinstance(value, str)

@@ -222,6 +222,47 @@ def test_queued_messages_bundle_after_finish_and_ignore_old_signals(bridge):
     assert len(rows) == 5 and not bridge.busy_ids
 
 
+def test_steer_during_model_then_run_queued_task(owner):
+    from fireflyccw.smoke import OfflineModel
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    entered, resume = Event(), Event()
+    prompts = []
+
+    class PausedModel(OfflineModel):
+        def _generate(self, messages, **kwargs):
+            prompts.append(messages)
+            if len(prompts) == 1:
+                entered.set()
+                assert resume.wait(10)
+                return super()._generate(messages, **kwargs)
+            answer = "按补充执行" if len(prompts) == 2 else "追加完成"
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=answer))])
+
+    owner.model_factory = lambda mode: PausedModel()
+    run = start(owner, "code")
+    key = run.conversation_id
+    try:
+        until(entered.is_set, timeout=10)
+        assert owner.sendDuringRun(key, "稍后再检查", False)
+        assert owner.sendDuringRun(key, "先不要写文件", True)
+        assert owner.payload()["current_queued_count"] == 1
+        assert len(run.bundled_message_ids) == 2
+    finally:
+        resume.set()
+    until(lambda: not owner.has_active_runs, timeout=15)
+    rows = owner.store.messages(key)
+    assert [m["content"] for m in rows if m["role"] != "user"] == ["按补充执行", "追加完成"]
+    assert [m["content"] for m in rows] == ["开始", "先不要写文件", "按补充执行", "稍后再检查", "追加完成"]
+    assert rows[2]["thinking"]["steps"][0]["status"] == "skipped"
+    assert len(prompts) == 3
+    assert isinstance(prompts[1][-1], HumanMessage) and "先不要写文件" in prompts[1][-1].content
+    assert isinstance(prompts[1][-2], ToolMessage) and "尚未执行" in prompts[1][-2].content
+    assert "稍后再检查" not in str(prompts[1]) and "稍后再检查" in prompts[2][-1].content
+    assert not (owner.review_bridge.store(run.project_id).files_root / "probe.txt").exists()
+
+
 def test_burst_timer_typing_background_mode_and_failure(bridge):
     bridge.context_window_factory = lambda mode: {"chat": 1234, "code": 4321}[mode]
     bridge.sendWithBurst("甲", 200)

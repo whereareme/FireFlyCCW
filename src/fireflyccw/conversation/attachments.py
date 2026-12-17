@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtGui import QImageReader
 from PySide6.QtCore import QBuffer, QIODevice, QSize
-from PySide6.QtPdf import QPdfDocument
+from fireflyccw.qt_pdf import pdf_document
 
 from fireflyccw.conversation.store import MAX_ATTACHMENT_SIZE
 from fireflyccw.review.documents import extract_docx_text
@@ -23,6 +23,7 @@ MAX_IMAGE_PIXELS = 64_000_000
 
 
 def _pdf_blocks(path: Path, name: str, attachment_id: str | None = None):
+    QPdfDocument = pdf_document()
     document = QPdfDocument()
     try:
         try:
@@ -132,6 +133,11 @@ def message_content(text: str, attachments: list[dict], folder: Path):
                 if file.read(5) != b"%PDF-":
                     raise ValueError(f"附件「{name}」不是有效的 PDF。")
             blocks.extend(_pdf_blocks(path, name, attachment.get("id")))
+        elif suffix in {".mp4", ".mov", ".m4v", ".webm"}:
+            blocks.append({"type": "text", "text": (
+                f"用户提供视频附件「{name}」，file_path=attachment:{attachment['id']}。"
+                "仅提供文件句柄，未读取视频内容。只有用户明确要求上传或发布时才用 browser_video 的 publish。"
+            )})
         elif suffix == ".docx":
             content = extract_docx_text(path.read_bytes(), allow_empty=True)
             if len(content) > 200000:

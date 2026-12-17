@@ -116,7 +116,11 @@ uv run --locked fireflyccw code --project <name> [--workspace <dir>]
 前往 [GitHub Releases](https://github.com/whereareme/FireFlyCCW/releases) 下载对应版本。两种包均已**内置 `uv` 与独立 Python 3.12 运行时**（首次运行无需访问 GitHub 或 `astral.sh`），并会自动按 **清华大学镜像 → 阿里云镜像 → 腾讯云镜像 → PyPI 官方源** 顺序下载全部锁定依赖：
 
 - **安装包（`FireFlyCCW-v<version>-windows-setup.exe`）**：图形化安装向导，免管理员权限，自动创建指向原生 `FireFlyCCW.exe` 的桌面与开始菜单快捷方式；首次打开会弹出图形化进度条自动从国内镜像源下载依赖（不再显示黑框终端），后续无黑框秒开；用户数据保存在 `%APPDATA%\FireFlyCCW\.fireflycw\`，升级或卸载保留数据。
-- **便携包（`FireFlyCCW-v<version>-windows-portable.zip`）**：已预装独立 Python 3.12 与全部运行依赖，完整解压到任意普通文件夹后直接双击 `FireFlyCCW.exe`（兼容保留 `start-fireflyccw.cmd`）即可离线无黑框启动；用户数据与日志（`.fireflycw\`）全部保存在便携目录内，可直接拷贝带走。
+- **便携包（`FireFlyCCW-v<version>-windows-portable.zip`）**：已预装独立 Python 3.12 与基础运行依赖，完整解压到任意普通文件夹后直接双击 `FireFlyCCW.exe`（兼容保留 `start-fireflyccw.cmd`）即可离线无黑框启动；用户数据与日志（`.fireflycw\`）全部保存在便携目录内，可直接拷贝带走。
+
+**可选组件。** 新版 Windows 安装包和便携包自带基础界面及 WebEngine。要读取 PDF 附件、审阅 PDF 或在文献库打开 PDF，请在「设置 → 常规 → 可选组件」安装 PDF 阅读组件，完成后可直接重试。3D、蓝牙、串口、地图与定位、图表、QML 工具、额外语言资源和开发辅助工具也可分别下载。这些扩展提供 Qt 库或工具，安装后不会新增对应的应用菜单。源码环境和已有的完整安装仍可继续使用原有依赖。
+
+**视频内核可选安装。** 聊天、桌宠和普通网页都无需安装。需要在应用内观看视频时，可在「设置 → 常规 → 视频内核」点击「安装视频内核」，也可以在视频页选择「安装并打开」或「用系统浏览器打开」。仅在你选择安装后才会下载（约 151 MiB，安装后约 321 MiB）。已安装的内核可以在同一位置停用，停用会保留文件和已打开的页面。
 
 > 本地自行构建便携包与安装包（默认内置 `uv.exe` 与独立 Python 3.12；安装了 Inno Setup 6 时自动生成 `.exe`）：
 > ```powershell

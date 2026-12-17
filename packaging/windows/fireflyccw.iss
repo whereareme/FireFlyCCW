@@ -2,7 +2,7 @@
 ; Built via scripts/build_windows_release.py
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.7"
+  #define MyAppVersion "0.4.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\staging\installer"
@@ -11,7 +11,7 @@
   #define OutputDir "..\..\dist\release"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "FireFlyCCW-v0.3.7-windows-setup"
+  #define OutputBaseFilename "FireFlyCCW-v0.4.0-windows-setup"
 #endif
 
 [Setup]
@@ -62,3 +62,4 @@ Filename: "{app}\FireFlyCCW.exe"; Description: "Launch FireFlyCCW now (first run
 [UninstallDelete]
 ; Remove managed runtime environment while preserving user data under %APPDATA%\FireFlyCCW\.fireflycw
 Type: filesandordirs; Name: "{app}\.venv"
+Type: filesandordirs; Name: "{app}\app\qt"

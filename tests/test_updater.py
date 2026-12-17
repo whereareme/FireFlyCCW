@@ -539,7 +539,37 @@ def test_resolve_manifest_races_mirrors_without_waiting_for_slow_github(monkeypa
     manifest = updater.resolve_update_manifest()
     elapsed = time.monotonic() - started
     assert manifest["version"] == "0.3.7"
-    assert elapsed < 0.8
+    assert elapsed < 2.2
+
+
+def test_resolve_manifest_prefers_newest_version_over_stale_cdn_mirror(monkeypatch):
+    import time
+
+    def fake_fetch_json(url, *, timeout=15):
+        if url.startswith(updater.GITHUB_MIRRORS[0]):
+            return {
+                "version": "0.3.6",
+                "wheel": {
+                    "filename": "fireflyccw-0.3.6-py3-none-any.whl",
+                    "url": "https://github.com/whereareme/FireFlyCCW/releases/download/v0.3.6/fireflyccw-0.3.6-py3-none-any.whl",
+                    "sha256": "a" * 64,
+                },
+            }
+        if url == updater.DEFAULT_MANIFEST_URL:
+            time.sleep(0.15)
+            return {
+                "version": "0.3.8",
+                "wheel": {
+                    "filename": "fireflyccw-0.3.8-py3-none-any.whl",
+                    "url": "https://github.com/whereareme/FireFlyCCW/releases/download/v0.3.8/fireflyccw-0.3.8-py3-none-any.whl",
+                    "sha256": "b" * 64,
+                },
+            }
+        raise updater.UpdateError("mirror unavailable")
+
+    monkeypatch.setattr(updater, "_fetch_json", fake_fetch_json)
+    manifest = updater.resolve_update_manifest()
+    assert manifest["version"] == "0.3.8"
 
 
 def test_download_chunked_range_and_speed_progress(monkeypatch, tmp_path):

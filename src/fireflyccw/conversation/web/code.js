@@ -24,14 +24,16 @@ window.FireflyCode = (() => {
     review: "审查 · 只读",
   };
   const contextIcons = {file: "▤", folder: "□", git_diff: "⑂", terminal: "›_"};
+  const inclusionLabels = {included: "已载入", partial: "部分载入", unavailable: "未读到内容", omitted: "超出上限"};
   const memoryKinds = {guardrail: "红线", command: "命令", convention: "约定", pitfall: "排错"};
   let bridge = null, state = null, pendingApproval = null, terminalLogs = [];
   let terminalDraft = null;
+  const terminalDrafts = new Map();
   const conversationTitles = new Map();
   let memory = null, memoryState = null, memoryFilter = "all";
   let approvalLocked = false, bound = false, permissionOpen = false;
   const stopRequestedIds = new Set();
-  let contextOpen = false, contextTimer = 0, contextQuery = "";
+  let contextOpen = false, contextTimer = 0, searchId = 0, activeSearch = null, scopeId = 0;
 
   const $ = id => document.getElementById(id);
   const text = (tag, value = "", className = "") => {
@@ -92,6 +94,7 @@ window.FireflyCode = (() => {
 
   function setContextOpen(open) {
     contextOpen = Boolean(open && isCode());
+    if (contextOpen) hideCompletions();
     const trigger = $("code-context-trigger"), popover = $("code-context-popover");
     trigger?.setAttribute("aria-expanded", String(contextOpen));
     if (popover) {
@@ -105,6 +108,7 @@ window.FireflyCode = (() => {
   }
 
   function showContextSection(section) {
+    if (section !== "picker" && activeSearch?.target === "code-context-results") cancelSearch();
     for (const id of ["code-context-picker"]) {
       const element = $(id);
       if (element) element.hidden = id !== `code-context-${section}`;
@@ -117,23 +121,43 @@ window.FireflyCode = (() => {
     );
   }
 
-  function renderContextChips() {
-    const strip = $("code-context-chips");
-    if (!strip) return;
-    const refs = Array.isArray(state?.code_context_refs) ? state.code_context_refs : [];
-    strip.hidden = !isCode() || !refs.length;
+  function fillContextChips(strip, refs, editable = false) {
     strip.replaceChildren();
     refs.forEach(ref => {
       const chip = text("span", "", "code-context-chip");
       chip.title = ref.path || ref.label || "";
-      chip.append(text("span", contextIcons[ref.kind] || "•", "code-context-chip-icon"), text("span", ref.label || ref.path || "上下文"));
+      const open = ref.kind === "file" || ref.kind === "terminal";
+      const label = text(open ? "button" : "span", ref.label || ref.path || "上下文", "code-context-label");
+      if (open) {
+        label.type = "button";
+        label.title = ref.kind === "file" ? "打开当前工作区文件 " + ref.path : "查看当前会话终端";
+        label.onclick = () => ref.kind === "file" ? window.workspaceUI.edit(ref.path)
+          : window.FireflyWritingPane.setTerminalOpen(true, true);
+      }
+      chip.append(text("span", contextIcons[ref.kind] || "•", "code-context-chip-icon"), label);
+      if (!editable && inclusionLabels[ref.inclusion]) {
+        chip.dataset.inclusion = ref.inclusion;
+        const badge = text("span", inclusionLabels[ref.inclusion], "code-context-inclusion");
+        if (ref.inclusion === "omitted") badge.title = "本轮引用已超过 24,000 字符，未加入此项。";
+        if (ref.inclusion === "unavailable") badge.title = "未取得内容，请检查路径、文件大小或记录是否可用。";
+        chip.append(badge);
+      }
+      strip.append(chip);
+      if (!editable) return;
       const remove = text("button", "×", "code-context-chip-remove");
       remove.type = "button";
       remove.setAttribute("aria-label", `移除 ${ref.label || ref.path || "上下文"}`);
       remove.onclick = () => bridge?.removeCodeContextRef?.(ref.id);
       chip.append(remove);
-      strip.append(chip);
     });
+  }
+
+  function renderContextChips() {
+    const strip = $("code-context-chips");
+    if (!strip) return;
+    const refs = Array.isArray(state?.code_context_refs) ? state.code_context_refs : [];
+    strip.hidden = !isCode() || !refs.length;
+    fillContextChips(strip, refs, true);
   }
 
   function renderCodeMode() {
@@ -207,40 +231,89 @@ window.FireflyCode = (() => {
     });
   }
 
-  function searchContext(query, kind = "", targetId = "code-context-results") {
-    if (!isCode()) return;
+  function cancelSearch() {
     clearTimeout(contextTimer);
-    const searchKey = `${kind}\u0000${query}`;
-    contextQuery = searchKey;
-    contextTimer = setTimeout(async () => {
-      const result = await callback("searchCodeContext", [query]);
-      const container = $(targetId);
-      if (!container || contextQuery !== searchKey) return;
-      container.replaceChildren();
-      const items = (result?.items || []).filter(item => !kind || item.kind === kind);
-      if (!items.length) {
-        container.append(text("p", "没有匹配的仓库上下文。", "code-context-empty"));
-        return;
-      }
-      items.forEach(item => {
-        const row = text("button", "", "code-context-result");
-        row.type = "button";
-        row.setAttribute("role", "option");
-        row.dataset.label = item.label || item.path || "上下文";
-        row.dataset.kind = item.kind || "";
-        row.dataset.path = item.path || "";
-        row.append(text("span", contextIcons[item.kind] || "•", "code-context-result-icon"), text("span", item.label || item.path || "上下文"));
-        row.title = item.path || "";
-        row.onclick = () => addContext(item);
-        container.append(row);
-      });
-    }, 100);
+    if (activeSearch?.target === "code-context-results") $("code-context-search").removeAttribute("aria-activedescendant");
+    activeSearch = null;
   }
 
-  function addContext(item) {
-    callback("addCodeContextRef", [item.kind, item.path, item.label]).then(result => {
-      if (result?.ok !== false) closeContextMenu();
+  function hideCompletions() {
+    if (activeSearch?.token) cancelSearch();
+    $("code-mention-popover").hidden = $("code-slash-popover").hidden = true;
+    $("input").removeAttribute("aria-activedescendant");
+  }
+
+  function highlight(list, row, scroll = false) {
+    list.querySelector('[aria-selected="true"]')?.setAttribute("aria-selected", "false");
+    const input = $(list.id === "code-context-results" ? "code-context-search" : "input");
+    if (!row) {
+      input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    row.setAttribute("aria-selected", "true");
+    input.setAttribute("aria-activedescendant", row.id);
+    if (scroll) row.scrollIntoView({block: "nearest"});
+  }
+
+  function searchContext(query, kind = "", token = null) {
+    if (!isCode()) return;
+    cancelSearch();
+    const target = token ? "code-mention-results" : "code-context-results";
+    const list = $(target);
+    const id = ++searchId;
+    activeSearch = {id, target, token, pending: true};
+    highlight(list, null);
+    list.replaceChildren(text("p", "正在搜索…", "code-context-empty"));
+    contextTimer = setTimeout(() => bridge.requestCodeContext(id, query, kind), 100);
+  }
+
+  function showSearchResults(id, raw) {
+    if (id !== activeSearch?.id || !isCode()) return;
+    const search = activeSearch;
+    search.pending = false;
+    const list = $(search.target), result = parse(raw);
+    list.replaceChildren();
+    if (!result?.items?.length) {
+      const message = result?.ok ? "没有匹配的仓库上下文。" : result?.error || "搜索失败，请重试。";
+      list.append(text("p", message, "code-context-empty"));
+      return;
+    }
+    result.items.forEach((item, index) => {
+      const row = text("button", "", "code-context-result");
+      row.type = "button";
+      row.id = list.id + "-" + index;
+      row.setAttribute("role", "option");
+      row.dataset.kind = item.kind;
+      row.dataset.path = item.path;
+      row.append(text("span", contextIcons[item.kind] || "•", "code-context-result-icon"), text("span", item.label));
+      row.title = item.path || item.label;
+      row.onmousedown = event => event.preventDefault();
+      row.onclick = () => addContext(item, search);
+      list.append(row);
     });
+    highlight(list, list.firstElementChild);
+  }
+
+  async function addContext(item, search = null) {
+    if (search && activeSearch !== search) return;
+    const token = search?.token;
+    const input = $("input");
+    if (token && !sameMention(token)) return hideCompletions();
+    const scope = scopeId;
+    const result = await callback("addCodeContextRef", [item.kind, item.path, item.label]);
+    if (scope !== scopeId || (search && activeSearch !== search)) return;
+    if (!result?.ok) {
+      window.revealNotice(result?.error || "无法添加代码上下文。");
+      return;
+    }
+    if (token && sameMention(token)) {
+      const space = /^\s/.test(input.value.slice(token.end)) ? "" : " ";
+      input.setRangeText("@" + item.label + space, token.start, token.end, "end");
+      input.dispatchEvent(new Event("input", {bubbles: true}));
+      hideCompletions();
+    }
+    closeContextMenu();
+    input.focus();
   }
 
   function insertInput(value) {
@@ -264,84 +337,99 @@ window.FireflyCode = (() => {
     addContext(item);
   }
 
-  function selectSlash(command) {
-    if (command === "/compact") {
-      insertInput(command);
-      $("composer")?.requestSubmit();
-    } else {
-      insertInput(`${command} `);
-    }
+  function selectSlash(command, fromMenu = false) {
     closeContextMenu();
+    const draft = fromMenu ? $("input").value : "";
+    if (command === "/compact") {
+      if (fromMenu) {
+        if (canSendInCurrent(state)) bridge.send(command);
+      } else {
+        insertInput(command);
+        $("composer").requestSubmit();
+      }
+    } else {
+      insertInput(command + " " + draft.replace(/^\/(plan|review|test|fix)(?:\s+|$)/, ""));
+    }
+    hideCompletions();
   }
 
   function mentionToken() {
     const input = $("input");
-    if (!input || !isCode()) return null;
+    if (!input || !isCode() || input.selectionStart !== input.selectionEnd) return null;
     const before = input.value.slice(0, input.selectionStart);
-    const match = before.match(/(^|\s)@([^\s]*)$/);
-    return match ? {query: match[2], start: before.length - match[2].length - 1, end: before.length} : null;
+    const match = before.match(/(?:^|[^\w.@+-])@([^\s@]*)$/);
+    return match ? {query: match[1], start: before.length - match[1].length - 1, end: before.length} : null;
+  }
+
+  function sameMention(token) {
+    const now = mentionToken();
+    return now?.start === token.start && now.query === token.query;
   }
 
   function onInput() {
     if (!isCode()) return;
-    const input = $("input"), token = mentionToken();
-    const slash = input?.value.match(/^\/([^\s]*)$/);
-    const mention = Boolean(token);
-    const slashPopover = $("code-slash-popover");
-    if (slashPopover) slashPopover.hidden = !slash;
+    hideCompletions();
+    const token = mentionToken();
+    const slash = $("input").value.match(/^\/([^\s]*)$/);
     if (slash) renderSlashMatches(slash[1]);
-    if (mention) {
-      const popover = $("code-mention-popover");
-      if (popover) popover.hidden = false;
-      searchContext(token.query, "", "code-mention-results");
-    } else if ($("code-mention-popover")) $("code-mention-popover").hidden = true;
+    else if (token) {
+      $("code-mention-popover").hidden = false;
+      searchContext(token.query, "", token);
+    }
   }
 
   function renderSlashMatches(query) {
     const list = $("code-slash-results");
-    if (!list) return;
     list.replaceChildren();
     [["/plan", "只读规划"], ["/review", "只读代码审查"], ["/test", "运行并修复测试"], ["/fix", "结合报错排错"], ["/compact", "压缩上下文"]]
       .filter(([command]) => command.slice(1).startsWith(query))
       .forEach(([command, description]) => {
         const row = text("button", "", "code-slash-result");
         row.type = "button";
+        row.id = "code-slash-" + command.slice(1);
+        row.setAttribute("role", "option");
         row.append(text("strong", command), text("span", description));
         row.onclick = () => selectSlash(command);
         list.append(row);
       });
-  }
-
-  function chooseMention() {
-    const token = mentionToken(), first = $("code-mention-results")?.querySelector(".code-context-result");
-    if (!token || !first) return false;
-    first.click();
-    const input = $("input");
-    input.value = `${input.value.slice(0, token.start)}@${first.dataset.label} ${input.value.slice(token.end)}`;
-    input.dispatchEvent(new Event("input", {bubbles: true}));
-    return true;
+    $("code-slash-popover").hidden = !list.childElementCount;
+    highlight(list, list.firstElementChild);
   }
 
   function onInputKeydown(event) {
-    if (!isCode()) return false;
-    const mention = mentionToken(), slash = $("input")?.value.match(/^\/([^\s]*)$/);
-    const popover = mention ? $("code-mention-popover") : slash ? $("code-slash-popover") : null;
-    if (!popover || popover.hidden) return false;
-    const rows = [...popover.querySelectorAll("button:not(:disabled)")];
-    if (event.key === "Escape") { event.preventDefault(); popover.hidden = true; return true; }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    if (!isCode() || event.isComposing || event.keyCode === 229) return false;
+    const picker = event.target === $("code-context-search");
+    const list = picker ? $("code-context-results")
+      : !$("code-mention-popover").hidden ? $("code-mention-results")
+      : !$("code-slash-popover").hidden ? $("code-slash-results") : null;
+    if (!list) return false;
+    if (event.key === "Escape") {
       event.preventDefault();
-      const current = rows.indexOf(document.activeElement);
-      rows[(current + (event.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length]?.focus();
+      if (picker) closeContextMenu();
+      else hideCompletions();
       return true;
     }
-    if (event.key === "Enter" || event.key === "Tab") {
+    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (activeSearch?.token && !sameMention(activeSearch.token)) {
+      hideCompletions();
+      return false;
+    }
+    const rows = [...list.querySelectorAll('[role="option"]')];
+    const current = rows.findIndex(row => row.getAttribute("aria-selected") === "true");
+    if (rows.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
-      if (mention) chooseMention();
-      else rows[0]?.click();
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      highlight(list, rows[(current + delta + rows.length) % rows.length], true);
       return true;
     }
-    return false;
+    if (event.key !== "Enter" && event.key !== "Tab") return false;
+    // Enter on a complete command follows the user's normal send shortcut.
+    if (event.key === "Enter" && list.id === "code-slash-results" && rows.length === 1
+        && rows[0].querySelector("strong").textContent === $("input").value) return false;
+    if (current < 0 && !(event.key === "Enter" && (picker || activeSearch?.pending))) return false;
+    event.preventDefault();
+    rows[current]?.click();
+    return true;
   }
 
   function syncMode(mode) {
@@ -381,6 +469,7 @@ window.FireflyCode = (() => {
 
   function setPermissionOpen(open) {
     permissionOpen = Boolean(open && currentMode() === "code");
+    if (permissionOpen) hideCompletions();
     const trigger = $("code-permission-trigger"), popover = $("code-permission-popover");
     trigger?.classList.toggle("is-open", permissionOpen);
     trigger?.setAttribute("aria-expanded", String(permissionOpen));
@@ -495,7 +584,7 @@ window.FireflyCode = (() => {
     const active = isCurrentBusy(state) && !isCurrentCompacting(state);
     const cancelling = Boolean(state?.current_cancelling || stopRequestedIds.has(state?.active));
     const send = $("send"), stop = $("stop");
-    if (send) send.hidden = active && state.mode !== "chat";
+    if (send) send.hidden = active && state.mode !== "chat" && !state.current_accepts_followups;
     if (stop) {
       stop.hidden = !active;
       stop.disabled = !active || cancelling;
@@ -503,6 +592,100 @@ window.FireflyCode = (() => {
       stop.title = cancelling ? "正在停止当前执行…" : "停止当前执行";
       stop.setAttribute("aria-label", cancelling ? "正在停止当前执行" : "停止生成");
     }
+  }
+
+  function setTaskExpanded(open) {
+    $("code-task-toggle").setAttribute("aria-expanded", String(open));
+    $("code-task-panel").hidden = !open;
+  }
+
+  function renderTask(live = state?.live) {
+    const bar = $("code-task");
+    const visible = isCode() && live && live.conversation_id === currentConversation()
+      && live.message_id === state?.live?.message_id && !state.terminal_run_id;
+    bar.hidden = !visible;
+    const key = visible ? live.conversation_id + ":" + live.message_id : "";
+    if (bar.dataset.key !== key) {
+      bar.dataset.key = key;
+      setTaskExpanded(false);
+      for (const id of ["code-task-plan", "code-task-steps", "code-task-files"]) {
+        $(id).replaceChildren();
+        delete $(id).dataset.signature;
+      }
+      $("code-task-status").title = $("code-task-status").textContent = "";
+      $("code-task-count").textContent = $("code-task-review").textContent = "";
+    }
+    if (!visible) return;
+    const todos = live.todos || [], steps = live.steps || [];
+    const running = steps.filter(step => step.status === "running");
+    const latest = running.at(-1);
+    const active = todos.find(todo => todo.status === "in_progress");
+    const waiting = pendingApproval?.conversation_id === currentConversation();
+    const stopping = state.current_cancelling || stopRequestedIds.has(state.active);
+    const activity = latest && [latest.agent_label, latest.label, latest.detail].filter(Boolean).join(" · ");
+    const status = stopping ? "正在停止任务" : waiting ? "等待确认终端命令"
+      : activity || (live.content ? "正在回复" : active?.content || (steps.length ? "正在分析结果" : "正在分析需求"));
+    const current = state.running_code_workflow;
+    const changed = current && (current.mode !== state.code_mode || current.web_search !== state.code_web_search);
+    const count = changed ? "本轮" + codeModes[current.mode] + (current.web_search ? " · 搜索开" : " · 搜索关")
+      : todos.length ? "任务 " + todos.filter(todo => todo.status === "completed").length + "/" + todos.length
+      : steps.length ? steps.length + " 步" : "执行中";
+    const label = $("code-task-status");
+    if (label.textContent !== status) label.textContent = label.title = status;
+    if ($("code-task-count").textContent !== count) $("code-task-count").textContent = count;
+    bar.classList.toggle("is-waiting", Boolean(waiting));
+    const changes = state.code_changes;
+    const review = $("code-task-review");
+    review.hidden = !changes?.count;
+    if (changes?.count) {
+      const caption = "变更 " + changes.count;
+      if (review.textContent !== caption) review.textContent = caption;
+    }
+    $("code-task-terminal").hidden = !steps.some(step => step.tool === "run_command") && !waiting;
+    if ($("code-task-panel").hidden) return;
+
+    renderTaskPlan($("code-task-plan"), todos);
+    const history = $("code-task-steps");
+    const recent = [...running, ...steps.filter(step => step.status !== "running").slice(-4).reverse()];
+    const signature = JSON.stringify(recent);
+    if (history.dataset.signature !== signature) {
+      history.dataset.signature = signature;
+      history.replaceChildren(text("strong", "最近操作"));
+      if (!recent.length) history.append(text("span", "尚未调用工具"));
+      for (const step of recent) {
+        const row = text("div", "", "code-task-row");
+        const result = step.tool === "run_command" && ["已拒绝", "已取消", "已超时"].includes(step.result)
+          ? step.result : {running: "执行中", done: "完成", error: "失败", skipped: "跳过"}[step.status];
+        row.append(text("span", result, "code-task-" + step.status),
+          text("span", [step.agent_label, step.label, step.detail].filter(Boolean).join(" · ")));
+        history.append(row);
+      }
+    }
+    const files = $("code-task-files");
+    files.hidden = !changes?.count;
+    const fileSignature = JSON.stringify(changes || null);
+    if (files.dataset.signature === fileSignature) return;
+    files.dataset.signature = fileSignature;
+    files.replaceChildren();
+    if (!changes?.count) return;
+    files.append(text("strong", "本轮文件变更"));
+    for (const file of changes.files) {
+      const row = text("div", "", "code-task-row");
+      const diff = text("button", file.path);
+      diff.type = "button";
+      diff.title = "查看差异 " + file.path;
+      diff.onclick = () => window.reviewUI.openAt(changes.run_id, file.path);
+      row.append(text("span", {added: "新增", deleted: "删除"}[file.kind] || "修改"), diff);
+      if (file.kind !== "deleted") {
+        const edit = text("button", "打开");
+        edit.type = "button";
+        edit.title = "在编辑器中打开 " + file.path;
+        edit.onclick = () => window.workspaceUI.edit(file.path);
+        row.append(edit);
+      }
+      files.append(row);
+    }
+    if (changes.count > changes.files.length) files.append(text("span", "点击上方变更按钮查看全部文件。"));
   }
 
   function renderBackgroundRunBanner() {
@@ -560,6 +743,20 @@ window.FireflyCode = (() => {
     }
   }
 
+  function switchTerminalDraft() {
+    const input = $("code-terminal-input");
+    if (terminalDraft?.key && input) {
+      terminalDraft.value = input.value;
+      if (terminalDraft.value || terminalDraft.sending || terminalDraft.historyId)
+        terminalDrafts.set(terminalDraft.key, terminalDraft);
+    }
+    const key = isCode() && currentConversation()
+      ? JSON.stringify([state.active_project, currentConversation(), state.workspace?.path]) : "";
+    terminalDraft = terminalDrafts.get(key) || {key, value: "", historyId: null, saved: "", sending: false, error: ""};
+    terminalDrafts.delete(key);
+    if (input) input.value = terminalDraft.value;
+  }
+
   function terminalBlockReason() {
     if (!isCode() || !currentConversation() || !state.active_project) return "请先打开代码项目并选择会话。";
     if (state.show_archived) return "归档会话仅可查看日志。";
@@ -606,15 +803,17 @@ window.FireflyCode = (() => {
     draft.error = "";
     renderTerminalControls();
     const result = await callback("runTerminalCommand", [currentConversation(), state.workspace.path, command]);
-    if (draft !== terminalDraft) return;
     draft.sending = false;
-    if (result?.ok) {
-      if (input.value === command) input.value = "";
-      draft.offset = 0;
-    } else {
+    const active = draft === terminalDraft;
+    if (result?.ok && (active ? input.value : draft.value) === command) {
+      draft.historyId = null;
+      draft.saved = draft.value = "";
+      if (active) input.value = "";
+      else terminalDrafts.delete(draft.key);
+    } else if (!result?.ok) {
       draft.error = result?.error || "未收到执行确认，请检查终端日志。";
     }
-    renderTerminalControls();
+    if (active) renderTerminalControls();
   }
 
   function bindTerminal() {
@@ -641,7 +840,8 @@ window.FireflyCode = (() => {
       if (isCode() && state?.terminal_run_id) bridge.stopTerminalCommand(currentConversation(), state.terminal_run_id);
     };
     input.oninput = () => {
-      terminalDraft.offset = 0;
+      terminalDraft.historyId = null;
+      terminalDraft.saved = "";
       terminalDraft.error = "";
       renderTerminalControls();
     };
@@ -663,11 +863,13 @@ window.FireflyCode = (() => {
       const history = terminalLogs.filter(log => log.terminal_id && log.cwd === state.workspace.path
         && !log.command.includes("[REDACTED"));
       const draft = terminalDraft;
-      if (!history.length || (!draft.offset && event.key === "ArrowDown")) return;
+      if (!history.length || (!draft.historyId && event.key === "ArrowDown")) return;
       event.preventDefault();
-      if (!draft.offset) draft.saved = input.value;
-      draft.offset = Math.min(history.length, draft.offset + (event.key === "ArrowUp" ? 1 : -1));
-      input.value = draft.offset ? history.at(-draft.offset).command : draft.saved;
+      if (!draft.historyId) draft.saved = input.value;
+      const index = draft.historyId ? history.findIndex(log => log.id === draft.historyId) : history.length;
+      const entry = history[Math.max(0, index + (event.key === "ArrowUp" ? -1 : 1))];
+      draft.historyId = entry?.id || null;
+      input.value = entry ? entry.command : draft.saved;
       input.setSelectionRange(input.value.length, input.value.length);
       draft.error = "";
       renderTerminalControls();
@@ -724,6 +926,11 @@ window.FireflyCode = (() => {
 
   function renderTerminal() {
     const list = $("code-terminal-list"), badge = $("code-terminal-badge"), code = currentMode() === "code";
+    if (terminalDraft?.historyId && !terminalLogs.some(log => log.id === terminalDraft.historyId)) {
+      $("code-terminal-input").value = terminalDraft.saved;
+      terminalDraft.historyId = null;
+      terminalDraft.saved = "";
+    }
     renderTerminalControls();
     if (badge) {
       const running = terminalLogs.filter(log => log.status === "running").length;
@@ -760,6 +967,7 @@ window.FireflyCode = (() => {
       if (state) state.pending_approval = approval;
     }
     renderApproval();
+    renderTask();
     renderBackgroundRunBanner();
   }
 
@@ -774,12 +982,15 @@ window.FireflyCode = (() => {
   function syncState(next) {
     const previousProject = state?.active_project;
     const previousMode = state?.mode;
-    const resetTerminal = !terminalDraft || previousMode !== next?.mode || previousProject !== next?.active_project
+    const scopeChanged = !terminalDraft || previousMode !== next?.mode || previousProject !== next?.active_project
       || state?.active !== next?.active || state?.workspace?.path !== next?.workspace?.path;
     state = next || null;
-    if (resetTerminal) {
-      terminalDraft = {offset: 0, saved: "", sending: false, error: ""};
-      if ($("code-terminal-input")) $("code-terminal-input").value = "";
+    if (scopeChanged) {
+      scopeId++;
+      hideCompletions();
+      closeContextMenu();
+      $("code-context-search").value = "";
+      switchTerminalDraft();
       $("code-terminal-list")?.replaceChildren();
     }
     for (const conversation of state?.conversations || []) {
@@ -793,6 +1004,7 @@ window.FireflyCode = (() => {
     }
     terminalLogs = isCode() && Array.isArray(state?.terminal_logs) ? state.terminal_logs : [];
     renderRunControls();
+    renderTask();
     renderPermission(); renderApproval(); renderBackgroundRunBanner(); renderTerminal();
     renderContextChips(); renderContextMenu(); renderCodeMode(); renderMemory();
     if (previousProject !== state?.active_project || previousMode !== state?.mode) refreshMemory();
@@ -802,6 +1014,21 @@ window.FireflyCode = (() => {
     if (nextBridge) bridge = nextBridge;
     if (bound) return;
     bound = true;
+    bridge.codeContextReady.connect(showSearchResults);
+    $("code-task-toggle").onclick = () => {
+      setTaskExpanded($("code-task-panel").hidden);
+      renderTask();
+      const panel = $("code-task-panel");
+      if (!panel.hidden) {
+        const current = panel.querySelector(".trace-todo-in_progress");
+        panel.scrollTop = 0;
+        if (current && current.getBoundingClientRect().bottom > panel.getBoundingClientRect().bottom) {
+          panel.scrollTop = current.getBoundingClientRect().top - panel.getBoundingClientRect().top - 12;
+        }
+      }
+    };
+    $("code-task-review").onclick = () => window.reviewUI.openAt(state.code_changes.run_id, "");
+    $("code-task-terminal").onclick = () => window.FireflyWritingPane.setTerminalOpen(true, true);
     $("code-permission-trigger")?.addEventListener("click", event => {
       event.stopPropagation();
       closeContextMenu();
@@ -816,7 +1043,6 @@ window.FireflyCode = (() => {
     bindTerminal();
     $("code-terminal-clear")?.addEventListener("click", () => {
       if (!isCode() || !currentConversation() || isCurrentBusy(state)) return;
-      terminalDraft.offset = 0;
       bridge?.clearTerminalLogs?.(currentConversation());
     });
     $("code-terminal-close")?.addEventListener("click", () => window.FireflyWritingPane?.setTerminalOpen?.(false, true));
@@ -835,6 +1061,7 @@ window.FireflyCode = (() => {
       if (action === "repo") showContextSection("picker");
     }));
     $("code-context-picker-back")?.addEventListener("click", () => showContextSection(""));
+    $("code-context-search").addEventListener("keydown", onInputKeydown);
     $("code-context-search")?.addEventListener("input", event => searchContext(
       event.target.value,
       document.querySelector("[data-context-kind].active")?.dataset.contextKind || ""
@@ -848,7 +1075,7 @@ window.FireflyCode = (() => {
       closeContextMenu();
     });
     document.querySelectorAll("[data-context-quick]").forEach(button => button.addEventListener("click", () => addQuickContext(button.dataset.contextQuick)));
-    document.querySelectorAll("[data-context-command]").forEach(button => button.addEventListener("click", () => selectSlash(button.dataset.contextCommand)));
+    document.querySelectorAll("[data-context-command]").forEach(button => button.addEventListener("click", () => selectSlash(button.dataset.contextCommand, true)));
     $("code-web-search")?.addEventListener("change", event => {
       if (state) state.code_web_search = event.target.checked;
       bridge?.setCodeWebSearch?.(event.target.checked);
@@ -890,16 +1117,13 @@ window.FireflyCode = (() => {
       if (contextOpen && !$("code-context-popover")?.contains(event.target)
           && !$("code-context-trigger")?.contains(event.target)
           && !$("code-active-mode-badge")?.contains(event.target)) closeContextMenu();
-      if (!$("code-mention-popover")?.hidden && !$("code-mention-popover")?.contains(event.target)
-          && !$("input")?.contains(event.target)) $("code-mention-popover").hidden = true;
-      if (!$("code-slash-popover")?.hidden && !$("code-slash-popover")?.contains(event.target)
-          && !$("input")?.contains(event.target)) $("code-slash-popover").hidden = true;
+      if (!$("code-mention-popover").contains(event.target) && !$("code-slash-popover").contains(event.target)
+          && event.target !== $("input")) hideCompletions();
     });
     document.addEventListener("keydown", event => {
       if (event.key === "Escape" && permissionOpen) setPermissionOpen(false);
       if (event.key === "Escape" && contextOpen) closeContextMenu();
-      if (event.key === "Escape" && !$("code-mention-popover")?.hidden) $("code-mention-popover").hidden = true;
-      if (event.key === "Escape" && !$("code-slash-popover")?.hidden) $("code-slash-popover").hidden = true;
+      if (event.key === "Escape") hideCompletions();
     });
     renderPermission(); renderApproval(); renderBackgroundRunBanner(); renderTerminal();
     renderContextChips(); renderContextMenu(); renderCodeMode(); renderMemory();
@@ -911,5 +1135,5 @@ window.FireflyCode = (() => {
     refreshMemory();
   }
 
-  return {bind, bindMemory, copy, isProjectMode, onApproval, onInput, onInputKeydown, onTerminal, syncMode, syncState};
+  return {bind, bindMemory, copy, fillContextChips, hideCompletions, isProjectMode, onApproval, onInput, onInputKeydown, onTerminal, renderTask, syncMode, syncState};
 })();

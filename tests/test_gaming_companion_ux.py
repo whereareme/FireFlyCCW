@@ -120,6 +120,33 @@ class GamingCompanionUXTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(0.01)
 
+    @unittest.skipUnless(desktop_mod.sys.platform == "win32", "Windows window activation")
+    def test_live2d_and_background_menu_accept_clicks_without_activation(self):
+        if self.app.platformName() != "windows":
+            self.skipTest("Requires native Windows widgets")
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as root, patch.object(desktop_mod.QWebEngineView, "load"):
+            pet = Live2DWindow("about:blank", check=True, data_root=Path(root))
+            self.addCleanup(pet.deleteLater)
+            with patch.object(QApplication, "focusWindow", return_value=None):
+                menu = FireflyDesktopMenu(pet)
+            self.assertEqual(menu.windowType(), Qt.WindowType.Tool)
+            for widget in (pet, menu):
+                hwnd = int(widget.winId())
+                # WM_MOUSEACTIVATE for a client-area click must return MA_NOACTIVATE.
+                result = ctypes.windll.user32.SendMessageW(hwnd, 0x0021, hwnd, 0x02010001)
+                self.assertEqual(result, 3)
+                self.assertFalse(widget.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+
+            with patch.object(menu, "_dismiss_keys", side_effect=[{2}, {2}, set(), {0x1B}]):
+                menu.show()
+                menu._check_dismiss()
+                self.assertTrue(menu.isVisible())
+                menu._check_dismiss()
+                menu._check_dismiss()
+                self.assertFalse(menu.isVisible())
+
     def test_desktop_menu_toggle_live_watch_closes_only_when_activating(self):
         owner = _StubDesktopOwner()
         menu = FireflyDesktopMenu(owner)

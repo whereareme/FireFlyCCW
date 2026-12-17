@@ -126,11 +126,14 @@ def test_cancel_during_backoff_stops_resume(tmp_path):
     (True, OSError("checkpoint unavailable"), False),
 ])
 def test_manual_retry_checks_pending_and_latest_human(tmp_path, pending, values, resume):
+    if isinstance(values, dict) and values.get("messages"):
+        values = {**values, "todos": [{"content": "核对文件", "status": "in_progress"}]}
     agent = Agent([FINAL], pending=pending, values=values)
     if isinstance(values, Exception):
         agent.get_state = Mock(side_effect=values)
-    result, _, _ = request(tmp_path, agent, is_retry=True, code_rubric_enabled=True)
+    result, trace, _ = request(tmp_path, agent, is_retry=True, code_rubric_enabled=True)
     assert result == ("已完成", "")
+    assert trace["todos"] == (values.get("todos", []) if resume and isinstance(values, dict) else [])
     if resume:
         assert agent.inputs == [None]
     else:

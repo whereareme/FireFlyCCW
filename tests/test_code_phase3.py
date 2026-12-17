@@ -169,6 +169,9 @@ def test_code_context_search_render_and_traversal_rejection(tmp_path):
     (root / "docs" / "README.md").write_text("docs", encoding="utf-8")
     items = search_context_items(root, "main")
     assert any(item["kind"] == "file" and item["path"] == "src/main.py" for item in items)
+    assert search_context_items(root, "main", has_terminal=True, limit=1) == items
+    assert search_context_items(root, kind="folder", limit=1)[0]["kind"] == "folder"
+    assert search_context_items(root, "src\\main", kind="file") == items
     rendered = render_context_refs(
         [
             {"kind": "file", "path": "src/main.py"},
@@ -179,6 +182,14 @@ def test_code_context_search_render_and_traversal_rejection(tmp_path):
         terminal_logs=[{"command": "pytest", "status": "failed", "output_tail": "failed"}],
     )
     assert "needle = 1" in rendered and "README.md" in rendered and "pytest" in rendered
+    report = []
+    (root / "long.py").write_text("x" * 9000, encoding="utf-8")
+    bounded = render_context_refs(
+        [{"kind": "file", "path": name} for name in ("src/main.py", "gone.py", "long.py", "docs/README.md")],
+        workspace_root=root, max_total_chars=500, report=report,
+    )
+    assert len(bounded) <= 500
+    assert [ref["inclusion"] for ref in report] == ["included", "unavailable", "partial", "omitted"]
     with pytest.raises(ValueError):
         resolve_path(root, "../outside")
 
@@ -281,6 +292,32 @@ class CodeMemoryModel(BaseChatModel):
                 "id": "save-memory", "type": "tool_call",
             }],
         ))])
+
+
+def test_code_retry_and_compact_leave_draft_refs_intact(code_bridge):
+    bridge = code_bridge
+    key = bridge.active["code"]
+    with patch.object(RequestWorker, "start"):
+        bridge.setCodeMode("review")
+        bridge.setCodeWebSearch(False)
+        bridge.addCodeContextRef("git_diff")
+        bridge.send("检查改动")
+        message = bridge.store.messages(key)[0]
+        assert message["code_context_refs"] == bridge.worker.code_context_refs
+        bridge.result(key, message["id"], "", "离线")
+        bridge.worker = None
+        bridge.setCodeMode("implement")
+        bridge.setCodeWebSearch(True)
+        bridge.addCodeContextRef("terminal")
+        bridge.retry(message["id"])
+        assert bridge.worker.code_mode == "review" and not bridge.worker.code_web_search
+        assert bridge.code_mode == "implement" and bridge.code_web_search
+        assert [ref["kind"] for ref in bridge.worker.code_context_refs] == ["git_diff"]
+        bridge.worker = None
+        bridge.send("/compact")
+        assert not bridge.worker.code_context_refs
+        assert [ref["kind"] for ref in bridge._code_context_refs[key]] == ["terminal"]
+        bridge.worker = None
 
 
 def test_conversation_consumes_code_refs_and_emits_memory_update(code_bridge):

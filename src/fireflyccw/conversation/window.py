@@ -28,16 +28,18 @@ if sys.platform == "win32":
 
 from PySide6.QtCore import (
     Q_ARG, QBuffer, QCoreApplication, QEvent, QIODevice, QMetaObject, QObject, QThread,
-    QProcess, QTimer, Qt, QUrl, Signal, Slot,
+    QProcess, QThreadPool, QTimer, Qt, QUrl, Signal, Slot,
 )
 from shiboken6 import isValid
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow
 from langgraph.types import Command
 
+from fireflyccw.qt_components import ComponentsBridge
+from fireflyccw.browser import BrowserActionError, BrowserBridge, BrowserController, is_browser_close_command
 from fireflyccw.conversation.store import MAX_ATTACHMENT_SIZE, MODES, PROJECT_MODES, ConversationStore
 from fireflyccw.conversation.attachments import message_content
 from fireflyccw.conversation.thumbnails import attachment_full_image, attachment_preview
@@ -47,7 +49,7 @@ from fireflyccw.coding.permissions import PERMISSION_MODES, SessionPermissionSta
 from fireflyccw.coding.shell import DEFAULT_TIMEOUT, redact_sensitive_text, shell_tool
 from fireflyccw.coding.context import (
     CODE_MODES, READONLY_CODE_MODES, code_mode_directive, render_context_refs,
-    search_context_items,
+    ContextSearchIndex, search_context_items,
 )
 from fireflyccw.coding.tools import resolve_path
 try:
@@ -81,7 +83,8 @@ from fireflyccw.writing.templates import apply_academic_template, list_academic_
 from fireflyccw.live2d.model import infer_chat_mood
 
 WEB = Path(__file__).resolve().parent / "web"
-REVIEW_WRITE_TOOLS = {"write_file", "edit_file", "draft_document", "revise_document", "run_command"}
+REVIEW_WRITE_TOOLS = {"write_file", "edit_file", "move_file", "copy_file", "delete",
+                      "draft_document", "revise_document", "run_command"}
 READING_MODES = {"", "map", "deconstruct", "critique", "figure", "polish"}
 WRITING_TRACKS = {"academic", "novel"}
 NOVEL_MODES = {"draft", "outline", "bible", "polish"}
@@ -274,8 +277,9 @@ class RequestWorker(QThread):
     libraryUpdated = Signal(str)
     memoryUpdated = Signal(str)
     progressed = Signal(str, int, object, bool)
+    codeContextPrepared = Signal(str, int, object)
     reviewStarted = Signal(str, str, bool)
-    reviewProgressed = Signal(str, str, bool)
+    reviewProgressed = Signal(str, str, bool, object)
     reviewCompleted = Signal(str, str, object, bool, str)
     approvalRequested = Signal(str, object)
     commandEvent = Signal(str, object)
@@ -284,7 +288,7 @@ class RequestWorker(QThread):
                  message_id: int, attachments: list[dict], context_window: int = DEFAULT_CONTEXT_WINDOW,
                  compose: bool = False, documents: list[dict] | None = None, is_retry: bool = False,
                  workspace_dir: Path | None = None, review_store=None, search_settings=None,
-                 literature_settings=None, image_settings_provider=None,
+                 literature_settings=None, image_settings_provider=None, browser_controller=None,
                  project_name: str = "", memory_queue=None, reading_mode: str = "",
                  writing_track: str = "academic", novel_mode: str = "draft",
                  conversation_attachments: list[dict] | None = None,
@@ -314,6 +318,7 @@ class RequestWorker(QThread):
         self.search_settings = search_settings
         self.literature_settings = literature_settings
         self.image_settings_provider = image_settings_provider
+        self.browser_controller = browser_controller
         self.project_name = project_name
         self.usage_store = usage_store or TokenUsageStore(root)
         self.memory_queue = memory_queue
@@ -338,6 +343,39 @@ class RequestWorker(QThread):
         self._approval_decision = None
         self._approval_lock = Lock()
         self._pending_call_id = None
+        self._steering_lock = Lock()
+        self._steering = []
+        self._steering_closed = False
+
+    def steer(self, message_id, text, refs):
+        with self._steering_lock:
+            if self._steering_closed:
+                return False
+            self._steering.append((message_id, text, refs))
+            return True
+
+    def _render_code_refs(self, message_id, refs):
+        item = self.conversation
+        workspace = self.workspace_dir or self.root / "code" / (item.get("project_id") or item["id"]) / "files"
+        report = []
+        text = render_context_refs(refs, workspace_root=workspace, terminal_logs=self.terminal_logs, report=report)
+        self.codeContextPrepared.emit(item["id"], message_id, report)
+        return text
+
+    def take_steering(self, *, close_if_empty=False):
+        from langchain_core.messages import HumanMessage
+
+        with self._steering_lock:
+            pending, self._steering = self._steering, []
+            if close_if_empty and not pending:
+                self._steering_closed = True
+        messages = []
+        for message_id, text, refs in pending:
+            content = "（用户在执行中补充，请结合之前的任务继续，冲突时以本条为准。）\n" + text
+            if refs:
+                content += "\n\n" + self._render_code_refs(message_id, refs)
+            messages.append(HumanMessage(content=content, id=f"ui-{message_id}"))
+        return messages
 
     def cancel(self):
         self.cancel_event.set()
@@ -452,6 +490,15 @@ class RequestWorker(QThread):
 
     def run(self):
         item = self.conversation
+        if (self.browser_controller is not None and not self.compose and not self.attachments
+                and not self.code_context_refs and is_browser_close_command(self.message)):
+            try:
+                reply = self.browser_controller.close_from_user(cancel_event=self.cancel_event)
+            except BrowserActionError as exc:
+                self.completed.emit(item["id"], self.message_id, "", str(exc))
+            else:
+                self.completed.emit(item["id"], self.message_id, reply, "")
+            return
         if self.compose:
             try:
                 from deepagents.backends import FilesystemBackend
@@ -461,6 +508,7 @@ class RequestWorker(QThread):
                     "model": self.model, "context_window": self.context_window, "data_root": self.root,
                     "workspace_dir": self.workspace_dir,
                     "search_settings": self.search_settings,
+                    "browser_controller": self.browser_controller,
                     "literature_settings": self.literature_settings,
                     "attachment_pdfs": self.conversation_attachments,
                     "on_usage": self.on_usage,
@@ -531,20 +579,22 @@ class RequestWorker(QThread):
         self.completed.emit(item["id"], self.message_id, text, error)
 
     @staticmethod
-    def _has_pending_checkpoint(agent, config, *, human_id=None):
+    def _pending_checkpoint(agent, config, *, human_id=None):
         from langchain_core.messages import HumanMessage
 
         try:
             state = agent.get_state(config)
             if not getattr(state, "next", None):
-                return False
+                return None
             values = getattr(state, "values", None)
             if human_id is None or not isinstance(values, dict) or "messages" not in values:
-                return True
+                return state
             latest = next((m for m in reversed(values["messages"]) if isinstance(m, HumanMessage)), None)
-            return latest is not None and latest.id == human_id
+            if latest and (latest.id == human_id or (latest.id or "").startswith(human_id + "-retry-")):
+                return state
+            return None
         except Exception:
-            return False
+            return None
 
     def _request(self, run_id):
         from langchain_core.messages import HumanMessage
@@ -571,20 +621,6 @@ class RequestWorker(QThread):
                         content += "\n\n" + directive
                     else:
                         content.append({"type": "text", "text": directive})
-                if self.code_context_refs:
-                    workspace = self.workspace_dir or (
-                        self.root / "code" / (item.get("project_id") or item["id"]) / "files"
-                    )
-                    context_text = render_context_refs(
-                        self.code_context_refs,
-                        workspace_root=workspace,
-                        terminal_logs=self.terminal_logs,
-                    )
-                    if context_text:
-                        if isinstance(content, str):
-                            content += "\n\n" + context_text
-                        else:
-                            content.append({"type": "text", "text": context_text})
             if self.documents:
                 if isinstance(content, str):
                     content = [{"type": "text", "text": content}]
@@ -637,6 +673,7 @@ class RequestWorker(QThread):
                 "model": self.model, "context_window": self.context_window, "data_root": self.root,
                 "workspace_dir": self.workspace_dir,
                 "search_settings": self.search_settings,
+                "browser_controller": self.browser_controller,
                 "literature_settings": self.literature_settings,
                 "image_settings_provider": self.image_settings_provider,
                 "attachment_pdfs": self.conversation_attachments,
@@ -653,12 +690,28 @@ class RequestWorker(QThread):
                 "code_discover_workspace_skills": self.code_discover_workspace_skills,
                 "code_rubric_enabled": self.code_rubric_enabled,
                 "chat_expression_frequency": self.chat_expression_frequency,
+                "take_steering": self.take_steering,
             })
             with open_agent(item["mode"], **agent_kwargs) as (agent, config):
                 human_id = f"ui-{self.message_id}"
-                if self.is_retry and self._has_pending_checkpoint(agent, config, human_id=human_id):
+                checkpoint = self._pending_checkpoint(agent, config, human_id=human_id) if self.is_retry else None
+                if checkpoint is not None:
                     stream_input = None
+                    saved = getattr(checkpoint, "values", None)
+                    if item["mode"] == "code" and isinstance(saved, dict) and saved.get("todos"):
+                        trace.consume("updates", {"todos": saved["todos"]})
+                        progress(force=True)
                 else:
+                    # Reusing the ID would replace the earlier user message in place
+                    # and leave a later turn as the active request in the checkpoint.
+                    if item["mode"] == "writing" and self.is_retry:
+                        human_id += "-retry-" + uuid4().hex
+                    if item["mode"] == "code" and self.code_context_refs:
+                        context_text = self._render_code_refs(self.message_id, self.code_context_refs)
+                        if isinstance(content, str):
+                            content += "\n\n" + context_text
+                        else:
+                            content.append({"type": "text", "text": context_text})
                     stream_input = {"messages": [HumanMessage(content=content, id=human_id)]}
                     if item["mode"] == "code" and self.code_rubric_enabled and self.code_mode in {"implement", "debug"}:
                         stream_input["rubric"] = CODE_DEFAULT_RUBRIC
@@ -706,12 +759,12 @@ class RequestWorker(QThread):
                                 "Retrying after malformed tool-call JSON APIError (%d/%d): %s",
                                 tool_json_retries, max_tool_json_retries, type(stream_exc).__name__,
                             )
-                            has_pending = self._has_pending_checkpoint(agent, config)
+                            has_pending = self._pending_checkpoint(agent, config) is not None
                             if saw_any_event or has_pending:
                                 stream_input = None
                             delay = 0.35
                         elif connection_retries < max_connection_retries and is_transient_connection_error(stream_exc):
-                            has_pending = self._has_pending_checkpoint(agent, config)
+                            has_pending = self._pending_checkpoint(agent, config) is not None
                             if not (saw_any_event or has_pending):
                                 raise  # The SDK already retried a cold request.
                             connection_retries += 1
@@ -735,6 +788,13 @@ class RequestWorker(QThread):
                     if interrupted is None:
                         interrupted = self._state_command_interrupt(agent, config)
                     if interrupted is None:
+                        # Catch messages between the final model hook and stream shutdown.
+                        # Later submissions go to the next run instead of being lost.
+                        if extra := self.take_steering(close_if_empty=True):
+                            stream_input = {"messages": extra}
+                            trace._turn(None)
+                            progress(force=True)
+                            continue
                         break
                     decision = self._wait_for_approval(interrupted)
                     if decision is None:
@@ -821,7 +881,18 @@ class RequestWorker(QThread):
             # A transient intermediate failure must not stop the agent; finalization retries.
             return
         if store.last_scan_changed or store.snapshot_truncated != truncated:
-            self.reviewProgressed.emit(self.conversation["project_id"], run_id, store.snapshot_truncated)
+            changes = None
+            if self.conversation["mode"] == "code":
+                try:
+                    files = store.change_map(run_id)
+                    changes = {
+                        "run_id": run_id, "count": len(files),
+                        "files": [{"path": path, "kind": info["kind"]}
+                                  for path, info in list(files.items())[:40]],
+                    }
+                except (OSError, ValueError, sqlite3.Error):
+                    pass  # Final review still runs when an intermediate read fails.
+            self.reviewProgressed.emit(self.conversation["project_id"], run_id, store.snapshot_truncated, changes)
 
 
 class TerminalWorker(RequestWorker):
@@ -892,6 +963,7 @@ class SessionRun:
     live: dict | None = None
     pending_approval: dict | None = None
     review_summary: dict | None = None
+    code_changes: dict | None = None
     superseded_error_id: int | None = None
     superseded_review: dict | None = None
     superseded_thinking: dict | None = None
@@ -900,6 +972,10 @@ class SessionRun:
     cancelling: bool = False
     queued_followups: list[dict] = field(default_factory=list)
     succeeded: bool | None = None  # None until completed; finished alone is not success.
+
+    @property
+    def accepts_followups(self):
+        return bool(self.message_id and not self.compose and not self.cancelling and self.succeeded is not False)
 
 
 class ConversationBridge(QObject):
@@ -915,10 +991,12 @@ class ConversationBridge(QObject):
     thinkingTranslated = Signal(str, int, object)
     approvalRequested = Signal(str)
     terminalUpdated = Signal(str)
+    codeContextReady = Signal(int, str)
 
     def __init__(self, parent, *, root: Path = DATA_ROOT, model_factory=None, open_external_url=None):
         super().__init__(parent)
         self.open_external_url = open_external_url or QDesktopServices.openUrl
+        self.browser_controller = None
         self.root = root
         self.store = ConversationStore(root)
         self.store.recover_interrupted()
@@ -955,13 +1033,14 @@ class ConversationBridge(QObject):
         self._voice_conversation_id: str | None = None
         self._permission_states: dict[str, SessionPermissionState] = {}
         self._background_managers: dict[str, BackgroundProcessManager] = {}
-        self._pending_code_permission: tuple[str, bool] | None = None
         self._terminal_logs: dict[str, list[dict]] = {}
         self.code_mode = "implement"
         self.code_web_search = False
         self._workflow_scope = {}
         self._workflow_drafts = {}
         self._code_context_refs: dict[str, list[dict]] = {}
+        self._context_search_cancel = Event()
+        self._context_index = ContextSearchIndex()
         self._shutting_down = False
         self.usage_store = TokenUsageStore(self.root)
         self._context_cache = OrderedDict()
@@ -1645,7 +1724,7 @@ class ConversationBridge(QObject):
                 "exists": effective_dir.is_dir(),
             }
         preferences_bridge = self.preferences_bridge or self.preferences
-        permission_state = self._permission_state(key) if self.mode == "code" and key else None
+        permission_state = self._permission_state(self._code_ref_key()) if self.mode == "code" else None
         if permission_state and permission_state.snapshot()["from_settings"] and preferences_bridge is not None:
             try:
                 permission_state.set_mode(
@@ -1656,6 +1735,13 @@ class ConversationBridge(QObject):
                 pass
         current = self._runs.get(key)
         live = current.live if current else self._legacy_live
+        if current:
+            queued_ids = {entry["message_id"] for entry in current.queued_followups}
+            for message in messages:
+                if message["id"] in queued_ids:
+                    message["delivery"] = "queued"
+                elif message["id"] > current.message_id and message["id"] in current.bundled_message_ids:
+                    message["delivery"] = "steer"
         active_runs, approvals = [], []
         for cid, run in self._runs.items():
             title = self.store.get(cid)["title"]
@@ -1696,6 +1782,10 @@ class ConversationBridge(QObject):
             "busy": self.busy_id, "notice": self.notice, "model": model or "配置模型",
             "busy_ids": self.busy_ids, "current_busy": self.is_conversation_busy(key),
             "current_cancelling": bool(current and current.cancelling),
+            "current_accepts_followups": bool(current and current.accepts_followups),
+            "running_code_workflow": {
+                "mode": current.worker.code_mode, "web_search": current.worker.code_web_search,
+            } if current and current.mode == "code" and current.live else None,
             "current_queued_count": len(current.queued_followups) if current else 0,
             "project_busy_by": self._project_busy_by(project_id, key),
             "active_runs": active_runs, "pending_approvals": approvals,
@@ -1704,15 +1794,10 @@ class ConversationBridge(QObject):
             "pending_review": self.review_bridge.pending_count(self.active_project)
             if self.mode in PROJECT_MODES and self.active_project and self.review_bridge else 0,
             "code_permission_mode": permission_state.mode if permission_state else (
-                self._pending_code_permission[0] if self._pending_code_permission is not None else (
-                    preferences_bridge.current().get("code_permission_mode", "request_review")
-                    if preferences_bridge is not None else "request_review"
-                )
+                preferences_bridge.current().get("code_permission_mode", "request_review")
+                if preferences_bridge is not None else "request_review"
             ),
-            "code_permission_from_settings": permission_state.snapshot()["from_settings"]
-            if permission_state else (
-                self._pending_code_permission[1] if self._pending_code_permission is not None else True
-            ),
+            "code_permission_from_settings": permission_state.snapshot()["from_settings"] if permission_state else True,
             "pending_approval": pending,
             "pending_approval_elsewhere": pending_elsewhere,
             "active_request": {
@@ -1729,6 +1814,7 @@ class ConversationBridge(QObject):
             "terminal_timeout": DEFAULT_TIMEOUT,
             "compacting": current.compose if current else compacting and (not key or key == self._legacy_busy_id),
             "live": live if live and live.get("conversation_id") == key else None,
+            "code_changes": current.code_changes if current and current.mode == "code" else None,
             "reading_mode": self.reading_mode,
             "writing_track": self.writing_track,
             "novel_mode": self.novel_mode,
@@ -1753,12 +1839,6 @@ class ConversationBridge(QObject):
     def _permission_state(self, key: str) -> SessionPermissionState:
         state = self._permission_states.get(key)
         if state is not None:
-            return state
-        if self._pending_code_permission is not None:
-            mode, from_settings = self._pending_code_permission
-            self._pending_code_permission = None
-            state = SessionPermissionState(mode, from_settings=from_settings)
-            self._permission_states[key] = state
             return state
         mode = "request_review"
         preferences_bridge = self.preferences_bridge or self.preferences
@@ -1796,12 +1876,7 @@ class ConversationBridge(QObject):
         preferences_bridge = self.preferences_bridge or self.preferences
         if save_default and preferences_bridge is not None:
             preferences_bridge.setValue("code_permission_mode", mode)
-        key = self.active.get("code")
-        if key:
-            state = self._permission_state(key)
-            state.set_mode(mode, from_settings=bool(save_default))
-        else:
-            self._pending_code_permission = (mode, bool(save_default))
+        self._permission_state(self._code_ref_key()).set_mode(mode, from_settings=bool(save_default))
         self.publish()
 
     def _code_workspace(self, project=None):
@@ -1825,6 +1900,18 @@ class ConversationBridge(QObject):
 
     def _code_ref_key(self):
         return self.active.get("code") or f"draft:{self.active_projects['code'] or ''}"
+
+    def _reset_code_workspace(self, project):
+        # Rebinding keeps conversation IDs, but relative paths and approvals
+        # belong to the old directory, including in archived conversations.
+        keys = [f"draft:{project}"]
+        for archived in (False, True):
+            keys.extend(row["id"] for row in self.store.list_project_conversations(project, archived=archived))
+        for key in keys:
+            self._permission_states.pop(key, None)
+            self._code_context_refs.pop(key, None)
+            self._terminal_logs.pop(key, None)
+        self._invalidate_context_cache(project=project)
 
     def _save_workflow(self):
         if self.mode not in PROJECT_MODES:
@@ -1870,7 +1957,11 @@ class ConversationBridge(QObject):
         if values:
             self.store.save_workflow(key, values)
         if mode == "code":
-            refs = self._code_context_refs.pop(f"draft:{project or ''}", None)
+            draft = f"draft:{project or ''}"
+            permission = self._permission_states.pop(draft, None)
+            if permission is not None:
+                self._permission_states[key] = permission
+            refs = self._code_context_refs.pop(draft, None)
             if refs:
                 self._code_context_refs[key] = refs
 
@@ -1906,14 +1997,31 @@ class ConversationBridge(QObject):
         self.code_mode = values.get("code_default_mode", self.code_mode)
         self.code_web_search = bool(values.get("code_default_web_search", self.code_web_search))
 
-    @Slot(str, result=str)
-    def searchCodeContext(self, query):
+    @Slot(int, str, str)
+    def requestCodeContext(self, request_id, query, kind):
+        if self.mode != "code" or self._shutting_down:
+            return
+        self._context_search_cancel.set()
+        cancelled = self._context_search_cancel = Event()
         workspace = self._code_workspace()
-        items = search_context_items(
-            workspace, query,
-            has_terminal=bool(self._terminal_logs.get(self.active.get("code") or "")),
-        )
-        return json.dumps({"ok": True, "items": items}, ensure_ascii=False)
+        has_terminal = bool(self._terminal_logs.get(self.active.get("code") or ""))
+
+        def search():
+            try:
+                items = search_context_items(
+                    workspace, query, kind=kind, has_terminal=has_terminal, cancelled=cancelled,
+                    index=self._context_index,
+                )
+                result = {"ok": True, "items": items}
+            except (OSError, ValueError) as error:
+                result = {"ok": False, "error": str(error)}
+            if not cancelled.is_set() and isValid(self):
+                try:
+                    self.codeContextReady.emit(request_id, json.dumps(result, ensure_ascii=False))
+                except RuntimeError:
+                    pass  # The window closed while the search was finishing.
+
+        QThreadPool.globalInstance().start(search)
 
     @Slot(str, str, str, result=str)
     def addCodeContextRef(self, kind, path="", label=""):
@@ -2375,6 +2483,8 @@ class ConversationBridge(QObject):
         items = self.store.list_project_conversations(project["id"])
         self.active[self.mode] = items[0]["id"] if items else self.store.create(
             self.mode, project_id=project["id"])
+        if not items and self.mode == "code":
+            self._adopt_project_draft("code", project["id"], self.active["code"])
         if novel and not items and self.mode == "writing":
             self.store.save_workflow(self.active[self.mode], {"track": "novel"})
         self.notice = ""
@@ -2436,6 +2546,8 @@ class ConversationBridge(QObject):
                 self._open_project(project)
             else:
                 self.store.set_project_workspace(key, resolved)
+                if self.mode == "code" and resolved != current:
+                    self._reset_code_workspace(key)
             self.notice = ""
             self.publish()
             if self.review_bridge:
@@ -2889,8 +3001,25 @@ class ConversationBridge(QObject):
             elapsed = int((time.monotonic() - burst["started_at"]) * 1000)
             timer.start(max(0, min(3200 - elapsed, timer.remainingTime() + 900)))
 
-    @Slot(str)
+    @Slot(str, result=bool)
     def send(self, text):
+        return bool(self._send(text))
+
+    @Slot(str, str, str, result=bool)
+    def sendCodeFeedback(self, project, key, text):
+        if (self.mode != "code" or self.show_archived or project != self.active_project
+                or key != (self.active["code"] or "") or not text.strip()):
+            return False
+        return bool(self._send(text, feedback=True))
+
+    @Slot(str, str, bool, result=bool)
+    def sendDuringRun(self, key, text, steer):
+        if not key or key != self.active[self.mode]:
+            return False
+        # A run may have finished while the WebChannel call was in flight.
+        return bool(self._send(text, steer=steer))
+
+    def _send(self, text, *, steer=False, feedback=False):
         if self._shutting_down:
             return
         text = text.strip()
@@ -2912,30 +3041,27 @@ class ConversationBridge(QObject):
                 burst["items"].append({"message_id": self.store.submit(key, text), "text": text})
                 self.accepted.emit("chat", key)
                 self._dispatch_chat(key, burst["items"], burst["model"])
-                return
-            if run and not run.compose and not run.cancelling and run.succeeded is not False:
-                run.queued_followups.append({"message_id": self.store.submit(key, text), "text": text})
-                self.notice = ""
-                self.accepted.emit("chat", key)
-                self.publish()
-                return
+                return True
         conversation = self.store.get(key) if key else None
         project = conversation["project_id"] if conversation else (
             self.active_project if self.mode in PROJECT_MODES else None
         )
-        if self._request_blocked(key, project):
+        followup = run and run.accepts_followups and not compose and not feedback
+        if not followup and self._request_blocked(key, project):
             return
-        if self.mode == "code":
+        if self.mode == "code" and not feedback:
             match = re.fullmatch(r"/(plan|review|test|fix)(?:\s+(.*))?", text, re.DOTALL)
             if match:
+                steer = False  # Mode and tool permissions are fixed for the running agent.
                 action, rest = match.group(1), (match.group(2) or "").strip()
                 if action == "plan":
                     self.code_mode = "plan"
                     if not rest:
                         self._save_workflow()
                         self.notice = "已切换到规划模式（只读）。"
+                        self.accepted.emit("code", key or "")
                         self.publish()
-                        return
+                        return True
                 elif action == "review":
                     self.code_mode = "review"
                     refs = self._code_context_refs.setdefault(self._code_ref_key(), [])
@@ -2966,6 +3092,26 @@ class ConversationBridge(QObject):
             self.publish()
             return
         mode = conversation["mode"] if conversation else self.mode
+        code_workflow = {"mode": self.code_mode, "web_search": self.code_web_search} if mode == "code" else None
+        if followup:
+            refs = self._code_context_refs.pop(key, []) if mode == "code" else []
+            steer = steer and run.succeeded is None and not self._has_draft_attachments(key)
+            if code_workflow and (run.worker.code_mode != self.code_mode
+                                  or run.worker.code_web_search != self.code_web_search):
+                steer = False
+            message_id = self.store.submit(key, text, code_refs=refs, code_workflow=code_workflow)
+            if steer and run.worker.steer(message_id, text, refs):
+                run.bundled_message_ids.append(message_id)
+                run.bundled_user_texts.append(text)
+            else:
+                run.queued_followups.append({
+                    "message_id": message_id, "text": text, "refs": refs,
+                    "workflow": self._request_workflow(),
+                })
+            self.notice = ""
+            self.accepted.emit(mode, key)
+            self.publish()
+            return True
         try:
             model = self.model_factory(mode)
         except ValueError as error:
@@ -2975,13 +3121,23 @@ class ConversationBridge(QObject):
         if not key:
             key = self._ensure_active_conversation()
             self.show_archived = False
+        if feedback:
+            message_id = self.store.submit(key, text, code_workflow=code_workflow, attach_drafts=False)
+            self.start_request(key, message_id, text, model, retry_refs=[])
+            return key in self._runs
         if compose:
             self.accepted.emit(mode, key)
             self.start_request(key, 0, "", model, compose=True)
         else:
-            message_id = self.store.submit(key, text)
+            refs = self._code_context_refs.get(key) if mode == "code" else None
+            message_id = self.store.submit(key, text, code_refs=refs, code_workflow=code_workflow)
             self.accepted.emit(mode, key)
             self.start_request(key, message_id, text, model)
+        return True
+
+    def _request_workflow(self):
+        return dict(reading_mode=self.reading_mode, writing_track=self.writing_track,
+                    novel_mode=self.novel_mode, code_mode=self.code_mode, code_web_search=self.code_web_search)
 
     @Slot(int)
     def retry(self, message_id):
@@ -3007,8 +3163,17 @@ class ConversationBridge(QObject):
             self.publish()
             return
         self.store.set_message_status(key, message_id, "sending")
+        workflow = None
+        if conversation["mode"] == "code" and (saved := message.get("code_workflow")):
+            workflow = self._request_workflow()
+            # Retry the original task without widening the current read-only or offline scope.
+            original = saved.get("mode")
+            if original in CODE_MODES and (original in READONLY_CODE_MODES or self.code_mode not in READONLY_CODE_MODES):
+                workflow["code_mode"] = original
+            workflow["code_web_search"] = self.code_web_search and saved.get("web_search") is True
         self.start_request(key, message_id, message["content"], model,
-                           is_retry=True, superseded_error=superseded_error)
+                           is_retry=True, superseded_error=superseded_error,
+                           retry_refs=message.get("code_context_refs"), workflow=workflow)
 
     def _code_harness_preferences(self):
         preferences = self.preferences_bridge or self.preferences
@@ -3030,7 +3195,8 @@ class ConversationBridge(QObject):
         return factory(mode)
 
     def start_request(self, key, message_id, text, model, *, compose=False,
-                      bundled_message_ids=None, bundled_user_texts=None, is_retry=False, superseded_error=None):
+                      bundled_message_ids=None, bundled_user_texts=None, is_retry=False, superseded_error=None,
+                      retry_refs=None, workflow=None, queued_followups=None):
         conversation = self.store.get(key)
         mode = conversation["mode"]
         project = conversation.get("project_id") if mode in PROJECT_MODES else None
@@ -3039,13 +3205,16 @@ class ConversationBridge(QObject):
         ids = list(bundled_message_ids or [message_id])
         texts = list(bundled_user_texts or [text])
         code_context_refs = []
-        if mode == "code":
-            code_context_refs = list(self._code_context_refs.pop(key, []))
+        if mode == "code" and not compose:
+            code_context_refs = (list(retry_refs or []) if is_retry or retry_refs is not None
+                                 else self._code_context_refs.pop(key, []))
         all_attachments = self.store.attachments(key)
         attachments = [a for a in all_attachments if a["message_id"] in ids]
+        waiting_ids = {entry["message_id"] for entry in queued_followups or []}
         conversation_attachments = [
             a for a in all_attachments
-            if a.get("message_id") is not None and Path(a.get("name", "")).suffix.lower() == ".pdf"
+            if a.get("message_id") is not None and a["message_id"] not in waiting_ids
+            and Path(a.get("name", "")).suffix.lower() == ".pdf"
         ]
         documents = []
         review_store = None
@@ -3079,6 +3248,7 @@ class ConversationBridge(QObject):
             workspace_dir=self.store.workspace_dir(key) if mode in PROJECT_MODES else None,
             review_store=review_store,
             search_settings=self.search_settings,
+            browser_controller=self.browser_controller,
             literature_settings=self.literature_settings,
             image_settings_provider=(
                 (lambda profiles=self.api_profiles: profiles.image_model_settings())
@@ -3087,14 +3257,10 @@ class ConversationBridge(QObject):
             ),
             project_name=self.store.get_project(project)["name"] if project else "",
             memory_queue=self.memory_queue,
-            reading_mode=self.reading_mode,
-            writing_track=self.writing_track,
-            novel_mode=self.novel_mode,
+            **(workflow or self._request_workflow()),
             desktop_context=self._desktop_contexts.get(key),
             permission_state=self._permission_state(key) if mode == "code" else None,
             background_manager=self._background_manager(key) if mode == "code" else None,
-            code_mode=self.code_mode,
-            code_web_search=self.code_web_search,
             **self._code_harness_preferences(),
             chat_expression_frequency=(
                 (self.preferences_bridge or self.preferences).current().get("chat_expression_frequency", "balanced")
@@ -3106,6 +3272,7 @@ class ConversationBridge(QObject):
             usage_store=self.usage_store,
         )
         run = SessionRun(key, mode, project, message_id, ids, texts, worker, compose=compose, live=live)
+        run.queued_followups = queued_followups or []
         if is_retry and superseded_error:
             run.superseded_error_id = superseded_error["id"]
             run.superseded_review = superseded_error.get("review")
@@ -3115,6 +3282,7 @@ class ConversationBridge(QObject):
         self._connect_execution(worker)
         worker.completed.connect(self.result)
         worker.progressed.connect(self.progress)
+        worker.codeContextPrepared.connect(self._code_context_prepared)
         worker.composeCompleted.connect(self.compose_result)
         worker.readingUpdated.connect(self.readingUpdated, Qt.ConnectionType.QueuedConnection)
         worker.novelUpdated.connect(self.novelUpdated, Qt.ConnectionType.QueuedConnection)
@@ -3148,6 +3316,16 @@ class ConversationBridge(QObject):
         return key == self.active.get("chat") or not any(
             r.mode == "chat" and r.conversation_id != key and r.succeeded is None for r in self._runs.values()
         )
+
+    @Slot(str, int, object)
+    def _code_context_prepared(self, key, message_id, refs):
+        run = self._runs.get(key)
+        if (self._shutting_down or not run or self._is_stale_worker(key)
+                or message_id not in run.bundled_message_ids):
+            return
+        self.store.update_code_refs(key, message_id, refs)
+        if self.mode == "code" and self.active["code"] == key:
+            self.publish()
 
     @Slot(str, int, object, bool)
     def progress(self, key, message_id, value, immediate):
@@ -3216,9 +3394,11 @@ class ConversationBridge(QObject):
         if self._review_run(project):
             self.review_bridge.request_started(project, run_id, truncated)
 
-    @Slot(str, str, bool)
-    def _review_progressed(self, project, run_id, truncated):
-        if self._review_run(project):
+    @Slot(str, str, bool, object)
+    def _review_progressed(self, project, run_id, truncated, changes):
+        run = self._review_run(project)
+        if run:
+            run.code_changes = changes
             self.review_bridge.request_progressed(project, run_id, truncated)
 
     @Slot(str, str, object, bool, str)
@@ -3243,6 +3423,7 @@ class ConversationBridge(QObject):
         reasoning = after if (before and after.startswith(before)) else "\n\n".join(filter(None, (before, after)))
         return bounded_thinking({
             "steps": list(steps.values()), "reasoning": reasoning,
+            "todos": current.get("todos") or previous.get("todos"),
             "duration_ms": (previous.get("duration_ms") or 0) + (current.get("duration_ms") or 0),
         })
 
@@ -3272,6 +3453,13 @@ class ConversationBridge(QObject):
             thinking = None
         item = self.store.get(key)
         mode = item["mode"]
+        if thinking and mode != "code":
+            thinking = {k: v for k, v in thinking.items() if k != "todos"}
+        if thinking and mode == "code" and error:
+            thinking = {**thinking, "steps": [
+                {**step, "status": "error", "result": "请求中断"} if step.get("status") == "running" else step
+                for step in thinking.get("steps", [])
+            ]}
         if run:
             user_text = "\n".join(run.bundled_user_texts)
         else:
@@ -3289,8 +3477,11 @@ class ConversationBridge(QObject):
                 thinking = self._merge_retry_thinking(run.superseded_thinking, thinking)
         if error and not (isinstance(review, dict) and review.get("files")):
             review = None
-        assistant_id = self.store.append(key, "error" if error else "assistant", error or text,
-                                         thinking=thinking, review=review, superseded_error_id=superseded_error_id)
+        assistant_id = self.store.append(
+            key, "error" if error else "assistant", error or text, thinking=thinking,
+            review=review, superseded_error_id=superseded_error_id,
+            queued_ids=[entry["message_id"] for entry in run.queued_followups] if run else (),
+        )
         if not error:
             current_worker = run.worker if run else self.worker
             if (current_worker is not None and getattr(current_worker, "desktop_context_consumed", False)
@@ -3367,9 +3558,60 @@ class ConversationBridge(QObject):
                 self._fail_unfinished(run)
             elif run.queued_followups:
                 items, run.queued_followups = run.queued_followups, []
-                self._dispatch_chat(key, items)
+                if run.mode == "chat":
+                    self._dispatch_chat(key, items)
+                else:
+                    first, remaining = items[0], items[1:]
+                    try:
+                        self.start_request(
+                            key, first["message_id"], first["text"], self.model_factory(run.mode),
+                            retry_refs=first["refs"], workflow=first["workflow"], queued_followups=remaining,
+                        )
+                    except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+                        self.notice = str(error)
+                    if key not in self._runs:
+                        self._fail_items(key, items)
+                        self.publish()
                 return
         self.publish()
+
+
+def _install_startup_theme(page, prefs):
+    """Apply the saved palette before the first paint, ahead of WebChannel startup."""
+    if not isinstance(prefs, dict):
+        return
+    theme = prefs.get("theme")
+    firefly_theme = prefs.get("firefly_theme")
+    if theme not in ("dark", "light"):
+        theme = "dark"
+    if not isinstance(firefly_theme, str) or not firefly_theme.strip():
+        firefly_theme = "classic"
+
+    script = QWebEngineScript()
+    script.setName("firefly-startup-theme")
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    # DocumentCreation can precede the parser inserting <html>.
+    script.setSourceCode(f"""
+        (() => {{
+            function applyTheme() {{
+                const root = document.documentElement;
+                if (!root) return false;
+                root.dataset.theme = {json.dumps(theme)};
+                root.dataset.fireflyTheme = {json.dumps(firefly_theme.strip())};
+                return true;
+            }}
+            if (applyTheme()) return;
+            const observer = new MutationObserver(() => {{
+                if (applyTheme()) observer.disconnect();
+            }});
+            observer.observe(document, {{childList: true}});
+        }})();
+    """)
+    try:
+        page.scripts().insert(script)
+    except (AttributeError, RuntimeError, TypeError):
+        logger.debug("Startup theme injection unavailable", exc_info=True)
 
 
 class ConversationWindow(QMainWindow):
@@ -3386,8 +3628,12 @@ class ConversationWindow(QMainWindow):
         self.resize(1220, 800)
         self.setMinimumSize(780, 560)
         self.view = AttachmentWebView(self)
+        # The conversation document paints an opaque themed background. Marking
+        # the WebEngine surface opaque avoids stale transparent compositor tiles
+        # after a Windows restore or activation.
+        self.view.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
-        page = LocalPage(self.view)
+        page = LocalPage(self.view, open_external_url=self._open_external_url)
         self.view.setPage(page)
         self.channel = QWebChannel(page)
         self.bridge = ConversationBridge(
@@ -3414,8 +3660,9 @@ class ConversationWindow(QMainWindow):
         self.preferences.themeChanged.connect(self._apply_window_theme)
         self._palette_changed = lambda _payload: self._apply_window_theme(self.preferences.current())
         self.preferences.paletteChanged.connect(self._palette_changed)
-        self._apply_window_theme(self.preferences.current())
-        self.bridge.mode = self.preferences.current()["start_mode"]
+        prefs = self.preferences.current()
+        self._apply_window_theme(prefs)
+        self.bridge.mode = prefs["start_mode"]
         if self.bridge.mode not in MODES:
             self.bridge.mode = "chat"
         self.bridge.api_profiles = self.settings.profiles
@@ -3434,6 +3681,13 @@ class ConversationWindow(QMainWindow):
         self.channel.registerObject("bridge", self.bridge)
         self.channel.registerObject("settings", self.settings)
         self.channel.registerObject("preferences", self.preferences)
+        self.components = ComponentsBridge(self)
+        self.channel.registerObject("components", self.components)
+        self.browser = BrowserController(root=root, preferences=self.preferences, parent=self,
+                                         douyin_profile=self._active_douyin_profile)
+        self.browser_bridge = BrowserBridge(self.browser, self)
+        self.bridge.browser_controller = self.browser
+        self.channel.registerObject("browser", self.browser_bridge)
         self.usage = UsageBridge(self, root=root)
         self.bridge.usage_bridge = self.usage
         self.channel.registerObject("usage", self.usage)
@@ -3455,6 +3709,7 @@ class ConversationWindow(QMainWindow):
         self.channel.registerObject("novel", self.novel)
         self.library = LibraryBridge(
             self.bridge, self,
+            card_file_picker=lambda name, flt: QFileDialog.getSaveFileName(self, "导出精读笔记", name, flt)[0],
             file_picker=lambda title, start, flt: QFileDialog.getOpenFileName(self, title, start, flt)[0],
             folder_picker=self.bridge.folder_picker,
             open_path=open_library_path,
@@ -3488,7 +3743,22 @@ class ConversationWindow(QMainWindow):
         QTimer.singleShot(450, self.voice_controller.maybe_auto_start_engine)
         self.view.page().setWebChannel(self.channel)
         self.setCentralWidget(self.view)
+        _install_startup_theme(self.view.page(), prefs)
         self.view.load(QUrl.fromLocalFile(str(WEB / "index.html")))
+
+    def _active_douyin_profile(self):
+        """Resolve the optional assistant's current account at navigation time."""
+        assistant = getattr(self, "personal_assistant", None)
+        if assistant is None:
+            return None, ""
+        profiles, current = assistant.workspace.douyin_profiles()
+        name = next(item["name"] for item in profiles if item["id"] == current)
+        return assistant._douyin_profile_root(current) / "media-session", name
+
+    def _open_external_url(self, safe):
+        if getattr(self, "browser", None) is not None:
+            return self.browser.open_url(safe)
+        return QDesktopServices.openUrl(safe)
 
     def _apply_window_theme(self, theme):
         prefs = theme if isinstance(theme, dict) else self.preferences.current()
@@ -3609,7 +3879,29 @@ class ConversationWindow(QMainWindow):
     def changeEvent(self, event):
         if event.type() == QEvent.Type.WindowStateChange and self.isMinimized():
             self._set_window_dragging(False)
+        elif event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self._refresh_webengine_surface()
         super().changeEvent(event)
+
+    def _refresh_webengine_surface(self) -> None:
+        """Request a fresh WebEngine backing-store paint after a Windows restore/activation.
+
+        Chromium can retain stale compositor tiles after the window is restored while
+        DirectComposition is disabled. Re-enabling Qt updates and repainting the view
+        is enough to recover the surface without reloading the conversation document.
+        """
+        view = getattr(self, "view", None)
+        if view is None:
+            return
+        try:
+            view.setUpdatesEnabled(False)
+            view.setUpdatesEnabled(True)
+            view.update()
+            view.repaint()
+            QTimer.singleShot(0, view.update)
+            QTimer.singleShot(120, view.update)
+        except RuntimeError:
+            pass
 
     def hideEvent(self, event):
         self._set_window_dragging(False)
@@ -3622,6 +3914,7 @@ class ConversationWindow(QMainWindow):
         self._wake_webengine()
         super().showEvent(event)
         self._apply_window_theme(self.preferences.current())
+        self._refresh_webengine_surface()
 
     def reveal(self):
         self._wake_webengine()
@@ -3636,6 +3929,7 @@ class ConversationWindow(QMainWindow):
         self._set_window_dragging(False)
         self._freeze_timer.stop()
         self.bridge._shutting_down = True
+        self.bridge._context_search_cancel.set()
         for key in list(self.bridge._chat_bursts):
             self.bridge.cancelConversation(key)
         workers = [r.worker for r in self.bridge._runs.values()]
@@ -3646,6 +3940,11 @@ class ConversationWindow(QMainWindow):
             workers.append(self.bridge._legacy_worker)
         for worker in workers:
             worker.cancel()
+        if getattr(self, "browser", None) is not None:
+            try:
+                self.browser.shutdown()
+            except RuntimeError:
+                logger.exception("Browser shutdown failed")
         self.bridge._runs.clear()
         self.bridge._legacy_worker = self.bridge._legacy_busy_id = None
         self.bridge._legacy_pending_approval = self.bridge._legacy_live = None
@@ -3732,7 +4031,7 @@ class ConversationWindow(QMainWindow):
         for name in (
             "file_picker", "folder_picker", "save_file_picker",
             "model_factory", "context_window_factory", "preferences",
-            "preferences_bridge", "review_bridge", "memory_bridge", "usage_bridge",
+            "preferences_bridge", "review_bridge", "memory_bridge", "usage_bridge", "browser_controller",
         ):
             setattr(self.bridge, name, None)
         if app is not None:

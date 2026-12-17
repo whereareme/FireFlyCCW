@@ -77,13 +77,13 @@ window.FireflyCodeEditor = (() => {
     text.scrollLeft = scrollLeft;
   }
 
-  function show(path) {
+  function show(path, tab = {}) {
     hide();
     const panel = $("project-editor"), host = $("editor-mode-tools");
     const text = $("editor-text"), lines = $("editor-lines");
     const buffer = text.closest(".editor-buffer");
     const suffix = suffixOf(path);
-    let unit = indentOf(path, suffix, text.value);
+    let unit = tab.indentUnit || indentOf(path, suffix, text.value);
     const controller = new AbortController();
     const listen = (el, type, fn) => el.addEventListener(type, fn, {signal: controller.signal});
     const bar = document.createElement("div");
@@ -203,6 +203,7 @@ window.FireflyCodeEditor = (() => {
       const label = () => unit === "\t" ? "Tab" : `${unit.length} 空格`;
       const size = button(label(), "切换缩进：2 空格、4 空格、制表符", () => {
         unit = unit === "\t" ? "  " : unit.length === 2 ? "    " : "\t";
+        tab.indentUnit = unit;
         size.textContent = label();
         text.focus({preventScroll: true});
       });

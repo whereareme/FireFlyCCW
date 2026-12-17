@@ -232,7 +232,7 @@ class CodeLedger:
         except OSError:
             return []
         result = []
-        for name in ("AGENTS.md", "CLAUDE.md"):
+        for name in ("AGENTS.md", "CLAUDE.md", ".fireflycw/PROJECT_GUIDE.md"):
             content = self._safe_instruction_file(Path(workspace_root), name, max_chars)
             if content is not None:
                 result.append({"name": name, "content": content})
@@ -274,7 +274,7 @@ class CodeLedger:
         )
         sections = [
             ("锁定红线（必须遵守）", render(locked), 1),
-            ("仓库规范（AGENTS.md / CLAUDE.md）", repo_docs, 2),
+            ("仓库规范与本地项目指引", repo_docs, 2),
             ("构建与测试命令", render(commands), 3),
             ("架构与代码约定", render(conventions), 4),
             ("相关排错备忘", render(pitfalls), 5),

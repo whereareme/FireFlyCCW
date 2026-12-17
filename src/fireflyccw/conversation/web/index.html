@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="code.css">
   <link rel="stylesheet" href="project-editor.css">
   <link rel="stylesheet" href="library.css">
+  <link rel="stylesheet" href="research.css">
   <link rel="stylesheet" href="editor-code.css">
   <link rel="stylesheet" href="editor-writing.css">
   <link rel="stylesheet" href="emoji-picker.css">
@@ -38,6 +39,7 @@
   <script defer src="usage.js"></script>
   <script defer src="memory.js"></script>
   <script defer src="reading.js"></script>
+  <script defer src="research.js"></script>
   <script defer src="library.js"></script>
   <script defer src="novel.js"></script>
   <script defer src="turn-nav.js"></script>
@@ -154,6 +156,10 @@
         </button>
       </div>
       <div class="topbar-right-actions">
+        <button id="browser-window-toggle" type="button" class="icon-button browser-toggle-btn" title="打开内置浏览器" aria-label="打开内置浏览器">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          <span id="browser-status-badge" class="browser-status-badge" hidden aria-hidden="true"></span>
+        </button>
         <button id="writing-pane-toggle" type="button" class="icon-button pane-toggle-btn" title="展开右侧写作面板" aria-label="切换右侧写作面板" aria-expanded="false" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/></svg>
           <span id="writing-pane-badge" class="pane-toggle-badge" hidden aria-hidden="true"></span>
@@ -314,6 +320,22 @@
         <section id="background-run-banner" class="background-run-banner" role="status" aria-live="polite" hidden></section>
         <div class="composer-area">
           <div id="notice" role="status"></div>
+          <section id="code-task" class="code-task" aria-label="当前编程任务" hidden>
+            <div class="code-task-bar">
+              <button type="button" id="code-task-toggle" aria-expanded="false" aria-controls="code-task-panel">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+                <span id="code-task-count"></span>
+                <span id="code-task-status" role="status"></span>
+              </button>
+              <button type="button" id="code-task-review" hidden></button>
+              <button type="button" id="code-task-terminal" hidden>终端</button>
+            </div>
+            <div id="code-task-panel" hidden>
+              <div id="code-task-plan"></div>
+              <div id="code-task-steps"></div>
+              <div id="code-task-files"></div>
+            </div>
+          </section>
           <div id="chat-queued-pill" class="chat-queued-pill" role="status" hidden></div>
           <form id="composer">
             <div id="drop-hint" class="drop-hint" hidden>松开鼠标以上传文件</div>
@@ -429,6 +451,7 @@
                     <span id="writing-mode-sub-label" class="writing-mode-sub-label">普通写作</span>
                     <svg class="writing-mode-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
                   </button>
+                  <button type="button" id="writing-research" class="writing-mode-trigger" aria-haspopup="dialog" hidden>科研助手</button>
                   <div id="writing-mode-popover" class="writing-mode-popover" hidden>
                     <div class="writing-mode-popover-head">
                       <span class="writing-mode-popover-title">写作模式</span>
@@ -545,6 +568,8 @@
             </div>
             <div class="lib-row lib-search">
               <input type="search" id="writing-library-search" placeholder="标题、作者、期刊、DOI、分区" aria-label="搜索文献" autocomplete="off">
+              <button type="button" id="library-filter-toggle" aria-controls="library-filters" aria-expanded="false">筛选与排序</button>
+              <button type="button" id="library-columns-toggle" aria-controls="library-columns" aria-expanded="false">显示列</button>
               <button type="button" id="library-detail-toggle" aria-controls="library-inspector" aria-expanded="false">详情</button>
             </div>
             <div class="lib-row lib-wrap lib-ai-tools">
@@ -554,11 +579,44 @@
             </div>
             <div class="lib-row lib-wrap">
               <button type="button" class="lib-primary" id="writing-library-add">+ 添加文献</button>
+              <button type="button" id="library-research" aria-haspopup="dialog">科研助手</button>
               <button type="button" id="writing-library-connect">连接 Zotero / EndNote</button>
               <button type="button" id="writing-library-sync" disabled>同步全部</button>
               <button type="button" id="library-metrics-btn" aria-haspopup="dialog" aria-controls="library-metrics-dialog">期刊指标库</button>
             </div>
           </header>
+          <form id="library-filters" class="lib-row lib-wrap lib-strip" hidden>
+            <label>年份 <input type="number" name="year_from" min="1" max="9999" placeholder="起始" aria-label="起始年份"></label>
+            <label>至 <input type="number" name="year_to" min="1" max="9999" placeholder="结束" aria-label="结束年份"></label>
+            <select name="quartile" aria-label="分区">
+              <option value="">全部分区</option>
+              <option>Q1</option><option>Q2</option><option>Q3</option><option>Q4</option>
+              <option>1区</option><option>2区</option><option>3区</option><option>4区</option>
+            </select>
+            <select name="attachment" aria-label="附件筛选">
+              <option value="">全部附件状态</option><option value="any">有附件</option>
+              <option value="pdf">有 PDF</option><option value="none">无附件</option>
+            </select>
+            <select name="read_status" aria-label="阅读状态">
+              <option value="">全部阅读状态</option><option value="read">已读</option><option value="unread">未读</option>
+            </select>
+            <select name="sort" aria-label="排序方式">
+              <option value="">默认排序</option><option value="year_desc">年份从新到旧</option><option value="year_asc">年份从旧到新</option>
+              <option value="if_desc">IF 从高到低</option><option value="if_asc">IF 从低到高</option>
+              <option value="created_desc">最近添加</option><option value="created_asc">最早添加</option>
+              <option value="opened_desc">最近阅读</option><option value="updated_desc">最近更新</option>
+            </select>
+            <button type="submit" class="lib-primary">应用</button>
+            <button type="button" id="library-filters-reset">重置</button>
+          </form>
+          <div id="library-columns" class="lib-row lib-wrap lib-strip" hidden>
+            <label><input type="checkbox" value="zh" checked>标题翻译</label>
+            <label><input type="checkbox" value="authors" checked>创建者</label>
+            <label><input type="checkbox" value="journal" checked>期刊与期刊标签</label>
+            <label><input type="checkbox" value="year">年份</label>
+            <label><input type="checkbox" value="if">影响因子</label>
+            <label><input type="checkbox" value="tools" checked>附件与操作</label>
+          </div>
           <div id="library-ai-progress-bar" class="lib-row lib-strip" hidden>
             <progress id="library-ai-progress" aria-label="批量翻译进度"></progress>
             <span id="library-ai-progress-text" class="lib-clip" role="status"></span>
@@ -570,6 +628,8 @@
             <button type="button" id="library-selection-read">标为已读</button>
             <button type="button" id="library-selection-unread">标为未读</button>
             <button type="button" id="library-selection-move">移动到分组</button>
+            <button type="button" id="library-selection-enrich">补全缺失信息</button>
+            <button type="button" id="library-enrich-matches" hidden>补全全部匹配文献</button>
             <button type="button" id="library-selection-push-endnote" hidden>推入 EndNote</button>
             <button type="button" id="library-selection-translate" title="覆盖已选文献的已有标题翻译，包括手动翻译">AI 翻译选中标题</button>
             <button type="button" id="library-selection-qa">多篇对比问答</button>
@@ -582,7 +642,13 @@
             <section class="lib-center" aria-label="文献列表">
               <div id="library-scroll">
                 <table class="lib-table" aria-label="文献及附件">
-                  <thead><tr><th><label class="lib-row"><input id="library-select-all" type="checkbox" aria-label="全选已加载文献">标题</label></th><th>标题翻译</th><th>创建者</th><th>期刊与期刊标签</th><th>附件与操作</th></tr></thead>
+                  <thead><tr>
+                    <th><label class="lib-row"><input id="library-select-all" type="checkbox" aria-label="全选已加载文献">标题</label></th>
+                    <th data-column="zh">标题翻译</th><th data-column="authors">创建者</th><th data-column="journal">期刊与期刊标签</th>
+                    <th data-column="year" hidden><button type="button" data-sort="year">年份</button></th>
+                    <th data-column="if" hidden><button type="button" data-sort="if">IF</button></th>
+                    <th data-column="tools">附件与操作</th>
+                  </tr></thead>
                   <tbody id="library-rows"></tbody>
                 </table>
                 <div class="lib-empty" id="library-empty" hidden></div>
@@ -595,6 +661,7 @@
                    aria-valuemin="260" aria-valuemax="640" title="拖动调整宽度，双击恢复默认"></div>
               <nav class="lib-row lib-inspector-tabs" aria-label="文献详情与问答">
                 <button type="button" id="library-details-tab" aria-controls="library-details-pane" aria-pressed="true">详情与翻译</button>
+                <button type="button" id="library-card-tab" aria-controls="library-card-pane" aria-pressed="false">精读笔记</button>
                 <button type="button" id="library-qa-tab" aria-controls="library-qa-pane" aria-pressed="false">AI 问答</button>
                 <button type="button" id="library-detail-close" aria-label="收起详情">×</button>
               </nav>
@@ -610,7 +677,11 @@
                     </select>
                     <button type="button" id="library-copy">复制引文</button>
                   </section>
-                  <div class="lib-row lib-section"><h3>附件</h3><button type="button" id="library-attach">+ 添加附件</button></div>
+                  <div class="lib-row lib-section lib-wrap"><h3>附件</h3>
+                    <button type="button" id="library-check-duplicates" title="比较全库 DOI、题名和本条目内附件的 SHA-256">文献与附件查重</button>
+                    <button type="button" id="library-attach">+ 添加附件</button>
+                  </div>
+                  <div id="library-duplicate-report" role="status" hidden></div>
                   <div id="library-files"></div>
                   <form id="library-edit-form">
                     <div class="lib-fields"></div>
@@ -627,12 +698,14 @@
                     </section>
                     <div class="lib-row lib-wrap lib-save">
                       <button type="submit" class="lib-primary">保存修改</button>
+                      <button type="button" id="library-metadata" aria-haspopup="dialog" aria-controls="library-metadata-dialog">补全缺失信息</button>
                       <button type="button" id="library-enrich">自动补全 IF/分区</button>
                     </div>
                   </form>
                   <div class="lib-row lib-section" id="library-disposition"></div>
                 </div>
               </div>
+              <section id="library-card-pane" aria-label="精读笔记" hidden></section>
               <section id="library-qa-pane" hidden>
                 <div class="lib-row lib-qa-controls">
                   <button type="button" id="library-qa-model-btn" aria-haspopup="dialog" aria-controls="library-ai-dialog"><span class="lib-clip">解答: 跟随写作</span></button>
@@ -767,6 +840,9 @@
                   <button type="button" id="library-glossary-add" class="lib-primary" aria-expanded="false" aria-controls="library-glossary-editor">+ 添加缩写</button>
                   <button type="button" id="library-glossary-scan">扫描文中缩写</button>
                 </div>
+                <button type="button" id="library-glossary-batch" class="lib-primary"
+                        title="自动扫描，翻译并保存未标记的缩写，跳过已有词条">一键标记并翻译</button>
+                <div id="library-glossary-status" role="status" aria-live="polite"></div>
                 <div id="library-glossary-editor"></div>
                 <details id="library-glossary-suggestions" hidden>
                   <summary></summary>
@@ -1233,11 +1309,12 @@
         </div>
       </div>
       <div class="preference-row">
-        <div><label for="rendering-mode-select">界面渲染模式</label><p>双显卡笔记本或高分屏若遇到界面闪烁，请选择「自动」或「兼容模式」，修改后重启应用生效。</p></div>
+        <div><label for="rendering-mode-select">界面渲染模式</label><p>默认使用硬件加速并禁用 DirectComposition，兼顾流畅滚动与防闪烁。若个别双显卡机型仍出现闪烁，可切换到强兼容模式或 D3D11 兼容模式（软件合成，滚动性能会下降）。修改后重启应用生效。</p></div>
         <select id="rendering-mode-select">
-          <option value="auto">自动（双显卡自动防闪烁，推荐）</option>
-          <option value="compatible">兼容模式（防闪烁，保留桌宠 3D 加速）</option>
-          <option value="hardware">硬件加速（原生 GPU 合成）</option>
+          <option value="auto">自动（硬件加速 + 防闪烁，推荐）</option>
+          <option value="compatible">强兼容模式（OpenGL + 软件合成，仅闪烁机型备用）</option>
+          <option value="d3d11_compatible">D3D11 兼容模式（软件合成，OpenGL 异常时备用）</option>
+          <option value="hardware">原生硬件加速（启用完整 DirectComposition）</option>
         </select>
       </div>
       <div class="preference-row">
@@ -1249,9 +1326,42 @@
         <select id="send-key"><option value="enter">Enter 发送</option><option value="ctrl_enter">Ctrl + Enter 发送</option></select>
       </div>
       <div class="preference-row">
+        <div>
+          <span class="preference-label" id="followup-label">后续消息处理方式</span>
+          <p id="followup-help">任务运行时，后续消息可排队等任务完成，或直接引导当前任务。按 <span id="followup-shortcut">Ctrl + Enter</span> 可仅对本条消息使用另一种方式。</p>
+        </div>
+        <div id="followup-mode" role="radiogroup" aria-labelledby="followup-label" aria-describedby="followup-help">
+          <label><input type="radio" name="followup-mode" value="queue"><span>排队</span></label>
+          <label><input type="radio" name="followup-mode" value="steer" checked><span>引导</span></label>
+        </div>
+      </div>
+      <div class="preference-row">
         <div><label for="launch-at-startup">开机自动启动</label><p id="launch-at-startup-help">登录 Windows 时自动启动 FireFlyCCW 桌面端。</p></div>
         <input id="launch-at-startup" type="checkbox" role="switch">
       </div>
+      <section id="video-runtime-card" class="update-card" aria-labelledby="video-runtime-title" hidden>
+        <div class="update-card-heading">
+          <div><h3 id="video-runtime-title">视频内核（可选）</h3>
+            <p>用于在应用内播放抖音、B 站等网站的视频。下载约 151 MiB，安装后占用约 321 MiB。聊天、桌宠和普通网页无需安装。</p>
+          </div>
+          <span id="video-runtime-badge" class="update-badge"></span>
+        </div>
+        <p id="video-runtime-status" role="status" aria-live="polite"></p>
+        <div class="update-actions">
+          <button type="button" id="video-runtime-install" class="secondary-button">安装视频内核</button>
+          <button type="button" id="video-runtime-toggle" class="text-button"></button>
+        </div>
+      </section>
+      <section id="qt-components" class="update-card" aria-labelledby="qt-components-title" hidden>
+        <h3 id="qt-components-title">可选组件</h3>
+        <div id="qt-reader"></div>
+        <details id="qt-extras">
+          <summary>更多 Qt 组件与开发工具</summary>
+          <p>仅在扩展或开发需要时下载。安装这些库不会新增应用菜单。</p>
+          <div id="qt-tools"></div>
+        </details>
+        <p id="qt-component-status" role="status" aria-live="polite"></p>
+      </section>
       <section id="update-settings-card" class="update-card" aria-labelledby="update-settings-title">
         <div class="update-card-heading">
           <div><h3 id="update-settings-title">软件更新</h3><p>当前版本 <strong id="update-current-version">v0.1.0</strong></p></div>
@@ -1884,7 +1994,7 @@
               <div class="live-watch-target-controls"><select id="avatar-live-watch-target"><option value="screen">整个屏幕（自动跟随当前窗口）</option></select><button type="button" id="avatar-live-watch-refresh-windows" class="secondary-button">刷新窗口</button></div>
             </div>
             <div class="preference-row"><div><label for="avatar-live-watch-pace">陪看节奏</label></div><select id="avatar-live-watch-pace"><option value="quiet">安静（变化大时轻声陪一句，最省 Token）</option><option value="normal">正常（推荐，兼顾剧情连贯与节奏）</option><option value="lively">活泼（高频捕捉精彩瞬间与吐槽）</option></select></div>
-            <div class="preference-row"><div><label for="avatar-live-watch-fullscreen">允许全屏陪看</label><p>开启实时陪看时允许观看全屏游戏与全屏视频（普通自动巡屏仍受上方全屏免打扰控制）。</p></div><input id="avatar-live-watch-fullscreen" type="checkbox" role="switch" checked></div>
+            <div class="preference-row"><div><label for="avatar-live-watch-fullscreen">允许全屏陪看</label><p>全屏陪看时每 4 秒采样一次，自动分析间隔至少 30 秒。若游戏遮住桌宠，请开启桌宠置顶，并将游戏切换为无边框窗口。</p></div><input id="avatar-live-watch-fullscreen" type="checkbox" role="switch" checked></div>
           </div>
           <details id="avatar-live-watch-advanced-drawer" class="provider-drawer avatar-drawer">
             <summary class="provider-drawer-summary"><div class="field-heading"><h3>画面缓冲与关键帧</h3><span id="avatar-live-watch-advanced-summary" class="provider-tag avatar-drawer-meta">4 帧 · 45 秒</span></div><svg class="provider-drawer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
@@ -2652,6 +2762,7 @@
           <select name="model" aria-label="API 档案与模型"></select>
         </label>
         <label class="lib-check"><input type="checkbox" name="zotero">批量翻译时自动覆盖 Zotero 导入的旧翻译</label>
+        <label class="lib-check"><input type="checkbox" name="translate_figure_labels">同时翻译插图中的英文文字（默认关闭，保留原图清晰度）</label>
       </fieldset>
       <fieldset class="lib-model-group">
         <legend>本篇问答 / 解答模型</legend>
@@ -2771,6 +2882,73 @@
       <div id="library-endnote-queue-list" class="lib-endnote-queue"></div>
     </div>
     <p id="library-endnote-sync-status" class="lib-status" role="status" aria-live="polite"></p>
+  </dialog>
+  <dialog id="research-dialog" class="lib-dialog" aria-labelledby="research-title">
+    <header class="lib-row">
+      <h2 id="research-title">科研助手</h2>
+      <span id="research-project" class="lib-muted lib-clip"></span>
+      <button type="button" id="research-close" aria-label="关闭科研助手">×</button>
+    </header>
+    <div id="research-body">
+      <nav aria-label="科研任务">
+        <div id="research-modes">
+          <button type="button" data-research="exemplar">范文学习</button>
+          <button type="button" data-research="audit">论点与证据核验</button>
+          <button type="button" data-research="review">模拟同行评审</button>
+          <button type="button" data-research="idea">思路与创新性</button>
+          <button type="button" data-research="monitor">研究动态追踪</button>
+        </div>
+        <h3>项目报告</h3>
+        <div id="research-history"></div>
+      </nav>
+      <div id="research-content">
+        <form id="research-form">
+          <h2 id="research-name"></h2>
+          <p id="research-help"></p>
+          <section id="research-material">
+            <div class="lib-row"><h3>文献依据</h3><span id="research-count" class="lib-muted"></span></div>
+            <div id="research-selection"></div>
+            <input id="research-search" type="search" autocomplete="off" placeholder="按题名、作者或 DOI 从文献库添加" aria-label="添加文献依据">
+            <div id="research-hits"></div>
+          </section>
+          <div id="research-topics" class="lib-row lib-wrap"></div>
+          <div class="lib-row">
+            <h3><label id="research-label" for="research-text">文稿</label></h3>
+            <button type="button" id="research-import">读取稿件</button>
+            <button type="button" id="research-composer">取写作输入框内容</button>
+          </div>
+          <textarea id="research-text" rows="7" maxlength="120000"></textarea>
+          <div class="lib-row lib-wrap">
+            <button id="research-submit" class="lib-primary" type="submit">开始分析</button>
+            <span id="research-save-note" class="lib-muted">结果自动保存到当前项目</span>
+          </div>
+        </form>
+        <div id="research-result" hidden>
+          <div id="research-actions" class="lib-row lib-wrap"></div>
+          <article id="research-report"></article>
+          <div id="research-papers"></div>
+        </div>
+      </div>
+    </div>
+    <footer class="lib-row">
+      <span id="research-status" role="status" aria-live="polite"></span>
+      <button type="button" id="research-stop" hidden>停止任务</button>
+    </footer>
+  </dialog>
+  <dialog id="library-metadata-dialog" class="lib-dialog lib-collection-dialog" aria-labelledby="library-metadata-title">
+    <header class="lib-row">
+      <h2 id="library-metadata-title">补全缺失信息</h2>
+      <button type="button" id="library-metadata-close" aria-label="关闭">×</button>
+    </header>
+    <div class="lib-dialog-body">
+      <p>从本地 PDF 前两页提取摘要、DOI 和关键词。关键词存入标签，已有字段不会被覆盖。</p>
+      <label class="lib-check"><input type="checkbox" id="library-metadata-online">允许用 DOI 或标题联网补全摘要、作者、期刊和出版信息</label>
+      <div class="lib-row lib-wrap lib-save">
+        <button type="button" id="library-metadata-stop" hidden>停止</button>
+        <button type="button" id="library-metadata-start" class="lib-primary">开始补全</button>
+      </div>
+    </div>
+    <p id="library-metadata-status" class="lib-status" role="status" aria-live="polite"></p>
   </dialog>
   <dialog id="library-collection-dialog" class="lib-dialog lib-collection-dialog" aria-labelledby="library-collection-title">
     <header class="lib-row">

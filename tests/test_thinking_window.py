@@ -760,22 +760,31 @@ class QtTests(unittest.TestCase):
         self.window.show()
         self.until(lambda: stats()["running"])
 
-        # Ambient motion continues on populated chats; only the welcome animation stops.
+        # Start in an idle populated chat so the send burst must restart the ambient loop.
         self.bridge.switchMode("chat")
         self.until(lambda: stats()["mode"] == "chat")
+        self.bridge.newConversation()
+        self.bridge.store.append(self.bridge.active["chat"], "assistant", "已有消息")
+        self.bridge.publish()
+        self.until(lambda: self.js("!document.querySelector('main').classList.contains('empty')"))
+        self.until(lambda: not stats()["running"])
+        self.assertFalse(self.js("window.fireflyAvatarParticles.isRunning()"))
         before = stats()["bursts"]
         self.js("document.getElementById('input').value=''; document.getElementById('composer').requestSubmit()")
         self.assertEqual(stats()["bursts"], before)
         self.js("document.getElementById('input').value='验证发送光蝶'; document.getElementById('composer').requestSubmit()")
         self.until(lambda: stats()["bursts"] == before + 1)
-        self.until(lambda: self.js("!document.querySelector('main').classList.contains('empty')"))
         self.assertTrue(stats()["running"])
+        self.assertGreater(stats()["transientButterflies"], 0)
         self.assertFalse(self.js("window.fireflyAvatarParticles.isRunning()"))
         self.js("document.getElementById('input').value='忙碌时不重复触发'; document.getElementById('composer').requestSubmit()")
         self.assertEqual(stats()["bursts"], before + 1)
         self.gate.set()
         self.until(lambda: self.bridge.worker is None)
-        self.until(lambda: stats()["transientButterflies"] == 0, seconds=8)
+        self.until(lambda: self.js("!window.fireflyAmbientEffects.isRunning()"), seconds=8)
+        self.assertEqual(stats()["sparks"], 0)
+        self.assertEqual(stats()["transientButterflies"], 0)
+        self.assertFalse(self.js("window.fireflyAvatarParticles.isRunning()"))
         self.assertEqual(self.js("JSON.stringify(window.cspViolations)"), "[]")
 
     def test_left_turn_navigator_dots_jump_scroll_and_hide(self):

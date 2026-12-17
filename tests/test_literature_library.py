@@ -794,6 +794,22 @@ class LiteratureLibraryStoreTests(OfflineTest):
         self.assertFalse(store.search_items("冻土"))
         self.assertEqual(store.search_items("堆肥")[0]["id"], paper["id"])
 
+    def test_list_combined_filters_numeric_order_and_match_count(self):
+        store = self.store
+        first = store.add_item("Soil A", year=2023, impact_factor="9.9", jcr_quartile="SCI Q2")
+        second = store.add_item("Soil B", year=2025, impact_factor="10.5", jcr_quartile="SCI Q2")
+        other = store.add_item("Soil C", year=2024, jcr_quartile="SCI Q2")
+        store.set_read_status([other["id"]], True)
+        options = dict(query="soil", year_from=2023, year_to=2025, read_status="unread", quartile="Q2",
+                       attachment="none", sort="if_desc", limit=1)
+        page = store.export_state(**options)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["items"], [second])
+        self.assertEqual(store.export_state(**options, offset=1)["items"], [first])
+        self.assertEqual(store.export_state(**options, offset=2)["total"], 2)
+        self.assertEqual(store.list_items(sort="year_asc", year_to=2023), [first])
+        self.assertEqual([i["title"] for i in store.list_items(sort="if_asc")], ["Soil A", "Soil B", "Soil C"])
+
     def test_recent_trash_restore_permanent_delete_and_empty(self):
         store = self.store
         folder = store.create_collection("Papers")["id"]
@@ -1444,6 +1460,17 @@ class PdfLayoutTests(QtLibraryTest):
                 self.assertAlmostEqual(rect["x"] * 612, left, delta=2)
                 self.assertAlmostEqual((rect["x"] + rect["w"]) * 612, right, delta=2)
 
+    def test_citations_and_numeric_ranges_at_column_top_are_body_text(self):
+        for text in ("2011; Mu et al., 2020b). In thaw slump-affected areas, the organic-rich",
+                     "The samples were treated following Mu et al.",
+                     "precipitation was 400 mm (Wu et al., 2022). The sampling sites covered",
+                     "the latitude range of 34.22 to 34.99 N, the longitude range of 92.44 to"):
+            self.assertFalse(pdf_layout._is_header_footer(dict(x=.06, y=.069, w=.42, h=.01, text=text), .082))
+        self.assertTrue(pdf_layout._is_header_footer(dict(x=.06, y=.069, w=.9, h=.01,
+                                                         text="Remote Sens. 2023, 15, 1628 3 of 19")))
+        self.assertFalse(pdf_layout._TABLE_RE.match("Table S1). The vegetation types were characterized"))
+        self.assertTrue(pdf_layout._TABLE_RE.match("Table S1. Sampling sites"))
+
     def test_two_columns_geometry_block_types_png_and_outline(self):
         page = pdf_layout.extract_pdf_page_layout(self.path, 1, max_image_width=612)
         self.assertFields(page, page_number=1, page_count=2, page_width=612, page_height=792)
@@ -1482,7 +1509,7 @@ class PdfLayoutTests(QtLibraryTest):
         self.assertFields(second, page_number=2, page_count=2, image_data_url="")
         self.assertIn(PAGE_TWO, second["paragraphs"])
         self.assertNotEqual(page["source_hash"], second["source_hash"])
-        self.assertRegex(page["source_hash"], r"^v5:[0-9a-f]{24}$")
+        self.assertRegex(page["source_hash"], r"^v18:[0-9a-f]{24}$")
 
     def layout_blocks(self, rows):
         # Fix the ink bounds independently of QtPdf's font metrics and line splitting.
@@ -1542,6 +1569,124 @@ class PdfLayoutTests(QtLibraryTest):
         self.assertTrue(translatable[1]["text"].endswith("undisturbed soils."))
         self.assertFalse(any("306" in block["text"] or "309" in block["text"] for block in translatable))
 
+    def test_discretionary_hyphen_splits_body_from_footer_and_rejoins_words(self):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QPolygonF
+
+        raw = (
+            "RTS initiation alters hydrology,\n"
+            "and vegetation cover adds substantial sed\ufffe"
+            "iment, carbon, and nutrient fluxes to downstream environ\ufffe"
+            "Published by Copernicus Publications."
+        )
+        boxes_by_text = {
+            "RTS initiation alters hydrology,": QPolygonF(QRectF(310, 700, 240, 10)),
+            "and vegetation cover adds substantial sed": QPolygonF(QRectF(310, 712, 240, 10)),
+            "iment, carbon, and nutrient fluxes to downstream environ": QPolygonF(QRectF(310, 724, 240, 10)),
+            "Published by Copernicus Publications.": QPolygonF(QRectF(48, 760, 360, 10)),
+        }
+
+        class FakeSelection:
+            def __init__(self, rect):
+                self._rect = rect
+
+            def bounds(self):
+                return [self._rect]
+
+        class FakeDoc:
+            def getSelectionAtIndex(self, page_index, start, length):
+                piece = raw[start : start + length]
+                return FakeSelection(boxes_by_text[piece])
+
+        lines = pdf_layout._extract_lines(FakeDoc(), 0, raw, 600.0, 800.0)
+        self.assertEqual(len(lines), 4)
+        blocks = pdf_layout._cluster_blocks(pdf_layout._column_groups(lines))
+        translatable = [b for b in blocks if b["translatable"]]
+        footers = [b for b in blocks if b["kind"] == "header_footer"]
+        self.assertEqual(len(translatable), 1)
+        self.assertEqual(
+            translatable[0]["text"],
+            "RTS initiation alters hydrology, and vegetation cover adds substantial sediment, "
+            "carbon, and nutrient fluxes to downstream environ-",
+        )
+        self.assertEqual([b["text"] for b in footers], ["Published by Copernicus Publications."])
+
+    def test_single_spaced_indented_paragraphs_and_hanging_references_split_cleanly(self):
+        blocks = self.layout_blocks([
+            (.079, .084, .403, .011, "vealed any correlations between RTS position in"),
+            (.079, .099, .403, .011, "the terrain and its size or activity so far (Bernhard"),
+            (.079, .114, .090, .011, "et al., 2022)."),
+            (.096, .130, .386, .011, "RTSs were found across a wide range of slopes,"),
+            (.079, .145, .403, .011, "including on gentle terrain slopes of < 5 degrees."),
+            (.079, .160, .072, .011, "son, 2000)."),
+            (.096, .175, .386, .011, "RTSs occur on a great variety of slope aspects."),
+            (.079, .190, .403, .011, "While some studies reported prevailing orientations,"),
+            (.079, .205, .040, .011, "1969)."),
+        ])
+        self.assertEqual(len(blocks), 3)
+        self.assertTrue(blocks[0]["text"].startswith("vealed any correlations"))
+        self.assertTrue(blocks[1]["text"].startswith("RTSs were found"))
+        self.assertTrue(blocks[2]["text"].startswith("RTSs occur"))
+        self.assertGreater(blocks[1]["line_rects"][0]["x"] - blocks[1]["x"], 0.015)
+
+        refs = self.layout_blocks([
+            (.079, .084, .403, .011, "Huang, L., Lantz, T. C., Fraser, R. H., Willis, M."),
+            (.096, .098, .386, .011, "J., and Schaefer, K.: Accuracy of Deep Learning,"),
+            (.096, .112, .200, .011, "Remote Sens., 2020."),
+            (.079, .126, .403, .011, "Grom, J. and Pollard, W.: High Arctic retrogressive"),
+            (.096, .140, .310, .011, "thaw slump dynamics, 545-550, 2008."),
+        ])
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(refs[0]["text"].startswith("Huang, L.") and refs[0]["text"].endswith("2020."))
+        self.assertTrue(refs[1]["text"].startswith("Grom, J.") and refs[1]["text"].endswith("2008."))
+
+        prose = self.layout_blocks([
+            (.516, .700, .404, .011, "The last publication in which rapid solifluction was"),
+            (.516, .715, .404, .011, "mentioned in connection with the formation of"),
+            (.516, .730, .155, .011, "RTS was by Yershov (1998)."),
+        ])
+        self.assertEqual(len(prose), 1)
+        self.assertTrue(prose[0]["text"].endswith("formation of RTS was by Yershov (1998)."))
+
+    def test_four_column_numbered_table_keeps_columns_and_rows_distinct(self):
+        blocks = self.layout_blocks([
+            (.099, .138, .102, .009, "Most common term"),
+            (.344, .138, .101, .009, "Other related terms"),
+            (.590, .138, .060, .009, "Description"),
+            (.835, .138, .062, .009, "Presence in"),
+            (.835, .150, .050, .009, "stabilized RTSs"),
+            (.099, .200, .227, .009, "1. Headwall (Kerfoot, 1969; Egginton,"),
+            (.099, .212, .180, .009, "1976; Burn and Friele, 1989)"),
+            (.359, .201, .207, .009, "– Backwall (Lamothe and St-Onge,"),
+            (.373, .213, .140, .009, "1961; Worsley, 1999)"),
+            (.590, .200, .228, .009, "A steep retreating wall consisting of"),
+            (.590, .212, .190, .009, "ablating ice at the back of the RTS"),
+            (.835, .202, .008, .006, "−"),
+            (.099, .240, .227, .009, "2. Slump floor (Mackay, 1966;"),
+            (.099, .252, .160, .009, "Lewkowicz, 1987a)"),
+            (.590, .240, .223, .009, "The low angle to horizontal area of"),
+            (.590, .252, .120, .009, "the hollow's bottom"),
+            (.835, .242, .008, .006, "+"),
+            (.099, .275, .227, .009, "3. Mudflow (Lamothe and St-Onge, 1961;"),
+            (.099, .287, .190, .009, "Egginton, 1976; Lewkowicz, 1987a)"),
+            (.359, .276, .200, .009, "– Earthflow/mudflow (Leibman et al.,"),
+            (.373, .288, .030, .009, "2014)"),
+            (.590, .275, .227, .009, "The meltwater stream that carries"),
+            (.590, .287, .180, .009, "thawed viscous sediment downslope"),
+            (.835, .277, .008, .006, "−"),
+        ])
+        texts = [b["text"] for b in blocks]
+        self.assertIn("1. Headwall (Kerfoot, 1969; Egginton, 1976; Burn and Friele, 1989)", texts)
+        self.assertIn("– Backwall (Lamothe and St-Onge, 1961; Worsley, 1999)", texts)
+        self.assertIn("2. Slump floor (Mackay, 1966; Lewkowicz, 1987a)", texts)
+        self.assertIn("3. Mudflow (Lamothe and St-Onge, 1961; Egginton, 1976; Lewkowicz, 1987a)", texts)
+        self.assertIn("– Earthflow/mudflow (Leibman et al., 2014)", texts)
+        self.assertIn("A steep retreating wall consisting of ablating ice at the back of the RTS", texts)
+        self.assertIn("The low angle to horizontal area of the hollow's bottom", texts)
+        self.assertIn("The meltwater stream that carries thawed viscous sediment downslope", texts)
+        self.assertFalse(any("Headwall" in t and "Backwall" in t for t in texts))
+        self.assertFalse(any("Slump floor" in t and "Mudflow" in t for t in texts))
+
     def test_raised_first_line_of_justified_body_does_not_start_a_title_pair(self):
         for height, first in [
             (.014, "Abstract Permafrost soils store large amounts of carbon"),
@@ -1557,6 +1702,60 @@ class PdfLayoutTests(QtLibraryTest):
                 ])
                 self.assertFields(block, kind="paragraph", text=" ".join(parts))
                 self.assertEqual(len(block["line_rects"]), 3)
+
+    def test_sentence_case_cover_title_keeps_hyphen_and_excludes_authors(self):
+        rows = [
+            (.154, .206, .514, .0216, "Spatiotemporal dynamics and driving"),
+            (.154, .232, .676, .0216, "mechanisms of net ecosystem productivity in the"),
+            (.154, .257, .676, .0216, "retrogressive thaw slump regions of the Qinghai-"),
+            (.153, .282, .214, .0168, "Tibetan Plateau"),
+            (.154, .319, .646, .0144, "Hongzhe Lia,b,c, Yi Hea,b,c and Qing Zhud"),
+        ]
+        rows.extend((.154, .342 + .014 * i, .65, .011, "Faculty of Earth Sciences") for i in range(6))
+        title, authors, affiliation = self.layout_blocks(rows)
+        self.assertFields(title, kind="heading", align="left", text=(
+            "Spatiotemporal dynamics and driving mechanisms of net ecosystem productivity in the "
+            "retrogressive thaw slump regions of the Qinghai-Tibetan Plateau"))
+        self.assertEqual(len(title["line_rects"]), 4)
+        self.assertFields(authors, text=rows[4][-1], translatable=False)
+        self.assertTrue(affiliation["translatable"])
+
+    def test_cover_title_and_wide_first_line_indents_reuse_split_translations(self):
+        rows = [
+            (.06048, .14135, .8265, .02138, "Digital Mapping of Soil Organic Carbon Using UAV Images"),
+            (.06048, .16392, .73243, .02138, "and Soil Properties in a Thermo-Erosion Gully on the"),
+            (.0588, .18649, .21502, .01544, "Tibetan Plateau"),
+            (.06048, .22093, .41829, .01307, "Mengkai Ding 1,2 , Xiaoyan Li 1,2,* and Zongyi Jin 1"),
+            (.28054, .63429, .11255, .00950, "1. Introduction"),
+            (.31582, .65329, .62324, .01188, "Soil has a crucial influence on"),
+            (.28054, .66755, .66020, .01069, "the regional and global carbon cycle."),
+            (.31582, .68299, .62324, .01188, "Digital soil mapping is widely employed"),
+            (.27886, .69843, .66020, .01069, "due to its efficiency and accuracy."),
+        ]
+        rows.extend((.28, .76 + .015 * i, .64, .01069, "We measured soil carbon.") for i in range(6))
+        blocks = self.layout_blocks(rows)
+        title, authors, heading, first, second = blocks[:5]
+        self.assertFields(title, kind="heading", text=" ".join(r[-1] for r in rows[:3]))
+        self.assertFalse(authors["translatable"])
+        self.assertEqual([len(b["line_rects"]) for b in (title, first, second)], [3, 2, 2])
+        self.assertFields(heading, kind="heading", text="1. Introduction")
+        old = library_ai._layout_output(blocks)
+        for i, split, head, tail in [(4, 7, "制图", "效率高"), (3, 5, "土壤影响", "碳循环"),
+                                     (0, 1, "制图——", "青藏高原")]:
+            entry = old[i]
+            old[i:i+1] = [
+                dict(entry, source=entry["source"].removesuffix(rows[split+1][-1]).strip(),
+                     line_rects=entry["line_rects"][:-1], translation=head),
+                dict(entry, source=rows[split+1][-1], kind="paragraph",
+                     line_rects=entry["line_rects"][-1:], translation=tail),
+            ]
+        store = Mock()
+        store.get_pdf_translation.side_effect = [None, {"blocks": old}]
+        store.get_attachment.return_value = {"item_id": "item"}
+        store.get_item.return_value = {"title": title["text"], "title_zh": "青藏高原土壤有机碳制图"}
+        result = library_ai.cached_layout_translation(store, "pdf", {"page_number": 1, "blocks": blocks}, "v18:test")
+        self.assertEqual([result["blocks"][i]["translation"] for i in (0, 3, 4)],
+                         ["青藏高原土壤有机碳制图", "土壤影响碳循环", "制图效率高"])
 
     def test_centered_two_line_cover_title_merges_across_different_indents(self):
         # The gap exceeds the normal left-aligned heading threshold; both rows center on x=.5.
@@ -1663,6 +1862,244 @@ class PdfLayoutTests(QtLibraryTest):
                          "nd soil samples we")
         self.assertEqual(context(raw, "Second soil samples"), "Second soil samples were wet.")
         self.assertEqual(context(raw, "missing"), "")
+
+    def test_table_vertical_columns_band_split_and_horizontal_rule_breaks(self):
+        import numpy as np
+
+        # Multi-column ruled table with rotated vertical columns above 2-column prose.
+        rows = [
+            (.079, .084, .695, .010, "Table 2. Comparison of processes and terminology."),
+            (.094, .113, .108, .009, "Main physical process"),
+            (.232, .113, .062, .007, "Process term"),
+            (.563, .113, .094, .009, "Resulting landform"),
+            (.225, .129, .009, .095, "North American literature"),
+            (.272, .129, .009, .065, "Russian literature"),
+            (.398, .131, .124, .006, "North American literature"),
+            (.717, .131, .084, .006, "Russian literature"),
+            (.225, .242, .010, .118, "Thermokarst (in wide definition)"),
+            (.272, .242, .010, .149, "Thermodenudation (in narrow definition)"),
+            (.094, .243, .081, .008, "Mass wasting on"),
+            (.094, .255, .087, .008, "seasonal ice at base"),
+            (.094, .293, .081, .008, "Mass wasting on"),
+            (.094, .304, .092, .008, "massive ground ice"),
+            (.319, .243, .118, .008, "Active layer detachment"),
+            (.319, .255, .057, .008, "(ALD) slide"),
+            (.469, .243, .107, .008, "Shallow, relatively dry"),
+            (.469, .293, .076, .008, "Deep, saturated"),
+            (.618, .243, .112, .008, "Cryogenic translational"),
+            (.618, .255, .044, .007, "landslide"),
+            (.618, .293, .099, .008, "Cryogenic earthflow"),
+            (.769, .243, .132, .008, "Can trigger massive ground"),
+            (.769, .255, .059, .008, "ice exposure"),
+            (.769, .293, .120, .008, "Initial stage of formation"),
+            # Two-column body text below the table (separated by vertical band gap >= 0.038).
+            (.079, .753, .403, .011, "The definitions of thermocirque are based on morphology"),
+            (.079, .767, .403, .011, "Fig. 1 in Swanson and Nolan, 2018), while its mudflow"),
+            (.079, .781, .320, .011, "reaches the neighboring water body."),
+            (.516, .753, .253, .011, "4.4 RTS definition in the Glossary"),
+            (.516, .785, .405, .011, "Recent mapping studies across permafrost regions"),
+            (.516, .799, .380, .011, "show wide variability in landform morphology."),
+        ]
+        lines = [
+            {"id": f"l{i}", "text": text, "x": x, "y": y, "w": w, "h": h, "start_idx": i * 20, "end_idx": i * 20 + len(text)}
+            for i, (x, y, w, h, text) in enumerate(rows)
+        ]
+        # Synthetic ink bitmap with a horizontal table rule strictly between y=0.263 and y=0.293
+        # and a baseline bleed right at y=0.251 (must NOT falsely split wrapped lines).
+        ink = np.zeros((500, 400), dtype=bool)
+        ink[140:142, 30:370] = True  # y=0.280..0.284 -> splits Col 1 row 1 vs row 2
+        ink[125, 35:80] = True       # y=0.250 (inside line 1 y=0.243..0.251) -> must NOT split row 1
+        groups = [pdf_layout._merge_fragments(g, 595.0) for g in pdf_layout._column_groups(lines)]
+        blocks = pdf_layout._cluster_blocks(groups, 595.0, ink=ink)
+        texts = [b["text"] for b in blocks]
+
+        self.assertIn("Main physical process", texts)
+        self.assertIn("Process term", texts)
+        self.assertIn("Mass wasting on seasonal ice at base", texts)
+        self.assertIn("Mass wasting on massive ground ice", texts)
+        self.assertIn("Active layer detachment (ALD) slide", texts)
+        self.assertIn("Shallow, relatively dry", texts)
+        self.assertIn("Deep, saturated", texts)
+        verticals = [b for b in blocks if b.get("vertical")]
+        self.assertEqual([b["text"] for b in verticals], [
+            "North American literature",
+            "Thermokarst (in wide definition)",
+            "Russian literature",
+            "Thermodenudation (in narrow definition)",
+        ])
+        self.assertTrue(all(b["kind"] == "paragraph" for b in verticals))
+        # Mid-sentence "Fig. 1 in Swanson..." stays inside the body paragraph, not a figure_caption.
+        body_match = [b for b in blocks if "Fig. 1 in Swanson" in b["text"]]
+        self.assertEqual(len(body_match), 1)
+        self.assertEqual(body_match[0]["kind"], "paragraph")
+        self.assertIn("The definitions of thermocirque", body_match[0]["text"])
+
+    def test_selection_boxes_preserves_zero_height_dash_glyphs(self):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPolygonF
+
+        dash_poly = QPolygonF([QPointF(279.0, 273.0), QPointF(283.0, 273.0), QPointF(283.0, 273.0)])
+        word_poly = QPolygonF([QPointF(368.0, 270.0), QPointF(409.0, 270.0), QPointF(409.0, 276.0), QPointF(368.0, 276.0)])
+        selection = SimpleNamespace(bounds=lambda: [dash_poly, word_poly])
+        boxes = pdf_layout._selection_boxes(selection)
+        self.assertEqual(len(boxes), 2)
+        self.assertAlmostEqual(boxes[0].left(), 279.0)
+        self.assertGreater(boxes[0].height(), 0.0)
+        self.assertAlmostEqual(boxes[1].left(), 368.0)
+
+    def test_annotate_superscripts_tags_raised_citations_and_ignores_normal_or_subscript_numbers(self):
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QPolygonF
+
+        def poly(x, y, w, h):
+            return QPolygonF([QPointF(x, y), QPointF(x + w, y), QPointF(x + w, y + h), QPointF(x, y + h)])
+
+        content = "CO2 flux in land area1 and meters2–4 with Fig. S21 and datasets2,8,9."
+        # Map character ranges to synthetic PDF glyph boxes:
+        # "2" in CO2 is lowered subscript; "1", "2–4", "2,8,9" are raised smaller superscripts; "21" is normal height.
+        boxes_by_text = {
+            "2": [poly(52, 556, 3, 4)],         # subscript in CO2 (y=556..560 > host 553..559)
+            "O": [poly(46, 553, 6, 6)],
+            "a": [poly(120, 554, 5, 5)],
+            "1": [poly(126, 552, 3, 4)],        # raised superscript (bot=556 vs 559)
+            "s": [poly(170, 554, 5, 5)],
+            "2–4": [poly(176, 552, 8, 4)],      # raised range
+            "S": [poly(220, 553, 5, 6)],
+            "21": [poly(225, 553, 7, 6)],       # normal inline number (same height & baseline as S)
+            "2,8,9": [poly(280, 552, 11, 4)],   # raised comma list
+        }
+        line_bounds = [
+            QRectF(40, 553, 240, 8),
+            QRectF(52, 556, 3, 4),
+            QRectF(126, 552, 3, 4),
+            QRectF(176, 552, 8, 4),
+            QRectF(280, 552, 11, 4),
+        ]
+
+        class FakeDoc:
+            def getSelectionAtIndex(self, page_index, start, length):
+                sub = content[start:start + length]
+                if sub in boxes_by_text:
+                    return SimpleNamespace(bounds=lambda: boxes_by_text[sub])
+                return SimpleNamespace(bounds=lambda: [poly(100, 553, 6, 6)])
+
+        tagged = pdf_layout._annotate_superscripts(FakeDoc(), 0, 0, content, line_bounds)
+        self.assertEqual(
+            tagged,
+            "CO₂ flux in land area<sup>1</sup> and meters<sup>2–4</sup> with Fig. S21 and datasets<sup>2,8,9</sup>.",
+        )
+
+    def test_unnumbered_subheading_splits_from_following_paragraph_and_keeps_numbered_references_paragraph(self):
+        blocks = self.layout_blocks([
+            (.067, .240, .427, .010, "Similar patterns were observed for total carbon stocks across all sites."),
+            (.067, .254, .320, .010, "These differences were not statistically significant."),
+            (.067, .282, .336, .010, "Alterations in CO2 and CH4 fluxes induced by RTS"),
+            (.067, .296, .427, .010, "RTS also markedly altered CO2 flux dynamics in alpine grasslands."),
+            (.067, .310, .425, .010, "Measurements using static closed-chamber methods revealed clear patterns."),
+            (.067, .340, .091, .011, "References"),
+            (.067, .356, .427, .010, "1. Obu, J. et al. Northern Hemisphere permafrost map based on TTOP"),
+            (.067, .370, .280, .010, "modelling. Earth Sci. Rev. 193, 299–316 (2019)."),
+        ])
+        self.assertEqual([(b["kind"], b["text"]) for b in blocks], [
+            ("paragraph", "Similar patterns were observed for total carbon stocks across all sites. "
+                          "These differences were not statistically significant."),
+            ("heading", "Alterations in CO2 and CH4 fluxes induced by RTS"),
+            ("paragraph", "RTS also markedly altered CO2 flux dynamics in alpine grasslands. "
+                          "Measurements using static closed-chamber methods revealed clear patterns."),
+            ("heading", "References"),
+            ("paragraph", "1. Obu, J. et al. Northern Hemisphere permafrost map based on TTOP "
+                          "modelling. Earth Sci. Rev. 193, 299–316 (2019)."),
+        ])
+        # Narrow trailing punctuation (e.g. ";" after a superscript) must never trigger vertical-line splitting.
+        self.assertFalse(pdf_layout._is_vertical_line({"x": .492, "y": .539, "w": .0017, "h": .0063, "text": ";"}))
+        self.assertTrue(pdf_layout._is_vertical_line(
+            {"x": .225, "y": .129, "w": .0084, "h": .0955, "text": "North American literature"}
+        ))
+
+    def test_layout_translation_preserves_and_restores_superscript_citations(self):
+        cleaned = library_ai._clean_layout_translation(
+            "陆地面积<sup>1</sup>，储量约为 1035 ± 150 Pg<sup>2–4</sup>，影响 CO<sub>2</sub> 排放<sup>12,17,18</sup>。"
+        )
+        self.assertEqual(
+            cleaned,
+            "陆地面积<sup>1</sup>，储量约为 1035 ± 150 Pg<sup>2–4</sup>，影响 CO₂ 排放<sup>12,17,18</sup>。",
+        )
+        source = "land area<sup>1</sup>, meters<sup>2–4</sup>, heterogeneity<sup>10,11</sup>, alone<sup>14,18,19</sup>."
+        dropped = "陆地面积1，储量 1035 ± 150 Pg2–4，基质异质性10,11以及高达40%14,18,19。"
+        self.assertEqual(
+            library_ai._restore_dropped_superscripts(source, dropped),
+            "陆地面积<sup>1</sup>，储量 1035 ± 150 Pg<sup>2–4</sup>，基质异质性<sup>10,11</sup>以及高达40%<sup>14,18,19</sup>。",
+        )
+
+    def test_translate_figure_labels_defaults_off_and_toggles_cleanly(self):
+        with open_library_store(self.root) as store:
+            self.assertFalse(store.get_ai_settings().get("translate_figure_labels", False))
+            with self.assertRaises(ValueError):
+                store.save_ai_settings({"translate_figure_labels": "yes"})
+            saved = store.save_ai_settings({"translate_figure_labels": True})
+            self.assertTrue(saved.get("translate_figure_labels"))
+            _, att = add_pdf(store)
+            layout = {
+                "page_number": 1, "page_count": 2, "source_hash": "v12:" + "a" * 24, "raw_text": "Fig. 1. Caption.",
+                "blocks": [
+                    {"id": "b0", "kind": "figure_label", "in_figure": True, "translatable": True,
+                     "text": "Active layer", "x": .2, "y": .1, "w": .2, "h": .02, "line_rects": []},
+                    {"id": "b1", "kind": "figure_caption", "translatable": True,
+                     "text": "Fig. 1. Permafrost schematic.", "x": .1, "y": .5, "w": .8, "h": .03, "line_rects": []},
+                ],
+            }
+            seen = []
+
+            def fake_invoke(messages):
+                rows = json.loads(messages[-1].content)
+                seen.append([r["id"] for r in rows])
+                return json.dumps({"blocks": [{"id": r["id"], "translation": "译:" + r["text"]} for r in rows]})
+
+            model = Mock()
+            model.invoke.side_effect = fake_invoke
+            res_default = library_ai.translate_pdf_layout_blocks(
+                model, store, att, layout, translate_figure_labels=False,
+            )
+            self.assertEqual(seen[-1], ["b1"])
+            self.assertEqual(res_default["blocks"][0]["translation"], "")
+            self.assertEqual(res_default["blocks"][1]["translation"], "译:Fig. 1. Permafrost schematic.")
+            cached_default = library_ai.translate_pdf_layout_blocks(
+                model, store, att, layout, translate_figure_labels=False,
+            )
+            self.assertTrue(cached_default["cached"])
+            self.assertEqual(len(seen), 1)
+            res_with_fig = library_ai.translate_pdf_layout_blocks(
+                model, store, att, layout, translate_figure_labels=True,
+            )
+            self.assertFalse(res_with_fig["cached"])
+            self.assertEqual(seen[-1], ["b0", "b1"])
+            self.assertEqual(res_with_fig["blocks"][0]["translation"], "译:Active layer")
+            store.save_ai_settings({"translate_figure_labels": False})
+            self.assertFalse(store.get_ai_settings().get("translate_figure_labels", False))
+
+    def test_display_math_equations_and_fraction_fragments_are_not_translatable(self):
+        blocks = self.layout_blocks([
+            (.067, .359, .429, .010, "Gas fluxes were calculated according to an established equation:"),
+            (.202, .401, .053, .016, "F = ρ × V"),
+            (.245, .401, .074, .021, "A × P × T0"),
+            (.272, .415, .015, .010, "P0"),
+            (.309, .400, .049, .022, "T × dCt"),
+            (.341, .413, .015, .009, "dt"),
+            (.480, .407, .014, .010, "ð1Þ"),
+            (.067, .440, .427, .011, "Where F is gas flux and P and T are average pressure and temperature."),
+        ])
+        prose = {
+            "Gas fluxes were calculated according to an established equation:",
+            "Where F is gas flux and P and T are average pressure and temperature.",
+        }
+        eq_blocks = [b for b in blocks if b["text"] not in prose]
+        self.assertGreaterEqual(len(eq_blocks), 4)
+        for block in eq_blocks:
+            self.assertFalse(block["translatable"], block["text"])
+            self.assertNotEqual(block["kind"], "heading", block["text"])
+        by_text = {b["text"]: b for b in blocks}
+        for sentence in prose:
+            self.assertTrue(by_text[sentence]["translatable"])
 
 
 class LibraryAiTests(QtLibraryTest):
@@ -1842,6 +2279,20 @@ class LibraryAiTests(QtLibraryTest):
         self.assertEqual(self.model.invoke.call_count, 2)
         self.assertEqual(self.store.get_pdf_translation(attachment["id"], 1)["translated_text"], "重译")
 
+    def test_untranslated_body_is_retried_and_never_saved_as_complete(self):
+        text = "The sampling sites covered the latitude range of the study area."
+        _, att = add_pdf(self.store, pages=(text,))
+        page = pdf_layout.extract_pdf_page_layout(att["file_path"], 1, include_image=False)
+        args = self.model, self.store, att, page
+        echoed = json.dumps({"blocks": [{"id": page["blocks"][0]["id"], "translation": text}]})
+        self.model.invoke.side_effect = [echoed, '{"blocks":[]}']
+        with self.assertRaisesRegex(library_ai.LibraryAiError, "漏译"):
+            library_ai.translate_pdf_layout_blocks(*args)
+        self.assertIsNone(self.store.get_pdf_translation(att["id"], 1))
+        self.model.invoke.side_effect = [echoed, json.dumps({"blocks": [
+            {"id": page["blocks"][0]["id"], "translation": "采样点覆盖研究区的纬度范围。"}]})]
+        self.assertEqual(library_ai.translate_pdf_layout_blocks(*args)["translated_text"], "采样点覆盖研究区的纬度范围。")
+
     def test_layout_translation_by_kind_preserves_geometry_across_cache_and_force(self):
         att = add_layout_pdf(self.store)
         page = pdf_layout.extract_pdf_page_layout(att["file_path"], 1, include_image=False)
@@ -2009,7 +2460,7 @@ class LibraryAiTests(QtLibraryTest):
 
     def test_selection_action_prompts_and_cleanup(self):
         self.model.invoke.return_value = "CO<sub>2</sub> 通量"
-        for action, instruction in [("translate", "精确翻译"), ("explain", "解释选文"), ("summary", "概括选文")]:
+        for action, instruction in [("translate", "精确翻译"), ("explain", "解释选文"), ("summary", "概括选文"), ("term", "中文专业译名")]:
             with self.subTest(action=action):
                 answer = library_ai.translate_text_selection(self.model, " flux ", action=action, paper_title=TITLE)
                 self.assertEqual(answer, "CO₂ 通量")
@@ -2984,6 +3435,73 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertFalse(json.loads(bridge.openAttachment(linked["id"]))["ok"])
         self.assertEqual(self.events, ["library"] * 5)
 
+    def test_read_summary_uses_read_view_and_page_two_without_replaying_old_turn(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from fireflyccw.runtime import open_agent
+
+        with open_library_store(self.root) as store:
+            item_id, att = add_pdf(store, title="Permafrost thaw")
+            store.update_item(item_id, abstract="")
+            store.save_pdf_translation(att["id"], 2, source_hash="test", source_text="",
+                                       translated_text="摘要\n" + "热融滑塌改变高寒草地生态系统碳收支。" * 3)
+            store.add_pdf_annotation(att["id"], 2, "Carbon balance", note="关注演化阶段")
+            trash = store.add_item("Trashed")["id"]
+            store.set_read_status([item_id, trash], True)
+            store.trash_item(trash)
+            store.add_item("Unread")
+        search = next(t for t in library_tools(self.root) if t.name == "search_literature_library")
+        self.assertEqual(search.invoke({"read_status": "unread"})["total"], 1)
+        self.assertEqual(search.invoke({"limit": 1})["next_offset"], 1)
+        calls = []
+
+        class SummaryModel(OfflineModel):
+            def _generate(self, messages, **kwargs):
+                calls.append(messages)
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="已读一篇"))])
+
+        conversation = {"id": "retry", "mode": "writing", "project_id": "alpha"}
+        prompt = "帮我总结已阅读的文献"
+        with open_agent("writing", data_root=self.root, project="alpha", session="retry",
+                        memory_enabled=False, model=SummaryModel()) as (agent, config):
+            agent.update_state(config, {"messages": [
+                HumanMessage(id="ui-7", content=prompt), AIMessage(content="旧输出" * 15000),
+                HumanMessage(id="ui-8", content="另一个问题"), AIMessage(content="之后的答复"),
+            ]})
+        worker = window.RequestWorker(conversation, prompt, SummaryModel(), self.root, None,
+                                      message_id=7, attachments=[], is_retry=True, context_window=32000)
+        self.assertEqual(worker._request(None), ("已读一篇", ""))
+        messages, = calls
+        self.assertNotIn("旧输出", str(messages))
+        result = json.loads(messages[-1].text.split("文献库资料\n")[1])
+        self.assertEqual(result["total"], 1)
+        row, = result["items"]
+        self.assertFields(row, id=item_id, source="PDF 第2页摘要译文")
+        self.assertIn("热融滑塌", row["excerpt"])
+        self.assertIn("关注演化阶段", row["reading_notes"])
+
+    def test_writing_repeated_lookup_leaves_room_for_final_answer(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from fireflyccw.runtime import open_agent
+
+        class RepeatLookup(OfflineModel):
+            def _generate(self, messages, **kwargs):
+                if "本轮写作工具操作已结束" in messages[0].text:
+                    reply = AIMessage(content="已根据现有材料整理")
+                else:
+                    reply = AIMessage(content="", tool_calls=[{
+                        "name": "query_reading_notes", "args": {}, "id": str(len(messages)),
+                    }])
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+
+        with open_agent("writing", data_root=self.root, project="alpha", model=RepeatLookup(),
+                        memory_enabled=False, take_steering=lambda: []) as (agent, config):
+            result = agent.invoke({"messages": [{"role": "user", "content": "整理项目笔记"}]},
+                                  {**config, "recursion_limit": 42})
+        self.assertGreater(len(result["messages"]), 3)
+        self.assertEqual(result["messages"][-1].content, "已根据现有材料整理")
+
     def test_agent_tools_share_records_across_projects_and_notify_only_on_writes(self):
         tools = {tool.name: tool for tool in library_tools(self.root, "alpha", on_change=self.events.append)}
         labels = {"search_literature_library": "检索文献库", "get_library_item": "查看文献详情",
@@ -3470,6 +3988,153 @@ class LibraryWebUITests(QtLibraryTest):
         self.assertEqual(self.values(active, "n.title"), [filename])
 
     @pytest.mark.usefixtures("library_tmp_path")
+    def test_combined_filters_columns_and_paging(self):
+        self.start_window()
+        with open_library_store(self.window.bridge.root) as store:
+            for i in range(201):
+                store.add_item(f"Paper {i}", year=1800 + i, auto_enrich_metrics=False)
+        self.click("#writing-library-toggle")
+        self.click("#library-select-all")
+        self.click("#library-enrich-matches")
+        self.wait("$('library-metadata-dialog').open && $('library-metadata-title').textContent.includes('201')")
+        self.click("#library-metadata-close")
+        self.click("#library-selection-clear")
+        self.click("#library-more")
+        self.wait("document.querySelectorAll('#library-rows .lib-item').length === 201")
+        self.click("#library-filter-toggle")
+        self.js("""$('library-filters').elements.year_from.value = '1999';
+                   $('library-filters').elements.sort.value = 'year_asc'""")
+        self.click('#library-filters [type="submit"]')
+        self.wait("document.querySelectorAll('#library-rows .lib-item').length === 2")
+        self.assertEqual(self.values("#library-rows .lib-paper"), ["Paper 199", "Paper 200"])
+        self.click("#library-columns-toggle")
+        self.click('#library-columns [value="year"]')
+        self.click('.lib-table [data-sort="year"]')
+        self.wait("document.querySelector('#library-rows .lib-paper').textContent === 'Paper 200'")
+        self.click('#library-columns [value="year"]')
+        self.click("#library-filters-reset")
+        self.wait("document.querySelectorAll('#library-rows .lib-item').length === 200")
+
+    def test_research_library_to_writing(self):
+        from fireflyccw.writing import research, research_monitor
+
+        self.start_reader_window()
+        root, project = self.window.bridge.root, self.window.bridge.active_project
+        with open_library_store(root) as store:
+            add_pdf(store, pages=(PAGE_ONE, PAGE_TWO, PAGE_ONE))
+
+        def submit():
+            self.click("#research-submit")
+            self.wait("!$('research-submit').disabled")
+            self.assertFalse(self.js("$('research-result').hidden"), self.js("$('research-status').textContent"))
+
+        self.model.invoke.return_value = json.dumps({
+            "story": {"observation": "先说明采样设计", "advice": "明确空间重复", "page": 1, "quote": PAGE_ONE}})
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-paper")
+        self.click("#library-research")
+        submit()
+        self.click("#research-actions .lib-primary")
+        self.wait("$('research-actions').textContent.includes('取消默认范文')")
+        tool = research.research_tool(root, project)
+        self.assertIn(PAGE_ONE, tool.invoke({"default_exemplar": True})["markdown"])
+        self.assertEqual(research.research_tool(root, "other").invoke({"default_exemplar": True}), {"exemplar": None})
+
+        self.click("[data-research=audit]")
+        self.js("$('research-text').value='Methane decreased.'")
+        self.model.invoke.return_value = json.dumps({"claims": [
+            {"claim": "Methane decreased.", "verdict": "支持", "risk": "低",
+             "evidence": [{"source": 1, "page": 2, "quote": PAGE_TWO}]}]})
+        submit()
+        self.assertIn(PAGE_TWO, self.js("$('research-report').textContent"))
+        self.click("#research-papers button")
+        self.wait("!$('library-reader-view').hidden && $('library-pdf-page').value === '2'")
+        self.click("#writing-projects-tab")
+        self.click("#writing-research")
+        self.click("[data-research=review]")
+        draft = Path(root) / "draft.txt"
+        draft.write_text("冻土区甲烷排放变化。", encoding="utf-8")
+        self.window.library.file_picker = lambda *args: str(draft)
+        self.click("#research-import")
+        self.wait("$('research-text').value.includes('甲烷')")
+        self.model.invoke.return_value = "## 统计评审\n\n检查重复观测。"
+        submit()
+        self.assertIn("检查重复观测", self.js("$('research-report').textContent"))
+        self.click("[data-research=idea]")
+        self.js("$('research-text').value='比较滑塌不同阶段'")
+        self.model.invoke.side_effect = ["比较碳库", "需排除侵蚀搬运"]
+        submit()
+        self.assertIn("需排除侵蚀搬运", self.js("$('research-report').textContent"))
+
+        self.click("[data-research=monitor]")
+        self.click("#research-topics button")
+        with patch.object(research_monitor, "execute_literature_search", return_value={
+                "ok": True, "source": "openalex", "results": [
+                    {"title": "Thaw slumps", "doi": "10.1234/slump", "year": 2026}]}):
+            submit()
+        self.click("#research-actions .lib-primary")
+        self.wait("$('research-actions').textContent.includes('停止每日更新')")
+        self.assertIn("热融滑塌", tool.invoke({})["watches"])
+        self.click("#research-actions .lib-primary")
+        self.wait("$('research-actions').textContent.includes('每天自动更新')")
+        self.assertFalse(tool.invoke({})["watches"])
+        self.click("#research-papers button")
+        self.wait("$('research-status').textContent.includes('已加入文库')")
+        self.click("#research-close")
+        self.click("#writing-research")
+        self.wait("$('research-history').childElementCount === 5")
+        self.click("#research-history button")
+        self.wait("$('research-actions').textContent.includes('取消默认范文')")
+        self.click("#research-actions button:nth-child(2)")
+        self.wait("$('input').value.includes('get_research_report')")
+        self.assertEqual(len(tool.invoke({})["reports"]), 5)
+
+    def test_card_preview_evidence_save_and_export(self):
+        self.start_reader_window()
+        with open_library_store(self.window.bridge.root) as store:
+            item_id, att = add_pdf(store)
+        self.model.invoke.return_value = json.dumps({
+            "results": {"text": "排放量下降 23%", "evidence": [
+                {"page": 2, "quote": PAGE_TWO}, {"page": 1, "quote": PAGE_TWO},
+                {"page": 9, "quote": "unsupported text"},
+            ]},
+            "personal": {"text": "do not use"},
+        })
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-paper")
+        self.click("#library-card-tab")
+        self.wait("document.querySelectorAll('#library-card-pane textarea').length === 8")
+        self.js("""const personalNote = $('library-card-pane').querySelector('textarea:last-of-type');
+                   const note = $('library-card-pane').querySelector('[aria-label="我的思考"]');
+                   note.value = '继续跟进'; note.dispatchEvent(new Event('input'))""")
+        self.click('#library-card-pane button[title="AI 生成草稿"]')
+        self.click('#library-card-pane button[title="填入空白栏"]')
+        self.assertEqual(len(self.values("#library-card-pane summary")), 1)
+        self.click("#library-card-pane .lib-primary")
+        self.wait("document.querySelector('#library-card-pane .lib-card-actions span').textContent === '已保存'")
+        bridge = self.window.library
+        saved = self.success(bridge.getReadingCard(item_id))["card"]
+        self.assertEqual(saved["sections"]["personal"]["text"], "继续跟进")
+        with open_library_store(self.window.bridge.root) as store:
+            self.assertEqual([r["id"] for r in store.search_items("继续跟进")], [item_id])
+        detail = next(tool for tool in library_tools(self.window.bridge.root) if tool.name == "get_library_item")
+        self.assertEqual(detail.invoke({"item_id": item_id})["item"]["reading_card"]["我的思考"]["text"], "继续跟进")
+        evidence, = saved["sections"]["results"]["evidence"]
+        self.assertFields(evidence, page=2, quote=PAGE_TWO, attachment_id=att["id"])
+        self.assertFalse(json.loads(bridge.saveReadingCard(item_id, '{"revision":0,"sections":{}}'))["ok"])
+        for fmt in ("md", "docx"):
+            path = self.root / f"card.{fmt}"
+            bridge.card_file_picker = lambda *args: str(path)
+            self.success(bridge.exportReadingCard(item_id, fmt))
+            text = path.read_text(encoding="utf8") if fmt == "md" else " ".join(p.text for p in Document(path).paragraphs)
+            self.assertIn(PAGE_TWO, text)
+            self.assertIn("继续跟进", text)
+        self.click("#library-card-pane summary")
+        self.click('#library-card-pane button[title="定位原文"]')
+        self.wait("!$('library-reader-view').hidden && Number($('library-pdf-page').value) === 2")
+        self.click("#library-pdf-back")
+        self.wait("!$('library-card-pane').hidden")
+
     def test_read_controls_sync_rows_details_batch_reader_and_sidebar(self):
         self.start_reader_window()
         with open_library_store(self.window.bridge.root) as store:
@@ -3849,6 +4514,42 @@ class LibraryWebUITests(QtLibraryTest):
         self.assertEqual(self.values(toggle), ["纸面: 护眼绿"])
         self.assertEqual(self.js("$('library-reader-view').dataset.paperTheme"), "green")
         self.js("localStorage.removeItem('fireflyccw.pdfPaperTheme')")
+
+    def test_reader_glossary_one_click_translation_and_retry(self):
+        self.start_reader_window()
+        root = self.window.bridge.root
+        with open_library_store(root) as store:
+            item, att = add_pdf(store, pages=(*SPLIT_SENTENCE, "Gross primary productivity (GPP)."))
+            original = store.upsert_glossary_term(item, "GPP", meaning_zh="总初级生产力", note="手工备注")
+        self.model.invoke.side_effect = [
+            json.dumps({"DOC": "untranslated", "SOC": "土壤有机碳", "GPP": "覆盖", "XYZ": "额外项"}),
+            json.dumps({"DOC": "溶解有机碳"}),
+        ]
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-title .lib-arrow")
+        self.click("#library-rows .lib-attachment .lib-read")
+        self.wait("document.querySelector('.textLayer.lib-pdf-text span')?.textContent.includes('SOC')")
+        self.click("#library-pdf-side-toggle")
+        self.click('[data-reader-tab="glossary"]')
+        self.click("#library-glossary-batch")
+        self.wait("$('library-glossary-status').textContent.includes('可重试')")
+        self.assertEqual(self.model.invoke.call_count, 1)
+        payload = json.loads(self.model.invoke.call_args.args[0][-1].content.splitlines()[-1])
+        self.assertEqual(payload["terms"], {t["abbr"]: t["full_en"] for t in (SOC, DOC)})
+        self.assertEqual(self.values("#library-glossary-candidates strong"), ["DOC"])
+        self.wait("document.querySelector('.lib-pdf-abbr-mark')")
+        self.click('#library-glossary-candidates [aria-label="标记并翻译 DOC"]')
+        self.wait("$('library-glossary-list').textContent.includes('溶解有机碳')")
+        self.wait("$('library-glossary-batch').disabled && !$('library-glossary-scan').disabled")
+        self.click("#library-glossary-scan")
+        self.wait("!$('library-glossary-scan').disabled")
+        self.assertEqual(self.values("#library-glossary-candidates strong"), [])
+        self.assertEqual(self.model.invoke.call_count, 2)
+        with open_library_store(root) as store:
+            doc, gpp, soc = store.list_glossary(item)
+            self.assertEqual(gpp, original)
+            self.assertFields(doc, **DOC, attachment_id=att["id"], meaning_zh="溶解有机碳")
+            self.assertFields(soc, **SOC, attachment_id=att["id"], meaning_zh="土壤有机碳")
 
     def test_reader_glossary_selection_bilingual_hover_scan_edit_jump_and_delete(self):
         self.start_reader_window()
@@ -4394,11 +5095,17 @@ class LibraryWebUITests(QtLibraryTest):
         self.assert_vector_page(panes=2)
         target = self.window.view.focusProxy()
         origin = self.reader_point(block)
+        # Hovering links the pair without popping up the blue preview bubble.
         QTest.mouseMove(target, origin)
-        self.wait("!$('library-pdf-preview').hidden")
+        self.wait("document.querySelectorAll('.lib-pdf-overlay-layer .is-linked').length === 2")
+        QTest.qWait(120)
+        self.assertTrue(self.js("$('library-pdf-preview').hidden"))
+        # Clicking opens and pins the scrollable preview bubble.
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=origin)
+        self.wait("!$('library-pdf-preview').hidden && $('library-pdf-preview').classList.contains('is-pinned')")
         self.assertTrue(self.js("""(() => {
             const p = $('library-pdf-preview'), css = getComputedStyle(p);
-            return !p.classList.contains('is-pinned') && css.pointerEvents === 'auto' &&
+            return p.classList.contains('is-pinned') && css.pointerEvents === 'auto' &&
                 css.userSelect === 'text' && css.overscrollBehaviorY === 'contain' && p.scrollHeight > p.clientHeight;
         })()"""))
         preview = "#library-pdf-preview"
@@ -4408,10 +5115,8 @@ class LibraryWebUITests(QtLibraryTest):
         gap = QPoint(origin.x(), bottom.y() + 2)
         center = self.reader_point(preview)
         QTest.mouseMove(target, gap)
-        QTest.qWait(50)
-        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
         QTest.mouseMove(target, center)
-        QTest.qWait(300)
+        QTest.qWait(120)
         self.assertTrue(self.js("""!$('library-pdf-preview').hidden &&
             document.querySelectorAll('.lib-pdf-overlay-layer .is-linked').length === 2"""))
         panes = self.values(".lib-pdf-pane", "n.scrollTop")
@@ -4431,19 +5136,12 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait("$('library-pdf-preview').scrollTop === 0")
         self.assertEqual(self.js("window.previewWheelLeaks"), 0)
         self.assertEqual(self.values(".lib-pdf-pane", "n.scrollTop"), panes)
-        QTest.mouseMove(target, gap)
-        QTest.qWait(50)
-        QTest.mouseMove(target, origin)
-        QTest.qWait(300)
-        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
-        QTest.mouseMove(target, gap)
-        self.wait("$('library-pdf-preview').hidden && !document.querySelector('.lib-pdf-overlay-layer .is-linked')")
+        # Clicking the same block again toggles the bubble closed.
         QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=origin)
-        self.wait("$('library-pdf-preview').classList.contains('is-pinned')")
-        QTest.mouseMove(target, center)
-        QTest.mouseMove(target, gap)
-        QTest.qWait(300)
-        self.assertFalse(self.js("$('library-pdf-preview').hidden"))
+        self.wait("$('library-pdf-preview').hidden && !$('library-pdf-preview').classList.contains('is-pinned')")
+        # Clicking again re-opens it, and Escape dismisses it cleanly.
+        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=origin)
+        self.wait("!$('library-pdf-preview').hidden && $('library-pdf-preview').classList.contains('is-pinned')")
         QTest.keyClick(target, Qt.Key.Key_Escape)
         self.wait("$('library-pdf-preview').hidden && !$('library-pdf-preview').classList.contains('is-pinned')")
 
@@ -4568,6 +5266,39 @@ class LibraryWebUITests(QtLibraryTest):
                 new MouseEvent('click', {{bubbles: true, clientX, clientY}}));
         }})()""")
         self.wait("!$('library-selection-popover').hidden && $('library-selection-popover').querySelector('textarea')")
+
+    def test_translated_selection_marks_original_sentence_and_reflows(self):
+        self.start_reader_window()
+        source = "Frozen soils store carbon. Thaw releases carbon (Mu et al., 2020)."
+        zh = "冻土储存碳。融化会释放碳（Mu et al., 2020）。"
+        with open_library_store(self.window.bridge.root) as store:
+            _, att = add_pdf(store, pages=(source,))
+            layout = pdf_layout.extract_pdf_page_layout(att["file_path"], 1, include_image=False)
+            store.save_pdf_translation(att["id"], 1, source_hash=layout["source_hash"],
+                                       source_text=layout["raw_text"], translated_text=zh,
+                                       blocks=[dict(layout["blocks"][0], translation=zh)])
+        self.click("#writing-library-toggle")
+        self.click("#library-rows .lib-title .lib-arrow")
+        self.click("#library-rows .lib-attachment .lib-read")
+        self.wait("$('library-pdf-translate').textContent === '重翻本页'")
+        self.click('[data-pdf-mode="bilingual"]')
+        self.wait("document.querySelector('.lib-pdf-trans-block')")
+        self.js("""(() => {
+            const n = document.querySelector('.lib-pdf-trans-block'), t = n.firstChild;
+            n.dispatchEvent(new MouseEvent('mousedown', {bubbles:true}));
+            getSelection().setBaseAndExtent(t, 6, t, 12);
+            n.dispatchEvent(new MouseEvent('mouseup', {bubbles:true}));
+        })()""")
+        self.click('#library-selection-popover .lib-swatch[data-color="yellow"]')
+        self.wait("document.querySelectorAll('.lib-pdf-pane .lib-pdf-mark').length === 2")
+        with open_library_store(self.window.bridge.root) as store:
+            mark, = store.list_pdf_annotations(att["id"])
+        self.assertEqual(mark["quote_text"], source.split(". ", 1)[1])
+        self.assertEqual(mark["translation"]["quote"], "融化会释放碳")
+        self.assertGreater(mark["rects"][0]["x"], layout["blocks"][0]["x"])
+        self.click('[data-pdf-mode="translated"]')
+        self.wait("document.querySelectorAll('.lib-pdf-pane .lib-pdf-mark').length === 1")
+        self.assertEqual(self.values(".lib-pdf-mark", "n.dataset.annotation"), [mark["id"]])
 
     def test_reader_five_highlights_edit_recolor_delete_jump_and_export(self):
         self.open_reader()

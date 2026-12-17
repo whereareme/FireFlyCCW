@@ -173,7 +173,10 @@ def _fetch_bytes(url: str, *, timeout: int) -> bytes:
     try:
         request = urllib.request.Request(
             validate_update_url(url),
-            headers={"User-Agent": f"FireFlyCCW/{current_app_version()}"},
+            headers={
+                "User-Agent": f"FireFlyCCW/{current_app_version()}",
+                "Cache-Control": "no-cache",
+            },
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
             _check_https_response(url, response)
@@ -184,6 +187,57 @@ def _fetch_bytes(url: str, *, timeout: int) -> bytes:
         raise failure from None
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, UnicodeDecodeError, ValueError):
         raise UpdateError("无法连接更新服务器，请检查网络后重试。") from None
+
+
+def _race_latest_manifest(candidates: list[str], *, timeout: int = 8, grace_seconds: float = 1.5) -> dict:
+    if len(candidates) == 1:
+        return _normalize_manifest(_fetch_json(candidates[0], timeout=timeout))
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(len(candidates), 6),
+        thread_name_prefix="firefly-update-manifest",
+    )
+    pending = {
+        executor.submit(lambda u: _normalize_manifest(_fetch_json(u, timeout=timeout)), candidate)
+        for candidate in candidates
+    }
+    best: dict | None = None
+    best_ver: ParsedVersion | None = None
+    last_error: UpdateError | None = None
+    deadline = time.monotonic() + timeout
+    grace_deadline: float | None = None
+    try:
+        while pending:
+            now = time.monotonic()
+            limit = min(deadline, grace_deadline) if grace_deadline is not None else deadline
+            wait_for = limit - now
+            if wait_for <= 0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=wait_for,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for future in done:
+                try:
+                    manifest = future.result()
+                except UpdateError as error:
+                    last_error = error
+                    continue
+                ver = parse_version(manifest["version"])
+                if best is None or ver > best_ver:
+                    best = manifest
+                    best_ver = ver
+                if grace_deadline is None:
+                    grace_deadline = time.monotonic() + grace_seconds
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    if best is not None:
+        return best
+    if last_error is not None:
+        raise last_error
+    raise UpdateError("无法连接更新服务器，请检查网络后重试。")
 
 
 def _race_candidates(candidates: list[str], worker: Callable[[str], object]):
@@ -355,10 +409,7 @@ def resolve_update_manifest(feed_url: str | None = None) -> dict:
     if not custom:
         candidates = _github_candidate_urls(DEFAULT_MANIFEST_URL)
         try:
-            return _race_candidates(
-                candidates,
-                lambda candidate: _normalize_manifest(_fetch_json(candidate, timeout=8)),
-            )
+            return _race_latest_manifest(candidates, timeout=8)
         except UpdateError:
             return _normalize_manifest(_github_manifest(_fetch_json(GITHUB_RELEASES_URL, timeout=12)))
     try:
@@ -1057,7 +1108,16 @@ def apply_hot_update(
     ):
         if progress:
             progress("installing", 15, "正在更新依赖…")
-        _install_requirements(requirements, uv=uv, runner=runner, environ=environ)
+        install_req = requirements
+        qt_versions = app_root / "qt/versions.txt" if app_root else None
+        if qt_versions and qt_versions.is_file():
+            pins = set(qt_versions.read_text(encoding="ascii").splitlines())
+            lines = requirements.read_text(encoding="utf-8").splitlines()
+            if not pins.issubset(lines):
+                raise UpdateError("新版需要更新 Qt 基础组件，请下载新版安装包或便携包。")
+            install_req = update_dir / "requirements-without-qt.txt"
+            install_req.write_text("".join(line + "\n" for line in lines if line not in pins), encoding="utf-8")
+        _install_requirements(install_req, uv=uv, runner=runner, environ=environ)
     target_python = _target_python()
     install_env = _clean_install_env(environ)
     command = (

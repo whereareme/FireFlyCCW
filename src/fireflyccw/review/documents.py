@@ -93,7 +93,9 @@ def parse(data, suffix, *, allow_empty=False):
 
 def parse_pdf(data, *, allow_empty=False):
     from tempfile import TemporaryDirectory
-    from PySide6.QtPdf import QPdfDocument
+    from fireflyccw.qt_pdf import pdf_document
+
+    QPdfDocument = pdf_document()
 
     if not data.startswith(b"%PDF-"):
         raise ValueError("PDF \u65e0\u6cd5\u8bfb\u53d6\uff0c\u53ef\u80fd\u5df2\u635f\u574f\u6216\u53d7\u5bc6\u7801\u4fdd\u62a4\u3002")

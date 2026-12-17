@@ -9,6 +9,16 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Too
 MAX_REASONING = 120_000
 MAX_STEPS = 128
 TRUNCATED = "\n…（内容过长，已截断）"
+TOOL_REPLY_FALLBACK = "最后一条工具指令没有执行，未能生成完整答复。"
+
+
+def is_tool_markup(text: str, *, streaming=False) -> bool:
+    """Detect bare provider calls, including prefixes split across streamed tokens."""
+    prefix = text.lstrip()[:10].replace("｜", "|").upper()
+    return bool(prefix) and any(
+        prefix.startswith(marker) or (streaming and marker.startswith(prefix))
+        for marker in ("<||DSML||", "<|DSML|")
+    )
 
 
 def clipped(value, limit):
@@ -229,9 +239,12 @@ _LABELS = {
     "inspect_document": "读取文档", "revise_document": "修改文档", "draft_document": "撰写文档",
     "search_literature": "检索文献", "verify_citation": "核验引文",
     "search_literature_library": "检索文献库", "get_library_item": "查看文献详情",
+    "get_research_report": "读取项目科研报告",
     "add_library_item": "保存文献到文献库", "read_library_pdf": "精读文献库 PDF",
     "fetch_paper_fulltext": "读取在线全文", "read_local_pdf": "精读本地 PDF",
     "view_pdf_page": "查看论文图表", "generate_image": "绘制图像",
+    "browser_video": "操作视频", "browser_snapshot": "读取网页", "browser_screenshot": "截取网页",
+    "browser_click": "点击网页元素", "browser_open": "打开网页", "browser_close": "关闭浏览器页面",
     "ls": "查看文件列表", "read_file": "读取文件", "write_file": "写入文件",
     "move_file": "移动文件", "copy_file": "复制文件",
     "project_overview": "查看项目结构", "repo_overview": "概览仓库结构",
@@ -268,7 +281,18 @@ def tool_step(call):
     name = call.get("name", "")
     args = call.get("args") if isinstance(call.get("args"), dict) else {}
     detail = ""
-    if name == "get_weather":
+    if name == "browser_video":
+        detail = {"open": "打开视频页", "play": "播放", "pause": "暂停", "next": "下一条",
+                  "search": "搜索抖音视频", "open_result": "播放搜索结果", "watch": "继续观看视频",
+                  "previous": "上一条", "snapshot": "查看当前视频", "like": "点赞并核对状态",
+                  "comments": "查看视频评论", "comment": "发布视频评论" if args.get("submit") else "填写评论草稿",
+                  "share": "分享视频" if args.get("submit") else "查看分享对象",
+                  "share_status": "核对分享回执",
+                  "share_reason": "单独补发分享理由",
+                  "group_read": "读取抖音群消息", "group_send": "发送抖音群消息",
+                  "publish": "提交抖音作品" if args.get("submit") else "上传并填写视频作品",
+                  "screenshot": "截取画面", "takeover": "等待接管"}.get(safe_detail(args.get("action")), "")
+    elif name == "get_weather":
         detail = safe_detail(args.get("location"))
     elif name in {"web_search", "search_literature", "search_web_images", "find_symbols"}:
         detail = safe_detail(args.get("query"))
@@ -340,15 +364,81 @@ def tool_step(call):
         detail = " · ".join(part for part in (subagent, description) if part)
     return {
         "id": clipped(call.get("id"), 160), "tool": safe_detail(name),
-        "label": _LABELS.get(name, "执行工具"), "detail": detail,
+        "label": ("悬停查看菜单" if name == "browser_click" and args.get("hover")
+                  else "查看网页画面" if name == "browser_snapshot" and args.get("visual")
+                  else _LABELS.get(name, "执行工具")), "detail": detail,
         "status": "running", "result": "",
     }
 
 
-def tool_result(message):
+def tool_result(message, tool=""):
     """Summarize outcome only; file bodies and provider error bodies stay private."""
+    if message.artifact == {"skipped_for_steering": True}:
+        return "skipped", "收到插话，未执行"
     failed = message.status == "error"
+    if not failed and (tool or message.name) in ("browser_video", "browser_click"):
+        content = message.content
+        if isinstance(content, list) and content and isinstance(content[0], dict):
+            content = content[0].get("text")
+        if isinstance(content, str) and content.startswith("已观看 "):
+            summary = content.partition("\n")[0]
+            return ("error" if "卡顿" in summary else "done"), safe_detail(summary)
     if isinstance(message.content, str):
+        if (tool or message.name or "").startswith("browser_"):
+            if message.content.startswith(("浏览器操作失败", "浏览器工具出错", "浏览器已拦截")):
+                return "error", "操作未完成"
+            if message.content.startswith("点赞结果未确认"):
+                return "error", "点赞未确认"
+            if message.content.startswith("该视频已赞"):
+                return "skipped", "已赞，未重复点击"
+            if message.content.startswith("作品已上传并填好文案"):
+                return "done", "作品已准备，尚未发布"
+            if message.content.startswith("创作者中心已确认提交作品"):
+                return "done", "已提交作品"
+            if message.content.startswith("作品提交结果未确认"):
+                return "error", "作品提交未确认"
+            if message.content.startswith("已在目标群确认发出"):
+                return "done", message.content.rstrip("。")
+            if message.content.startswith(("群消息发送未确认", "群消息未发送")):
+                return "error", "群消息未确认"
+            if message.content.startswith("群消息已尝试发送"):
+                return "skipped", "未重复发送"
+            if message.content.startswith("已确认视频分享成功。"):
+                if message.content == "已确认视频分享成功。":
+                    return "done", "视频已分享"
+                if "已在目标群确认发出分享理由" in message.content:
+                    return "done", "视频与理由已发送"
+                return "error", "视频已分享，理由未确认"
+            if message.content.startswith(("视频分享结果未确认", "页面提示视频分享失败")):
+                return "error", "视频分享未确认"
+            if message.content.startswith("分享理由发送结果未确认"):
+                return "error", "理由发送未确认"
+            if message.content.startswith("分享理由已尝试发送"):
+                return "skipped", "未重复发送理由"
+            if message.content.startswith(("该视频已向同一对象", "此前已确认分享成功")):
+                return "skipped", "未重复分享"
+            if message.content.startswith("分享进度（只读）"):
+                return "done", safe_detail(message.content.partition("。")[0])
+            if message.content.startswith("评论发送结果未确认"):
+                return "error", "评论发送未确认"
+            if message.content.startswith("页面提示评论发送失败"):
+                return "error", "评论发送失败"
+            if message.content.startswith("同一视频的相同评论"):
+                return "skipped", "未重复发送"
+            if message.content.startswith("评论草稿已填入"):
+                return "done", "草稿未发送"
+            if message.content.startswith("已确认当前视频评论发布成功"):
+                return "done", "评论已发布"
+        if (tool or message.name) == "run_command":
+            first_line = message.content.partition("\n")[0].strip()
+            if first_line.startswith("命令已拒绝"):
+                return "skipped", "已拒绝"
+            if first_line.startswith("命令已取消") or first_line == "状态：cancelled":
+                return "skipped", "已取消"
+            if first_line == "状态：timeout":
+                return "error", "已超时"
+            if first_line == "状态：failed":
+                return "error", "命令失败"
         if message.content.lstrip().lower().startswith(("error:", "error ", "错误：")):
             failed = True
         if len(message.content) < 65_536:
@@ -363,6 +453,17 @@ def tool_result(message):
     return ("error", "执行失败") if failed else ("done", "已完成")
 
 
+def _bounded_todos(value):
+    if not isinstance(value, list):
+        return []
+    return [
+        {"content": safe_detail(item["content"]), "status": item["status"]}
+        for item in value[:MAX_STEPS]
+        if isinstance(item, dict) and isinstance(item.get("content"), str)
+        and item.get("status") in ("pending", "in_progress", "completed")
+    ]
+
+
 def bounded_thinking(value):
     if not isinstance(value, dict):
         return None
@@ -374,14 +475,18 @@ def bounded_thinking(value):
         steps.append({
             **{key: clipped(step.get(key), limit) for key, limit in
                (("id", 160), ("tool", 80), ("label", 80), ("detail", 180), ("result", 180))},
-            "status": step.get("status") if step.get("status") in {"running", "done", "error"} else "error",
+            **({"subgraph": True, "agent_label": safe_detail(step.get("agent_label"))}
+               if step.get("subgraph") else {}),
+            "status": step.get("status") if step.get("status") in {"running", "done", "skipped", "error"} else "error",
         })
+    todos = _bounded_todos(value.get("todos"))
     reasoning = _bounded_reasoning(value.get("reasoning"))
-    if not reasoning.strip() and not steps:
+    if not reasoning.strip() and not steps and not todos:
         return None
     duration = value.get("duration_ms", 0)
     duration = min(duration, 86_400_000) if isinstance(duration, (int, float)) and duration >= 0 else 0
-    return {"reasoning": reasoning, "steps": steps, "duration_ms": int(duration)}
+    return {"reasoning": reasoning, "steps": steps, "duration_ms": int(duration),
+            **({"todos": todos} if todos else {})}
 
 
 class ThinkingStream:
@@ -445,16 +550,8 @@ class ThinkingStream:
         if not isinstance(update, dict):
             return
         todos = update.get("todos")
-        if isinstance(todos, list) and all(
-            isinstance(item, dict)
-            and isinstance(item.get("content"), str)
-            and item.get("status") in {"pending", "in_progress", "completed"}
-            for item in todos
-        ):
-            self.todos = [
-                {"content": item["content"], "status": item["status"]}
-                for item in todos
-            ]
+        if isinstance(todos, list):
+            self.todos = _bounded_todos(todos)
         status = update.get("_rubric_status")
         iterations = update.get("_rubric_iterations")
         if status is not None or iterations is not None:
@@ -483,7 +580,7 @@ class ThinkingStream:
                 self._task_labels[str(call_key)] = (
                     safe_detail(args.get("subagent_type")) or "子代理"
                 )
-            if call.get("name") == "write_todos":
+            if not namespace and call.get("name") == "write_todos":
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}
                 if isinstance(args.get("todos"), list):
                     self._extract_state({"todos": args["todos"]})
@@ -555,12 +652,14 @@ class ThinkingStream:
                         if step_key not in self.steps:
                             continue
                         step = self.steps[step_key]
-                        step["status"], step["result"] = tool_result(message)
+                        step["status"], step["result"] = tool_result(message, step["tool"])
                         immediate = True
         return immediate
 
     def finish(self, *, failed=False):
         self._flush()
+        if is_tool_markup(self.content):
+            self.content = TOOL_REPLY_FALLBACK
         for step in self.steps.values():
             if step["status"] == "running":
                 step.update(status="error", result="请求中断" if failed else "未收到工具结果")
@@ -569,7 +668,7 @@ class ThinkingStream:
         return {
             "reasoning": _bounded_reasoning(self.reasoning_before + self.reasoning),
             "steps": [dict(step) for step in self.steps.values()],
-            "content": self.content,
+            "content": "" if is_tool_markup(self.content, streaming=True) else self.content,
             "duration_ms": round((time.monotonic() - self.started) * 1000),
             "todos": list(self.todos),
             **({"rubric": dict(self.rubric)} if self.rubric is not None else {}),

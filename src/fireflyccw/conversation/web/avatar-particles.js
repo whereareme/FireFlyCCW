@@ -169,7 +169,10 @@
     if (!ctx) return;
 
     const motionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-    const dragging = () => document.body.classList.contains("window-dragging");
+    const dragging = () => document.body.classList.contains("window-dragging")
+      || document.body.classList.contains("game-in-foreground")
+      || document.body.classList.contains("is-resizing-sidebar")
+      || document.body.classList.contains("lib-resizing-panel");
     let reducedMotion = Boolean(motionQuery?.matches);
     let rafId = null;
     let lastTime = 0;
@@ -309,9 +312,9 @@
 
     function isActive() {
       if (!pageActive || document.hidden || dragging() || document.body.classList.contains("reviewing")) return false;
-      if (!main.classList.contains("empty")) return false;
+      if (main.classList && !main.classList.contains("empty")) return false;
       if (reviewWorkspace && !reviewWorkspace.hidden && reviewWorkspace.dataset.presentation !== "docked") return false;
-      if (settingsDialog?.open) return false;
+      if (settingsDialog?.open || (typeof document.querySelector === "function" && Boolean(document.querySelector("dialog[open]")))) return false;
       return true;
     }
 
@@ -824,8 +827,11 @@
     observer.observe(main, {attributes: true, attributeFilter: ["class"]});
     observer.observe(document.body, {attributes: true, attributeFilter: ["class", "data-app-mode"]});
     observer.observe(document.documentElement, {attributes: true, attributeFilter: ["data-theme", "data-firefly-theme"]});
-    if (reviewWorkspace) observer.observe(reviewWorkspace, {attributes: true, attributeFilter: ["hidden"]});
-    if (settingsDialog) observer.observe(settingsDialog, {attributes: true, attributeFilter: ["open"]});
+    if (reviewWorkspace) observer.observe(reviewWorkspace, {attributes: true, attributeFilter: ["hidden", "data-presentation"]});
+    const dialogs = typeof document.querySelectorAll === "function" ? document.querySelectorAll("dialog") : [settingsDialog];
+    for (const dialog of dialogs) {
+      if (dialog) observer.observe(dialog, {attributes: true, attributeFilter: ["open"]});
+    }
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("pagehide", () => { pageActive = false; sync(); });
     window.addEventListener("pageshow", () => { pageActive = true; sync(); });

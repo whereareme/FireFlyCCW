@@ -9,7 +9,8 @@ window.reviewUI = (() => {
   let collapsedFiles = new Set(), expandedGaps = new Set(), expandedLargeFiles = new Set();
   let gitReadyWaiters = [], lastRenderSignature = "";
   let activeComposer = null; // { path, hunkIndex, line, side, snippet, editingId }
-  const commentsByProject = new Map(); // projectKey -> [{ id, path, line, side, snippet, text }]
+  let reviewKey = "";
+  const commentsByReview = new Map(), draftsByReview = new Map(), sending = new Set();
   const compactChromeHomes = new Map();
 
   const kindLabel = {modified: "修改", added: "新增", deleted: "删除"};
@@ -17,13 +18,18 @@ window.reviewUI = (() => {
   const codeSuffixes = new Set([".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".css", ".html", ".rs", ".go", ".sh", ".ps1", ".sql", ".md", ".yaml", ".yml", ".toml", ".c", ".cpp", ".h", ".java"]);
   const keywordPattern = /\b(?:as|async|await|break|case|catch|class|const|continue|def|else|export|extends|for|from|fn|function|if|import|in|interface|let|match|new|null|package|private|public|return|select|struct|switch|throw|try|type|var|while|with|yield|and|or|not|True|False|None)\b/g;
 
-  function projectKey() {
-    return chat?.active_project || "__default__";
+  function switchReview(key) {
+    if (reviewKey === key) return;
+    if (activeComposer) draftsByReview.set(reviewKey, activeComposer);
+    else draftsByReview.delete(reviewKey);
+    if (!commentsByReview.get(reviewKey)?.length) commentsByReview.delete(reviewKey);
+    reviewKey = key;
+    activeComposer = draftsByReview.get(key) || null;
+    lastRenderSignature = "";
   }
   function getComments() {
-    const key = projectKey();
-    if (!commentsByProject.has(key)) commentsByProject.set(key, []);
-    return commentsByProject.get(key);
+    if (!commentsByReview.has(reviewKey)) commentsByReview.set(reviewKey, []);
+    return commentsByReview.get(reviewKey);
   }
   function suffixOf(path = "") {
     const match = String(path).toLowerCase().match(/(\.[a-z0-9]+)$/);
@@ -305,7 +311,7 @@ window.reviewUI = (() => {
     if (!code) setSourceUI("run");
     el("review-open").hidden = !project;
     el("review-back").querySelector("span").textContent = code ? "返回编程对话" : "返回写作对话";
-    if (el("review-heading")) el("review-heading").textContent = code ? "Agent Edits" : "变更记录";
+    if (el("review-heading")) el("review-heading").textContent = code ? "代码变更" : "变更记录";
     const reviewOpen = el("review-open");
     const reviewTitle = code ? "审视代码变更与 Git 差异" : "审视写作 Agent 的实际修改";
     if (reviewOpen) {
@@ -328,7 +334,9 @@ window.reviewUI = (() => {
       collapsedFiles.clear();
       expandedGaps.clear();
       expandedLargeFiles.clear();
-      activeComposer = null;
+      switchReview("");
+      el("review-source").replaceChildren();
+      el("review-submit-comments").hidden = true;
       previewRequest++;
       gitProbeRequest++;
       updateSourceCounts();
@@ -687,6 +695,12 @@ window.reviewUI = (() => {
   }
 
   function rerenderFileCard(path) {
+    lastRenderSignature = "";
+    if (!activeComposer) {
+      el("review-source").querySelector(":scope > .review-comment-composer")?.remove();
+      const notice = el("review-notice");
+      if (notice.textContent === "请先保存或取消正在编辑的意见。") notice.textContent = current?.notice || "";
+    }
     if (!isCodeMode() || !current) {
       if (current) render(current);
       return;
@@ -702,8 +716,24 @@ window.reviewUI = (() => {
     }
   }
 
+  function hasUnfinishedComment() {
+    if (!activeComposer?.initialText?.trim() || activeComposer.initialText === activeComposer.originalText) return false;
+    const host = el("review-source");
+    const input = host.querySelector(".review-comment-input");
+    if (!input) host.prepend(renderCommentComposer(activeComposer));
+    el("review-notice").textContent = "请先保存或取消正在编辑的意见。";
+    host.querySelector(".review-comment-input")?.focus();
+    return true;
+  }
+
   function openCommentComposer(anchor) {
+    const previous = activeComposer;
+    if (previous && previous.path === anchor.path && previous.line === anchor.line
+        && previous.side === anchor.side && previous.editingId === anchor.editingId) anchor = previous;
+    else if (hasUnfinishedComment()) return;
+    if (anchor !== previous) anchor.originalText = anchor.initialText;
     activeComposer = anchor;
+    if (previous && previous.path !== anchor.path) rerenderFileCard(previous.path);
     rerenderFileCard(anchor.path);
     requestAnimationFrame(() => {
       const textarea = el("review-source")?.querySelector(".review-comment-input");
@@ -745,7 +775,7 @@ window.reviewUI = (() => {
     const card = node("div", "", "review-comment-card");
     card.dataset.commentId = comment.id;
     const head = node("div", "", "review-comment-card-head");
-    const loc = comment.line ? `第 ${comment.line} 行` : "文件意见";
+    const loc = comment.line ? `${comment.side === "before" ? "修改前" : "修改后"}第 ${comment.line} 行` : "文件意见";
     head.append(node("span", `审视意见 · ${loc}`, "review-comment-badge"));
     const actions = node("div", "", "review-comment-card-actions");
     actions.append(
@@ -774,20 +804,23 @@ window.reviewUI = (() => {
     textarea.rows = 2;
     textarea.placeholder = "输入修改建议或问题（Ctrl+Enter 添加）…";
     textarea.value = anchor.initialText || "";
+    textarea.oninput = () => { anchor.initialText = textarea.value; };
     textarea.onkeydown = event => {
+      if (event.isComposing) return;
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
         event.preventDefault();
         saveComment(anchor, textarea.value);
       } else if (event.key === "Escape") {
         event.preventDefault();
+        event.stopPropagation();
         activeComposer = null;
-        if (current) render(current);
+        rerenderFileCard(anchor.path);
       }
     };
     const foot = node("div", "", "review-comment-composer-foot");
     const cancel = button("取消", () => {
       activeComposer = null;
-      if (current) render(current);
+      rerenderFileCard(anchor.path);
     }, "review-comment-cancel");
     const submit = button(anchor.editingId ? "保存修改" : "添加意见", () => saveComment(anchor, textarea.value), "review-comment-save");
     foot.append(cancel, submit);
@@ -1227,6 +1260,14 @@ window.reviewUI = (() => {
     toggle.append(chevron, marker, pathWrap, renderStatsBadge(change, "review-file-card-stats"));
 
     const actions = node("div", "", "review-file-card-actions");
+    if (isCodeMode() && change.kind !== "deleted" && !(change.kind === "added" && change.status === "rejected")) {
+      const edit = button("编辑", event => {
+        event.stopPropagation();
+        window.workspaceUI.edit(change.path);
+      }, "review-card-comment-btn review-card-edit");
+      edit.title = "在编辑器中打开 " + change.path;
+      actions.append(edit);
+    }
     const commentCount = getComments().filter(c => c.path === change.path).length;
     const commentBtn = button(commentCount ? `意见 ${commentCount}` : "+ 意见", event => {
       event.stopPropagation();
@@ -1452,7 +1493,10 @@ window.reviewUI = (() => {
 
     const shouldShow = hasChanges || comments.length > 0;
     footer.hidden = !shouldShow;
-    if (!shouldShow) return;
+    if (!shouldShow) {
+      if (submitBtn) submitBtn.hidden = true;
+      return;
+    }
 
     if (progress) {
       if (value.git) {
@@ -1469,7 +1513,7 @@ window.reviewUI = (() => {
     if (submitBtn) {
       submitBtn.hidden = !isCodeMode() || comments.length === 0;
       submitBtn.textContent = `发送 ${comments.length} 条审视意见`;
-      submitBtn.disabled = Boolean(value.busy);
+      submitBtn.disabled = Boolean(value.busy || chat?.current_busy || chat?.project_busy_by || sending.has(reviewKey));
     }
 
     const showBatch = !value.git && hasChanges;
@@ -1589,7 +1633,10 @@ window.reviewUI = (() => {
   }
 
   function render(value) {
+    switchReview(JSON.stringify([chat?.mode, chat?.active_project, chat?.workspace?.path,
+      value.git ? "git" : "run", value.git ? value.branch : value.run?.id]));
     const signature = [
+      view, chat?.current_busy, chat?.project_busy_by, sending.has(reviewKey),
       value.git, value.branch, value.notice, value.busy, value.run?.id,
       (value.run?.changes || []).map(change => [
         change.path, change.status, change.kind, change.added_lines, change.deleted_lines,
@@ -1638,7 +1685,6 @@ window.reviewUI = (() => {
     userSelectedSource = true;
     setSourceUI(nextSource);
     selectedPath = "";
-    activeComposer = null;
     collapsedFiles.clear();
     expandedGaps.clear();
     gitCurrent = null;
@@ -1647,30 +1693,35 @@ window.reviewUI = (() => {
 
   function submitReviewComments() {
     const list = getComments();
-    if (!list.length) return;
+    const key = reviewKey;
+    if (!isCodeMode() || !current || !list.length || sending.has(key) || current.busy
+        || chat?.current_busy || chat?.project_busy_by || Boolean(current.git) !== (source === "git")) return;
+    if (hasUnfinishedComment()) return;
     const lines = ["请根据以下审视意见修改代码：", ""];
     list.forEach((item, index) => {
-      const loc = item.line ? `第 ${item.line} 行` : "文件整体";
+      const loc = item.line ? `${item.side === "before" ? "修改前" : "修改后"}第 ${item.line} 行` : "文件整体";
       lines.push(`${index + 1}. \`${item.path}\` (${loc})`);
       if (item.snippet) lines.push(`   > ${item.snippet}`);
       lines.push(`   意见：${item.text}`);
     });
-    const message = lines.join("\n");
-    const input = el("input");
-    const composer = el("composer");
-    if (presentation === "fullscreen" && isCodeMode()) collapseToDocked();
-    if (input) {
-      input.value = input.value.trim() ? `${input.value.trim()}\n\n${message}` : message;
-      input.dispatchEvent(new Event("input", {bubbles: true}));
-      input.focus();
-      if (composer && !current?.busy && !chat?.project_busy_by
-          && !(chat?.current_busy ?? (chat?.busy && chat.busy === chat.active))) {
-        composer.requestSubmit();
+    const sent = new Map(list.map(item => [item.id, item.text]));
+    sending.add(key);
+    el("review-submit-comments").disabled = true;
+    const done = accepted => {
+      if (!sending.delete(key)) return;
+      if (accepted) {
+        const remaining = list.filter(item => sent.get(item.id) !== item.text);
+        if (remaining.length) commentsByReview.set(key, remaining);
+        else commentsByReview.delete(key);
       }
-    }
-    commentsByProject.set(projectKey(), []);
-    activeComposer = null;
-    if (current) render(current);
+      if (key !== reviewKey || !current) return;
+      if (accepted && presentation === "fullscreen") collapseToDocked();
+      lastRenderSignature = "";
+      render(current);
+      if (!accepted) el("review-notice").textContent = chat?.notice || "审视意见未发送，已保留，请重试。";
+    };
+    try { window.fireflySubmitCodeFeedback(lines.join("\n"), done); }
+    catch (_) { done(false); }
   }
 
   function openAt(runId, path) {

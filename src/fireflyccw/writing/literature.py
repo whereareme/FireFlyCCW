@@ -197,7 +197,7 @@ def _openalex_item(item):
 
 
 def search_openalex(query, *, api_key="", year_from=None, year_to=None, limit=5,
-                    sort="relevance", timeout=15):
+                    sort="relevance", timeout=15, publication_window=None):
     requested_limit = max(1, min(10, int(limit)))
     params = {
         "search": query,
@@ -205,10 +205,17 @@ def search_openalex(query, *, api_key="", year_from=None, year_to=None, limit=5,
         "select": "id,doi,title,publication_year,type,cited_by_count,authorships,primary_location,open_access,biblio,abstract_inverted_index",
     }
     filters = []
-    if year_from is not None:
-        filters.append(f"from_publication_date:{year_from}-01-01")
-    if year_to is not None:
-        filters.append(f"to_publication_date:{year_to}-12-31")
+    if publication_window:
+        start, end = publication_window
+        filters.extend([f"from_publication_date:{start.isoformat()}", f"to_publication_date:{end.isoformat()}"])
+        params["select"] += ",publication_date"
+        if sort == "date":
+            params["sort"] = "publication_date:desc"
+    else:
+        if year_from is not None:
+            filters.append(f"from_publication_date:{year_from}-01-01")
+        if year_to is not None:
+            filters.append(f"to_publication_date:{year_to}-12-31")
     if filters:
         params["filter"] = ",".join(filters)
     if api_key:
@@ -216,7 +223,16 @@ def search_openalex(query, *, api_key="", year_from=None, year_to=None, limit=5,
     payload = _json("https://api.openalex.org/works?" + urlencode(params), headers={
         "Accept": "application/json", "User-Agent": "FireFlyCCW/0.1 (academic literature search)",
     }, timeout=timeout)
-    papers = [_openalex_item(item) for item in payload.get("results", []) if isinstance(item, dict)]
+    papers = []
+    for item in payload.get("results", []):
+        if not isinstance(item, dict):
+            continue
+        paper = _openalex_item(item)
+        if publication_window:
+            paper["publication_date"] = item.get("publication_date")
+        papers.append(paper)
+    if publication_window and sort == "date":
+        return papers[:requested_limit]
     # Keep server relevance ranking for candidate selection; rerank only this pool.
     if sort in {"cited_by", "date"}:
         field = "cited_by" if sort == "cited_by" else "year"
@@ -444,7 +460,8 @@ def _redact(value, config):
 
 
 def execute_literature_search(query, *, year_from=None, year_to=None, limit=5, source=None,
-                              sort="relevance", config=None, settings_path=None, environ=None):
+                              sort="relevance", config=None, settings_path=None, environ=None,
+                              publication_window=None):
     failure = {"ok": False, "source": None, "results": [], "attempts": []}
     try:
         cfg = _config(config, settings_path, environ)
@@ -464,6 +481,8 @@ def execute_literature_search(query, *, year_from=None, year_to=None, limit=5, s
         try:
             kwargs = {"year_from": year_from, "year_to": year_to, "limit": limit}
             if provider == "openalex":
+                if publication_window:
+                    kwargs["publication_window"] = publication_window
                 results = search_openalex(query.strip(), api_key=cfg[provider]["api_key"], sort=sort, **kwargs)
             elif provider == "semantic_scholar":
                 results = search_semantic_scholar(query.strip(), api_key=cfg[provider]["api_key"], **kwargs)

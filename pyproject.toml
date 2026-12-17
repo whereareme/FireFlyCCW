@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fireflyccw"
-version = "0.3.7"
+version = "0.4.0"
 description = "Independent chat, academic writing, and coding modes powered by Deep Agents."
 readme = "README.md"
 license = "MIT"
@@ -49,6 +49,7 @@ packages = ["src/fireflyccw"]
 # packages includes Python package files; artifacts keeps static runtime assets
 # in wheels even when VCS ignore rules would otherwise exclude them.
 artifacts = [
+    "src/fireflyccw/browser/video.cjs",
     "src/fireflyccw/conversation/web/**",
     "src/fireflyccw/live2d/assets/**",
     "src/fireflyccw/live2d/web/**",

@@ -75,11 +75,31 @@ def _is_real_dir(path: Path) -> bool:
 
 def discover_workspace_memory_sources(workspace_root: Path) -> list[str]:
     root = Path(workspace_root)
-    return [
+    sources = [
         f"/{name}"
         for name in ("AGENTS.md", "CLAUDE.md")
         if _is_real_file(root / name, max_bytes=131072)
     ]
+    # This file lives under .fireflycw, which is ignored by Git and excluded
+    # from packaged updates. It is an optional local project guide for the
+    # assistant and must never be required for repository operation.
+    local_guide = root / ".fireflycw" / "PROJECT_GUIDE.md"
+    if _is_real_file(local_guide, max_bytes=131072):
+        sources.append("/.fireflycw/PROJECT_GUIDE.md")
+    return sources
+
+
+def discover_local_project_guide(workspace_root: Path) -> list[str]:
+    """Return only the ignored, workspace-local guide for every project turn.
+
+    AGENTS.md and CLAUDE.md remain opt-in through the code preference. The
+    local FireFlyCCW guide is an app-owned navigation map and is safe to load
+    by default when a project supplies it.
+    """
+    root = Path(workspace_root)
+    if _is_real_file(root / ".fireflycw" / "PROJECT_GUIDE.md", max_bytes=131072):
+        return ["/.fireflycw/PROJECT_GUIDE.md"]
+    return []
 
 
 def _contains_skill_file(directory: Path) -> bool:

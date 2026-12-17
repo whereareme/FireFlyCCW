@@ -27,14 +27,15 @@ from fireflyccw.review.store import ReviewStore
 from fireflyccw.thinking import safe_detail
 
 from . import pdf_layout
+from .library_attachments import duplicate_report
 from .journal_metrics import METRIC_FIELDS, lookup_journal_metrics
 from .journal_metrics_db import (
     get_metrics_db_status, get_partition_scheme, import_metrics_file, set_partition_scheme, sync_online_metrics,
 )
 from .library_ai import (
     LibraryAiError, answer_library_question, answer_pdf_figure_question, batch_translate_items, batch_translate_pdf_pages,
-    inspect_pdf_attachment, list_available_models, parse_reader_question, prepare_library_qa_contexts,
-    resolve_library_model, scan_abbreviations, translate_docx_page,
+    cached_layout_translation, inspect_pdf_attachment, list_available_models, parse_reader_question, prepare_library_qa_contexts,
+    resolve_library_model, scan_abbreviations, translate_docx_page, translate_glossary_terms,
     translate_figure_in_page_image, translate_item_metadata, translate_pdf_layout_blocks, translate_text_selection,
 )
 from .library_connectors import (
@@ -42,10 +43,14 @@ from .library_connectors import (
     import_reference_file, local_source_signature, lookup_reference_metadata, push_item_to_zotero_web_api,
     push_items_to_endnote, sync_source_into_store,
 )
+from .library_metadata import enrich_items, main_pdf
 from .library_store import (
     ITEM_FIELDS, LIBRARY_DIR_NAME, LiteratureLibraryStore, _public_config, list_enabled_local_sources, open_library_store,
 )
 from .literature_settings import validate_key
+from .reading_cards import SECTIONS, card_excerpts, export_card, generate_card, load_card, save_card
+from . import research
+from .research_input import MAX_MANUSCRIPT_CHARS, read_manuscript
 from .pdf_layout import (
     PdfLayoutError, extract_cross_page_context, extract_pdf_abbreviations, extract_pdf_outline,
     extract_pdf_page_layout, extract_selection_context, get_pdf_page_sizes, render_pdf_region,
@@ -167,7 +172,9 @@ def _sibling(entry, attachment_id):
 
 
 def _cached_translation(store, attachment_id, layout):
-    cached = store.get_pdf_translation(attachment_id, layout["page_number"], source_hash=layout["source_hash"])
+    translate_figures = bool(store.get_ai_settings().get("translate_figure_labels", False))
+    effective_hash = str(layout["source_hash"]) + (":fig" if translate_figures else "")
+    cached = cached_layout_translation(store, attachment_id, layout, effective_hash)
     blocks = cached.get("blocks") if cached else None
     return cached if isinstance(blocks, list) else None
 
@@ -218,7 +225,9 @@ class _PdfCacheReader(LiteratureLibraryStore):
 
     def __init__(self, root):
         self.root = root
-        path = Path(root).absolute() / LIBRARY_DIR_NAME / "library.sqlite"
+        self.library_dir = Path(root).absolute() / LIBRARY_DIR_NAME
+        self.ai_settings_path = self.library_dir / "ai-settings.json"
+        path = self.library_dir / "library.sqlite"
         self.db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)
         self.db.row_factory = sqlite3.Row
         try:
@@ -437,7 +446,7 @@ class LibraryBridge(QObject):
 
     def __init__(self, owner, parent=None, *, file_picker=None, folder_picker=None,
                  open_path=None, reveal_path=None, metrics_file_picker=None, metrics_opener=None,
-                 endnote_launcher=None):
+                 endnote_launcher=None, card_file_picker=None):
         super().__init__(parent)
         self.owner = owner
         self._tasks_lock = threading.Lock()
@@ -446,10 +455,12 @@ class LibraryBridge(QObject):
         self._pdf_reader = None
         _PDF_PAGES.prepare()
         self._metrics_sync_active = False
+        self._research_scans = set()
         self._metrics_opener = metrics_opener
         self._endnote_launcher = endnote_launcher
         self.metrics_file_picker = metrics_file_picker
         self.file_picker = file_picker
+        self.card_file_picker = card_file_picker
         self.folder_picker = folder_picker
         self.open_path = open_path or open_library_path
         self.reveal_path = reveal_path or (
@@ -554,7 +565,7 @@ class LibraryBridge(QObject):
                     task_model = _LayoutTaskModel(model, cancel)
                 else:
                     task_model = model if kind == "batch_translate" else _TaskModel(model, cancel)
-                needs_store = kind not in ("translate_selection", "ask_pdf_figure")
+                needs_store = kind not in ("translate_selection", "ask_pdf_figure", "reading_card")
                 with (open_library_store(root) if needs_store else nullcontext()) as store:
                     result = operation(store, task_model, cancel, progress)
                 status = "cancelled" if cancel.is_set() or result.get("cancelled") else "done"
@@ -637,6 +648,15 @@ class LibraryBridge(QObject):
         return str(chosen or "")
 
     @Slot(str, result=str)
+    def matchingLibraryIds(self, filter_json: str):
+        def match(store):
+            filters = _payload(filter_json)
+            allowed = ("view", "collection_id", "source_id", "query", "year_from", "year_to",
+                       "quartile", "read_status", "attachment")
+            return {"ids": store.matching_item_ids(**{k: filters[k] for k in allowed if k in filters})}
+        return self._run(match)
+
+    @Slot(str, result=str)
     def libraryState(self, filter_json: str = ""):
         def state(store):
             filters = _payload(filter_json)
@@ -647,7 +667,9 @@ class LibraryBridge(QObject):
                 **store.export_state(
                     view=filters.get("view", "all"), collection_id=filters.get("collection_id", ""),
                     source_id=filters.get("source_id", ""), query=filters.get("query", ""),
-                    limit=int(filters.get("limit", 300)),
+                    limit=int(filters.get("limit", 300)), offset=int(filters.get("offset", 0)),
+                    **{key: filters[key] for key in ("year_from", "year_to", "quartile", "read_status",
+                                                      "attachment", "sort") if key in filters},
                 ),
             }
 
@@ -680,6 +702,24 @@ class LibraryBridge(QObject):
     def saveReaderTabs(self, payload_json: str):
         return self._run(lambda store: store.save_reader_tabs(_payload(payload_json)))
 
+    def _enrich_metadata(self, ids, *, online=False):
+        settings = getattr(self.owner, "literature_settings", None)
+
+        def enrich(db, _model, cancel, progress):
+            return enrich_items(db, ids, cancel, progress, online=online, settings=settings)
+
+        return self._start_task("enrich_metadata", None, "", enrich, total=len(ids))
+
+    @Slot(str, bool, result=str)
+    def enrichMetadata(self, item_ids_json: str, online: bool = False):
+        def start(_store):
+            ids = list(dict.fromkeys(string_list(json.loads(item_ids_json))))
+            if not ids:
+                raise _LibraryError("请选择要补全的文献。")
+            return self._enrich_metadata(ids, online=online)
+
+        return self._run(start, use_store=False)
+
     @Slot(str, str, result=str)
     def translateItem(self, item_id: str, options_json: str = ""):
         def start(store):
@@ -690,10 +730,18 @@ class LibraryBridge(QObject):
             model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
 
             def translate(db, task_model, cancel, _progress):
+                summary = bool(options.get("generate_summary", False))
+                paper = item
+                if summary and not item.get("abstract"):
+                    enrich_items(db, [item_id], cancel, _progress)
+                    paper = db.get_item(item_id)
+                    if not paper or not paper.get("abstract"):
+                        raise LibraryAiError("缺少原文摘要，未生成速览。请先补全元数据或手动填写摘要。")
                 updates = translate_item_metadata(
-                    task_model, item, translate_title=bool(options.get("translate_title", True)),
+                    task_model, paper, translate_title=bool(options.get("translate_title", True))
+                    and not (summary and paper["title_zh"]),
                     translate_abstract=bool(options.get("translate_abstract", True)),
-                    generate_summary=bool(options.get("generate_summary", False)),
+                    generate_summary=summary,
                     on_usage=self._usage_callback(label),
                 )
                 if cancel.is_set():
@@ -1019,12 +1067,15 @@ class LibraryBridge(QObject):
                 return {"task_id": task_id, "cached": True}
             cross_page_context = extract_cross_page_context(att["file_path"], number)
             glossary = store.list_glossary(att["item_id"])
-            model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
+            ai_settings = store.get_ai_settings()
+            translate_figures = bool(ai_settings.get("translate_figure_labels", False))
+            model, label = resolve_library_model(self.owner, ai_settings=ai_settings, fast_translate=True)
 
             def translate(db, task_model, _cancel, progress):
                 result = translate_pdf_layout_blocks(
                     task_model, db, att, layout, force=bool(force), model_label=label, on_usage=self._usage_callback(label),
                     cross_page_context=cross_page_context, glossary=glossary,
+                    translate_figure_labels=translate_figures,
                     on_partial=lambda blocks: progress({"status": "partial", "blocks": blocks}),
                 )
                 return {**result, "translated_pages": db.list_translated_pages(attachment_id)}
@@ -1055,7 +1106,9 @@ class LibraryBridge(QObject):
                 for number in range(first, last + 1)
             }
             glossary = store.list_glossary(att["item_id"])
-            model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), fast_translate=True)
+            ai_settings = store.get_ai_settings()
+            translate_figures = bool(ai_settings.get("translate_figure_labels", False))
+            model, label = resolve_library_model(self.owner, ai_settings=ai_settings, fast_translate=True)
 
             def translate(db, task_model, cancel, progress):
                 def report(stats):
@@ -1064,6 +1117,7 @@ class LibraryBridge(QObject):
                 result = batch_translate_pdf_pages(
                     task_model, db, att, layout_pages, force=bool(force), model_label=label,
                     cross_page_map=cross_page_map, glossary=glossary,
+                    translate_figure_labels=translate_figures,
                     cancel_event=cancel, on_progress=report, on_usage=self._usage_callback(label),
                 )
                 return {**result, "translated_pages": db.list_translated_pages(attachment_id)}
@@ -1111,7 +1165,7 @@ class LibraryBridge(QObject):
             action = data.get("action", "translate")
             if not isinstance(text, str) or not text.strip():
                 raise _LibraryError("请先选择需要处理的文本。")
-            if action not in ("translate", "explain", "summary"):
+            if action not in ("translate", "explain", "summary", "term"):
                 raise _LibraryError("不支持的选文操作。")
             paper_title = data.get("paper_title", "")
             context_text = (data.get("context_text") or "").strip()
@@ -1187,6 +1241,49 @@ class LibraryBridge(QObject):
         return self._run(delete, mutation=True)
 
     @Slot(str, result=str)
+    def translatePdfGlossary(self, payload_json: str):
+        def start(store):
+            data = _payload(payload_json)
+            att = _readable_attachment(store, data.get("attachment_id"))
+            item_id = att["item_id"]
+            rows = data.get("terms")
+            if not isinstance(rows, list) or not 1 <= len(rows) <= 20:
+                raise _LibraryError("每批请选择 1 至 20 个缩写。")
+            existing = store.list_glossary(item_id)
+            seen = {t["abbr"].translate(pdf_layout._PDF_DASHES).casefold() for t in existing}
+            pending = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise _LibraryError("缩写格式无效。")
+                abbr, full, page = row.get("abbr"), row.get("full_en"), row.get("page_number")
+                if (not isinstance(abbr, str) or not 1 <= len(abbr.strip()) <= 40
+                        or not isinstance(full, str) or not 1 <= len(full.strip()) <= 500
+                        or type(page) is not int or page < 1):
+                    raise _LibraryError("缩写、英文全称或页码无效，请重新扫描。")
+                abbr = abbr.strip().translate(pdf_layout._PDF_DASHES)
+                if abbr.casefold() not in seen:
+                    seen.add(abbr.casefold())
+                    pending.append({"abbr": abbr, "full_en": full.strip(), "page_number": page})
+            if not pending:
+                return {"terms": existing, "added": 0, "failed": 0}
+            title = store.get_item(item_id)["title"]
+            model, label = resolve_library_model(
+                self.owner, ai_settings=store.get_ai_settings(), fast_translate=True, max_tokens=2048,
+            )
+
+            def translate(db, task_model, cancel, _progress):
+                translated = translate_glossary_terms(task_model, pending, title, self._usage_callback(label))
+                if cancel.is_set():
+                    return {"cancelled": True}
+                added = db.add_glossary_translations(item_id, att["id"], translated) if translated else 0
+                if added:
+                    self.notify_updated("library")
+                return {"terms": db.list_glossary(item_id), "added": added, "failed": len(pending) - len(translated)}
+
+            return self._start_task("translate_glossary", model, label, translate, attachment_id=att["id"])
+        return self._run(start)
+
+    @Slot(str, result=str)
     def scanPdfAbbreviations(self, attachment_id: str):
         def scan(store):
             att = _readable_attachment(store, attachment_id)
@@ -1214,11 +1311,16 @@ class LibraryBridge(QObject):
             if (data.get("id") or "").strip():
                 record = store.update_pdf_annotation(data["id"], note=data.get("note"), color=data.get("color"))
             else:
+                if "translation" in data:
+                    path = _pdf_attachment(store, data["attachment_id"])["file_path"]
+                    layout = _read_viewer_pdf(extract_pdf_page_layout, path, int(data["page_number"]), include_image=False)
+                    data.update(_read_viewer_pdf(pdf_layout.resolve_translated_selection,
+                                                 path, layout, data["translation"]["ranges"]))
                 record = store.add_pdf_annotation(
                     data["attachment_id"], int(data["page_number"]), data["quote_text"],
                     item_id=data.get("item_id", ""), note=data.get("note", ""), color=data.get("color", "yellow"),
                     rects=data.get("rects"), start_idx=int(data.get("start_idx", -1)),
-                    end_idx=int(data.get("end_idx", -1)),
+                    end_idx=int(data.get("end_idx", -1)), translation=data.get("translation"),
                 )
             return {"annotation": record}
 
@@ -1247,6 +1349,8 @@ class LibraryBridge(QObject):
                 color = _ANNOTATION_LABELS[record["color"]]
                 quote = "\n".join("> " + line for line in record["quote_text"].splitlines())
                 parts.append(f"{quote} [{color}]")
+                if translation := record.get("translation"):
+                    parts.append("> 译文：" + "\n> ".join(translation["quote"].splitlines()))
                 if note := record["note"].strip():
                     parts.append("- 批注：" + "\n  ".join(note.splitlines()))
             return {"markdown": "\n\n".join(parts) + "\n", "count": len(records)}
@@ -1309,6 +1413,147 @@ class LibraryBridge(QObject):
 
         return self._run(start)
 
+    def _research_project(self, data):
+        project = self._project_id()
+        if not project or project != data.get("project"):
+            raise _LibraryError("请先选择当前学术写作项目。")
+        return project
+
+    @Slot(str, result=str)
+    def researchAttachment(self, attachment_id: str):
+        return self._run(lambda store: {"file": _readable_attachment(store, attachment_id)})
+
+    @Slot(str, result=str)
+    def researchReports(self, payload_json: str):
+        def manage(store):
+            data = _payload(payload_json)
+            project = self._research_project(data)
+            result = research.manage(store, project, data)
+            if data.get("action") == "state":
+                result["project_name"] = (self.owner.store.get_project(project) or {}).get("name", "")
+            if data.get("action") == "add":
+                self.notify_updated("library")
+            return result
+        return self._run(manage)
+
+    @Slot(str, result=str)
+    def readResearchDraft(self, project_id: str):
+        def pick(_):
+            self._research_project({"project": project_id})
+            folder = self.owner.store.project_workspace_dir(project_id)
+            folder = folder or Path(self.owner.root) / "writing" / project_id / "files"
+            chosen = self.file_picker and self.file_picker(
+                "选择待分析稿件", str(folder), "稿件 (*.docx *.pdf *.md *.tex *.txt)")
+            if not chosen:
+                return {"cancelled": True}
+            path = Path(chosen)
+
+            def read(_db, _model, _cancel, _progress):
+                return {"text": read_manuscript(path), "filename": path.name}
+            return self._start_task("research_input", None, "", read)
+        return self._run(pick, use_store=False)
+
+    @Slot(str, result=str)
+    def runResearch(self, payload_json: str):
+        def start(store):
+            data = _payload(payload_json)
+            project = self._research_project(data)
+            kind, text = data.get("kind"), data.get("text", "")
+            if kind not in research.MODES or not isinstance(text, str) or len(text) > MAX_MANUSCRIPT_CHARS:
+                raise _LibraryError("请选择分析任务，稿件最多 12 万字符。")
+            data["text"] = text.strip()
+            settings = getattr(self.owner, "literature_settings", None)
+            scanning = kind == "monitor"
+            if scanning:
+                data["text"] = " ".join(text.split())
+                if not 1 <= len(data["text"]) <= 220:
+                    raise _LibraryError("请输入 1 至 220 字符的公开检索词。")
+                model, label = None, "文献检索"
+            else:
+                model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), task_kind="qa")
+            key = (project, data["text"].casefold()) if scanning else None
+            if scanning:
+                with self._tasks_lock:
+                    if key in self._research_scans:
+                        raise _LibraryError("此主题正在更新。")
+                    self._research_scans.add(key)
+
+            def work(db, task_model, cancel, _progress):
+                try:
+                    return research.run(db, project, data, task_model, label, settings, cancel,
+                                        self._usage_callback(label))
+                finally:
+                    if scanning:
+                        with self._tasks_lock:
+                            self._research_scans.discard(key)
+            try:
+                return self._start_task("research", model, label, work, project_id=project)
+            except Exception:
+                if scanning:
+                    with self._tasks_lock:
+                        self._research_scans.discard(key)
+                raise
+        return self._run(start)
+
+    @Slot(str, result=str)
+    def getReadingCard(self, item_id: str):
+        return self._run(lambda store: {"card": load_card(store, item_id), "labels": SECTIONS})
+
+    @Slot(str, str, result=str)
+    def saveReadingCard(self, item_id: str, payload_json: str):
+        return self._run(lambda store: {"card": save_card(store, item_id, _payload(payload_json))})
+
+    @Slot(str, str, result=str)
+    def generateReadingCard(self, item_id: str, attachment_id: str):
+        def start(store):
+            att = _readable_attachment(store, attachment_id)
+            if att["item_id"] != item_id:
+                raise _LibraryError("附件与所选文献不匹配。")
+            model, label = resolve_library_model(self.owner, ai_settings=store.get_ai_settings(), task_kind="qa")
+            path = Path(att["file_path"])
+
+            def generate(_db, task_model, cancel, _progress):
+                if att["doc_type"] == "pdf":
+                    try:
+                        pages = pdf_layout.extract_pdf_page_texts(path, cancel_event=cancel)
+                    finally:
+                        pdf_layout.close_thread_pdf_documents()
+                else:
+                    pages = [page["text"] for page in parse_docx_document(path)["pages"]]
+                if cancel.is_set():
+                    return {"cancelled": True}
+                excerpts = card_excerpts(model, pages)
+                partial = any(text.strip() and excerpts.get(i, "").partition("\n")[2] != text.strip()
+                              for i, text in enumerate(pages, 1))
+                sections = generate_card(task_model, att, excerpts, on_usage=self._usage_callback(label))
+                return {"sections": sections, "partial": partial, "page_count": len(excerpts)}
+
+            return self._start_task("reading_card", model, label, generate, item_id=item_id)
+
+        return self._run(start)
+
+    @Slot(str, str, result=str)
+    def exportReadingCard(self, item_id: str, fmt: str):
+        def export(store):
+            item = store.get_item(item_id)
+            card = load_card(store, item_id)
+            if not item or not card["sections"]:
+                raise _LibraryError("请先保存精读笔记。")
+            if not self.card_file_picker or fmt not in ("md", "docx"):
+                raise _LibraryError("请从桌面端选择 Markdown 或 Word 格式导出。")
+            flt = "Markdown (*.md)" if fmt == "md" else "Word 文档 (*.docx)"
+            name = "".join(c for c in item["title"] if c.isalnum() or c in " -_")[:60]
+            chosen = self.card_file_picker(f"精读笔记-{name}.{fmt}", flt)
+            if not chosen:
+                return {"cancelled": True}
+            target = Path(chosen)
+            if target.suffix.lower() != "." + fmt:
+                raise _LibraryError(f"文件名请以 .{fmt} 结尾。")
+            export_card(target, item, card["sections"])
+            return {"filename": target.name}
+
+        return self._run(export)
+
     @Slot(str, result=str)
     def listQaHistory(self, item_id: str = ""):
         return self._run(lambda store: {"records": store.list_qa_records(item_id=item_id, limit=40)})
@@ -1329,6 +1574,20 @@ class LibraryBridge(QObject):
 
         return self._run(browse, use_store=False)
 
+    def _sync_and_enrich(self, store, source_id):
+        # Only newly linked PDFs need background processing on automatic source polls.
+        watermark = store.db.execute("SELECT COALESCE(MAX(rowid),0) FROM attachments").fetchone()[0]
+        counts = _sync_source(store, source_id)
+        ids = [row[0] for row in store.db.execute(
+            """SELECT DISTINCT item_id FROM attachments
+               WHERE rowid>? AND source_id=? AND link_mode!='external_url'
+               AND (mime_type='application/pdf' OR lower(file_path) LIKE '%.pdf')""",
+            (watermark, source_id),
+        )]
+        if ids:
+            self._enrich_metadata(ids)
+        return counts
+
     @Slot(str, result=str)
     def connectSource(self, payload_json: str):
         def connect(store):
@@ -1346,7 +1605,7 @@ class LibraryBridge(QObject):
             sync = None
             if data.get("sync_now", True):
                 try:
-                    sync = _sync_source(store, source_id)
+                    sync = self._sync_and_enrich(store, source_id)
                 except _LibraryError as error:
                     # The source and its failed sync status are already persisted.
                     return {"ok": False, "error": str(error), "source": store.get_source(source_id), "sync": None}
@@ -1362,7 +1621,7 @@ class LibraryBridge(QObject):
             results = []
             for key in ids:
                 try:
-                    counts = _sync_source(store, key)
+                    counts = self._sync_and_enrich(store, key)
                 except _LibraryError as error:
                     results.append({"source_id": key, "ok": False, "error": str(error)})
                     continue
@@ -1392,7 +1651,7 @@ class LibraryBridge(QObject):
                 with open_library_store(self.owner.root) as store:
                     for key in stale:
                         try:
-                            counts = _sync_source(store, key)
+                            counts = self._sync_and_enrich(store, key)
                         except _LibraryError as error:
                             errors.append({"source_id": key, "error": str(error)})
                             continue
@@ -1638,6 +1897,9 @@ class LibraryBridge(QObject):
                     ))
                 added.append(item)
                 store.record_endnote_add(item["id"])
+            ids = [item["id"] for item in added if main_pdf(item)]
+            if ids:
+                self._enrich_metadata(ids)
             return {"cancelled": False, "added": len(added), "items": added}
 
         return self._run(load, mutation=True)
@@ -1688,9 +1950,26 @@ class LibraryBridge(QObject):
             chosen = file_path or self._pick("attachment")
             if not chosen:
                 return {"cancelled": True, "attachment": None}
-            return {"cancelled": False, "attachment": store.add_attachment(item_id, chosen, copy_file=bool(copy_file))}
+            attachment = store.add_attachment(item_id, chosen, copy_file=bool(copy_file))
+            if main_pdf({"attachments": [attachment]}):
+                self._enrich_metadata([item_id])
+            return {"cancelled": False, "attachment": attachment}
 
         return self._run(add, mutation=True)
+
+    @Slot(str, result=str)
+    def checkPaperDuplicates(self, item_id: str):
+        def check(store, _model, cancel, _progress):
+            return duplicate_report(store, item_id, cancel)
+
+        return self._run(lambda _: self._start_task("paper_duplicates", None, "", check, item_id=item_id),
+                         use_store=False)
+
+    @Slot(str, str, result=str)
+    def setPrimaryAttachment(self, item_id: str, attachment_id: str):
+        return self._run(lambda store: {
+            "item": store.set_primary_attachment(item_id, attachment_id),
+        }, mutation=True)
 
     @Slot(str, result=str)
     def openAttachment(self, attachment_id: str):

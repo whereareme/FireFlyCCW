@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from datetime import datetime, timezone
@@ -332,10 +333,10 @@ def make_user_guide(*, version: str, mode: str, preinstalled: bool = False) -> s
         data_desc = "%APPDATA%\\FireFlyCCW\\.fireflycw\\（卸载或覆盖升级不会删除你的聊天记录和配置）"
         log_desc = "%APPDATA%\\FireFlyCCW\\.fireflycw\\logs\\launcher.log（可在开始菜单点击 Open FireFlyCCW Logs）"
     if mode == "portable" and preinstalled:
-        title = f"FireFlyCCW v{version} (Windows 全量免安装便携版) 使用说明"
+        title = f"FireFlyCCW v{version} (Windows 免安装便携版) 使用说明"
         step2 = (
-            "2. 开箱即用（全量离线包，无需下载依赖）\n"
-            "   - 本便携包已内置独立 Python 3.12 与全部运行依赖，解压后即可直接离线启动。\n"
+            "2. 开箱即用（基础功能可离线启动）\n"
+            "   - 本便携包已内置独立 Python 3.12 与基础运行依赖，解压后即可直接离线启动。\n"
             "   - 双击 FireFlyCCW.exe 直接启动 Live2D 与三模式对话窗口，无命令行黑框。\n"
             "   - 打开界面无需先配置 API Key；进入软件后可在左下角「设置」中接入 DeepSeek、通义千问、\n"
             "     智谱 GLM、Kimi、硅基流动、本地 Ollama 或 OpenAI/Anthropic 兼容接口。\n\n"
@@ -353,6 +354,7 @@ def make_user_guide(*, version: str, mode: str, preinstalled: bool = False) -> s
         )
     return (
         title + "\n"
+        "PDF 阅读、其他 Qt 组件和视频内核可在「设置 → 常规」中按需下载安装。\n"
         "============================================================\n\n"
         "1. 启动方法\n"
         "   - 便携版请先将压缩包完整解压到普通文件夹（不要在压缩包预览中直接双击）。\n"
@@ -381,8 +383,8 @@ def make_install_notice(version: str) -> str:
         f"FireFlyCCW v{version} Windows Installer (Direct CN Mirror Edition)\n"
         "------------------------------------------------------------\n\n"
         "What is included & what happens on first launch:\n"
-        "1. uv and standalone Python 3.12 are ALREADY bundled inside this package\n"
-        "   (no GitHub/astral.sh access required).\n"
+        "1. uv, standalone Python 3.12 and the base Qt runtime are bundled\n"
+        "   for startup. PDF and other optional components are available in Settings.\n"
         "2. On first launch, FireFlyCCW.exe shows a visual setup progress window\n"
         "   and automatically downloads locked Python packages into its private\n"
         "   .venv using fast domestic PyPI mirrors\n"
@@ -434,6 +436,9 @@ def preinstall_bundled_python(
 
     env = dict(os.environ)
     env["UV_PYTHON_DOWNLOADS"] = "never"
+    exclude = python_dir.parent / "qt/exclude.txt"
+    if exclude.is_file():
+        env["UV_EXCLUDE"] = str(exclude)
     run_checked(
         [
             str(uv_exe),
@@ -463,8 +468,18 @@ def preinstall_bundled_python(
         cwd=repo_root,
         env=env,
     )
+    check = "import fireflyccw, PySide6, deepagents"
+    if exclude.is_file():
+        check += (
+            "; from PySide6 import QtWebEngineWidgets, QtMultimedia"
+            "; from pathlib import Path"
+            "; assert Path(PySide6.__file__).is_relative_to(fireflyccw.QT_ROOT)"
+            "; assert not Path(PySide6.__file__).with_name('QtPdf.pyd').exists()"
+        )
+        if (python_dir / "Lib/site-packages/PySide6").exists():
+            raise RuntimeError("Full PySide6 unexpectedly installed alongside bundled Qt")
     run_checked(
-        [str(python_exe), "-c", "import fireflyccw, PySide6, deepagents"],
+        [str(python_exe), "-I", "-c", check],
         cwd=repo_root,
         env=env,
     )
@@ -483,6 +498,7 @@ def populate_bundle(
     bundled_uv: Path | None,
     bundled_python_dir: Path | None,
     launcher_exe: Path | None = None,
+    qt_dir: Path | None = None,
     preinstall_deps: bool = False,
 ) -> None:
     if target_dir.exists():
@@ -490,6 +506,8 @@ def populate_bundle(
     app_dir = target_dir / "app"
     app_dir.mkdir(parents=True, exist_ok=True)
 
+    if qt_dir:
+        shutil.copytree(qt_dir, app_dir / "qt")
     shutil.copy2(wheel_path, app_dir / wheel_path.name)
     shutil.copy2(requirements_path, app_dir / "requirements.lock.txt")
     shutil.copy2(repo_root / ".python-version", app_dir / ".python-version")
@@ -733,39 +751,48 @@ def main() -> int:
         version=version,
     )
 
-    portable_dir = staging_dir / "portable"
-    populate_bundle(
-        repo_root=repo_root,
-        target_dir=portable_dir,
-        wheel_path=wheel_path,
-        requirements_path=requirements_path,
-        stamp_text=stamp_text,
-        version=version,
-        mode="portable",
-        bundled_uv=bundled_uv,
-        bundled_python_dir=bundled_python_dir,
-        launcher_exe=launcher_exe,
-        preinstall_deps=not args.no_bundle_runtime and not args.slim_portable,
-    )
-    portable_zip = create_portable_zip(
-        portable_dir,
-        output_dir / f"FireFlyCCW-v{version}-windows-portable.zip",
-        root_folder_name=f"FireFlyCCW-v{version}-portable",
-    )
+    if __package__:
+        from .qt_components import build_qt
+    else:
+        from qt_components import build_qt
 
-    installer_dir = staging_dir / "installer"
-    populate_bundle(
-        repo_root=repo_root,
-        target_dir=installer_dir,
-        wheel_path=wheel_path,
-        requirements_path=requirements_path,
-        stamp_text=stamp_text,
-        version=version,
-        mode="installed",
-        bundled_uv=bundled_uv,
-        bundled_python_dir=bundled_python_dir,
-        launcher_exe=launcher_exe,
-    )
+    with tempfile.TemporaryDirectory(dir=staging_dir) as temp:
+        qt_assets = build_qt(Path(temp), output_dir, requirements_path, release_base_url)
+        portable_dir = staging_dir / "portable"
+        populate_bundle(
+            repo_root=repo_root,
+            target_dir=portable_dir,
+            wheel_path=wheel_path,
+            requirements_path=requirements_path,
+            stamp_text=stamp_text,
+            version=version,
+            mode="portable",
+            bundled_uv=bundled_uv,
+            bundled_python_dir=bundled_python_dir,
+            launcher_exe=launcher_exe,
+            qt_dir=Path(temp) / "qt",
+            preinstall_deps=not args.no_bundle_runtime and not args.slim_portable,
+        )
+        portable_zip = create_portable_zip(
+            portable_dir,
+            output_dir / f"FireFlyCCW-v{version}-windows-portable.zip",
+            root_folder_name=f"FireFlyCCW-v{version}-portable",
+        )
+
+        installer_dir = staging_dir / "installer"
+        populate_bundle(
+            repo_root=repo_root,
+            target_dir=installer_dir,
+            wheel_path=wheel_path,
+            requirements_path=requirements_path,
+            stamp_text=stamp_text,
+            version=version,
+            mode="installed",
+            bundled_uv=bundled_uv,
+            bundled_python_dir=bundled_python_dir,
+            launcher_exe=launcher_exe,
+            qt_dir=Path(temp) / "qt",
+        )
     installer_exe = build_installer(
         repo_root=repo_root,
         installer_staging_dir=installer_dir,
@@ -774,7 +801,7 @@ def main() -> int:
         require_installer=args.require_installer,
     )
 
-    artifacts = [portable_zip]
+    artifacts = [portable_zip, *qt_assets]
     if installer_exe is not None:
         artifacts.append(installer_exe)
     release_wheel = output_dir / wheel_path.name

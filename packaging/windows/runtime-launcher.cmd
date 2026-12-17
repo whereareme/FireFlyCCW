@@ -32,6 +32,7 @@ call :log_var "DataDirOverride: " FIREFLY_DATA_DIR
 ver >> "%LOG_FILE%" 2>&1
 
 set "REQ_FILE=%APP_DIR%\requirements.lock.txt"
+if exist "%APP_DIR%\qt\exclude.txt" set "UV_EXCLUDE=%APP_DIR%\qt\exclude.txt"
 set "STAMP_FILE=%APP_DIR%\package-stamp.txt"
 set "PYVER_FILE=%APP_DIR%\.python-version"
 set "BUNDLED_UV=%APP_DIR%\bin\uv.exe"

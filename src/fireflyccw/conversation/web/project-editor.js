@@ -16,7 +16,8 @@ window.FireflyEditor = (() => {
   function rememberPosition() {
     const tab = tabs.get(current?.key);
     if (tab) Object.assign(tab, {
-      start: text.selectionStart, end: text.selectionEnd, top: text.scrollTop, left: text.scrollLeft,
+      start: text.selectionStart, end: text.selectionEnd, direction: text.selectionDirection,
+      top: text.scrollTop, left: text.scrollLeft,
       view: $("editor-panes").dataset.writingView,
       previewTop: panel.querySelector(".writing-preview")?.scrollTop,
     });
@@ -63,7 +64,16 @@ window.FireflyEditor = (() => {
       button.textContent = tab.path.split("/").pop();
       button.title = tab.path;
       button.setAttribute("aria-current", String(active));
-      button.onclick = () => active ? text.focus() : open(tab.path);
+      button.onclick = () => {
+        if (!active) return open(tab.path);
+        if (loading) {
+          ++request;
+          loading = false;
+          $("explorer-status").textContent = "";
+          updateActions();
+        }
+        text.focus();
+      };
       const close = document.createElement("button");
       close.type = "button";
       close.textContent = "×";
@@ -84,6 +94,7 @@ window.FireflyEditor = (() => {
     modeTools = null;
     expand(false);
     ++request;
+    if (loading) $("explorer-status").textContent = "";
     loading = false;
     current = null;
     panel.hidden = true;
@@ -143,11 +154,18 @@ window.FireflyEditor = (() => {
     lines.scrollTop = text.scrollTop;
   }
 
-  function display(file) {
+  function display(file, resetHistory = current !== file) {
     rememberPosition();
     modeTools?.hide();
     if (!tabs.has(file.key)) tabs.set(file.key, {scope, key: file.key, path: file.path});
     const tab = tabs.get(file.key);
+    // Assigning .value does not clear Chromium's native undo history.
+    // Detach briefly so undo cannot insert edits from the previous buffer.
+    if (resetHistory) {
+      const anchor = document.createComment("editor");
+      text.replaceWith(anchor);
+      anchor.replaceWith(text);
+    }
     current = file;
     panel.hidden = false;
     renderTabs();
@@ -156,14 +174,14 @@ window.FireflyEditor = (() => {
     $("editor-assist").textContent = code ? "解释选段" : "润色选段";
     text.wrap = code ? "off" : "soft";
     text.value = file.content;
-    text.setSelectionRange(tab.start || 0, tab.end || 0);
+    text.setSelectionRange(tab.start || 0, tab.end || 0, tab.direction || "none");
     lines.hidden = !code;
     delete lines.dataset.count;
     updateLines();
     updatePosition();
     updateActions();
     modeTools = code ? window.FireflyCodeEditor : window.FireflyWritingEditor;
-    modeTools?.show(file.path, tab.view);
+    modeTools?.show(file.path, code ? tab : tab.view);
     if (tab.view !== "preview") text.focus({preventScroll: true});
     if (tab.previewTop) panel.querySelector(".writing-preview").scrollTop = tab.previewTop;
     text.scrollTop = tab.top || 0;
@@ -221,7 +239,7 @@ window.FireflyEditor = (() => {
       file.encoding = result.encoding;
       file.error = "";
       const focus = document.activeElement;
-      display(file);
+      display(file, true);
       if (focus && focus !== text) focus.focus({preventScroll: true});
     });
   }

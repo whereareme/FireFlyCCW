@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
 IGNORED_DIRS = {
-    ".git", ".fireflycw", "node_modules", "__pycache__", ".venv", "venv",
+    ".git", ".fireflycw", "node_modules", "__pycache__", ".venv", "venv", ".uv-cache",
     "dist", "build", "target", ".next", ".nuxt", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", ".idea", ".vscode", "coverage", "htmlcov", ".tox", ".eggs",
 }
@@ -89,6 +89,7 @@ class IgnoreRules:
             ".fireflycw" in self.root.parts if internal_skills is None else internal_skills
         )
         self.rules = []
+        self._included_dirs = set()
         try:
             source = resolve_path(self.root, ".gitignore")
             with source.open("rb") as stream:
@@ -122,6 +123,8 @@ class IgnoreRules:
             if name.lower().endswith(".firefly-review-tmp"):
                 return True
             candidate, ignored = "/".join(parts[:index]), False
+            if directory and candidate in self._included_dirs:
+                continue
             for pattern, negate, anchored, dir_only in self.rules:
                 if dir_only and not directory:
                     continue
@@ -131,6 +134,8 @@ class IgnoreRules:
                     ignored = not negate
             if ignored:
                 return True
+            if directory:
+                self._included_dirs.add(candidate)
         return False
 
 
@@ -166,19 +171,21 @@ def _walk(root, start, ignores, *, max_depth=None):
         directory, depth = pending.pop()
         try:
             directory = resolve_path(root, directory)
+            prefix = directory.relative_to(root).as_posix()
+            prefix = "" if prefix == "." else prefix + "/"
             with os.scandir(directory) as scan:
                 children = []
                 for entry in scan:
                     visited += 1
                     if visited > MAX_SCAN_ENTRIES:
-                        return True
+                        break
                     path = Path(entry.path)
                     if entry.is_symlink() or is_link(path):
                         continue
                     is_dir = entry.is_dir(follow_symlinks=False)
                     if not is_dir and not entry.is_file(follow_symlinks=False):
                         continue
-                    if not ignores(path.relative_to(root).as_posix(), is_dir):
+                    if not ignores(prefix + entry.name, is_dir):
                         children.append((path, is_dir))
             dirs = []
             for path, is_dir in sorted(children, key=lambda item: (not item[1], item[0].name.lower())):
@@ -188,6 +195,8 @@ def _walk(root, start, ignores, *, max_depth=None):
                         dirs.append((path, depth + 1))
                     else:
                         truncated = True
+            if visited > MAX_SCAN_ENTRIES:
+                return True
             pending.extend(reversed(dirs))
         except (OSError, ValueError):
             truncated = True

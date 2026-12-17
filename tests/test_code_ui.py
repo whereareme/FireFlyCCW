@@ -17,8 +17,8 @@ from fireflyccw.smoke import OfflineModel
 class ConsolePage(LocalPage):
     """Keep JavaScript errors visible to the test class."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent=None, *, open_external_url=None):
+        super().__init__(parent, open_external_url=open_external_url)
         self.console_errors = []
 
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):
@@ -252,6 +252,38 @@ class CodeWebEngineTests(unittest.TestCase):
         self.js("$('code-web-search').checked = !$('code-web-search').checked; $('code-web-search').dispatchEvent(new Event('change', {bubbles: true}))")
         self.until(lambda: self.window.bridge.code_web_search is not initial_search)
 
+    def test_code_completion_selection_and_plan_submission(self):
+        def type_text(value):
+            self.js(f"""$('input').focus(); $('input').value = {value!r};
+                $('input').dispatchEvent(new Event('input', {{bubbles: true}}))""")
+
+        def press(key):
+            self.js(f"""$('input').dispatchEvent(new KeyboardEvent('keydown',
+                {{key: {key!r}, bubbles: true, cancelable: true}}))""")
+
+        type_text("检查@app")
+        self.until(lambda: self.js("Boolean($('code-mention-results').querySelector('button'))"))
+        self.js("$('code-mention-results').querySelector('button').click()")
+        self.until(lambda: self.js("$('input').value === '检查@app.py ' && $('code-mention-popover').hidden"))
+        type_text("检查@app.py @")
+        self.until(lambda: self.js("$('code-mention-results').querySelectorAll('button').length >= 3"))
+        press("ArrowUp")
+        self.assertTrue(self.js("document.activeElement === $('input')"))
+        press("Tab")
+        self.until(lambda: self.js("$('input').value.endsWith('@README.md ')"))
+        self.assertEqual(self.js("$('code-context-chips').childElementCount"), 2)
+        type_text("/")
+        press("ArrowDown")
+        press("Enter")
+        self.assertEqual(self.js("$('input').value"), "/review ")
+        type_text("/unknown")
+        self.assertTrue(self.js("$('code-slash-popover').hidden"))
+        type_text("/plan")
+        press("Enter")
+        self.until(lambda: self.js("window.fireflyUIState.code_mode === 'plan' && !$('input').value"))
+        self.assertEqual(self.js("submitted.size"), 0)
+        self.assertEqual(self.js("$('code-context-chips').childElementCount"), 2)
+
     def test_permission_trigger_click_targets_mutual_exclusion_and_modes(self):
         self.assertTrue(self.js("Boolean($('code-permission-trigger'))"))
 
@@ -301,6 +333,33 @@ class CodeWebEngineTests(unittest.TestCase):
         self.js("$('code-context-trigger').click()")
         self.js("document.body.click()")
         self.until(lambda: self.js("$('code-context-popover').hidden && $('code-permission-popover').hidden"))
+
+    def test_live_code_task_review_editor_and_history(self):
+        from threading import Event
+        from tests.test_thinking_window import StreamingModel
+
+        gate = Event()
+        bridge = self.window.bridge
+        bridge.model_factory = lambda _: StreamingModel(answer_gate=gate)
+        bridge.addCodeContextRef("file", "app.py", "app.py")
+        try:
+            bridge.send("列出任务并写入一个文件")
+            self.until(lambda: self.js("!$('code-task').hidden && !$('code-task-review').hidden"))
+            self.js("$('code-task-toggle').click()")
+            self.assertIn("任务 0/1", self.js("$('code-task-count').textContent"))
+            self.assertIn("thinking-test.txt", self.js("$('code-task-files').textContent"))
+            self.assertEqual(self.js("document.querySelector('.message-code-refs .code-context-chip').dataset.inclusion"), "included")
+            self.js("$('code-task-files').querySelector('button').click()")
+            self.until(lambda: self.js("$('review-title').textContent === 'thinking-test.txt' && Boolean(document.querySelector('.review-card-edit'))"))
+            self.js("document.querySelector('.review-card-edit').click()")
+            self.until(lambda: self.js("!$('project-editor').hidden && $('editor-text').value.includes('PRIVATE-FILE')"))
+        finally:
+            gate.set()
+        self.until(lambda: bridge.worker is None and self.js("$('code-task').hidden"))
+        saved = bridge.store.messages(bridge.active["code"])[-1]
+        self.assertEqual(saved["thinking"]["todos"][0]["status"], "in_progress")
+        self.assertEqual(saved["review"]["files"][0]["path"], "thinking-test.txt")
+
     def test_code_review_defaults_to_docked_sidebar_with_changes_and_tab_switching(self):
         run_id = self._record_code_changes()
         self.window.resize(1360, 860)
@@ -457,12 +516,21 @@ class CodeWebEngineTests(unittest.TestCase):
         self.until(lambda: self.js("document.querySelectorAll('.review-comment-card').length === 1"))
         self.assertFalse(self.js("$('review-submit-comments').hidden"))
         self.assertIn("1", self.js("$('review-submit-comments').textContent"))
+        bridge = self.window.bridge
+        key = bridge.active["code"]
+        bridge.store.add_attachment_bytes(key, "draft.txt", b"draft")
+        bridge.addCodeContextRef("file", "app.py", "app.py")
+        self.js("$('input').value = '下一轮草稿'; $('input').dispatchEvent(new Event('input'))")
         self.js("$('review-submit-comments').click()")
         self.until(lambda: self.js("window.reviewUI.getComments().length === 0"))
         self.until(lambda: self.window.bridge.worker is None and any(
             "请补充边界检查" in msg["content"]
             for msg in self.window.bridge.store.messages(self.window.bridge.active["code"])
         ))
+        self.assertEqual(self.js("$('input').value"), "下一轮草稿")
+        self.assertIsNone(bridge.store.attachments(key)[0]["message_id"])
+        self.assertEqual(bridge.payload()["code_context_refs"][0]["path"], "app.py")
+        self.assertNotIn("下一轮草稿", bridge.store.messages(key)[0]["content"])
 
         # 4. Auto-fallback to Git working tree when latest run has 0 changes
         if shutil.which("git"):

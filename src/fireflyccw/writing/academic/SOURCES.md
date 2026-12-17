@@ -1,5 +1,11 @@
 # 来源与适配
 
+科研助手工作流改编自 [CCFA-Skills v0.13.0](https://github.com/mikubaka88/CCFA-Skills/tree/v0.13.0)，
+来源包括 ccf-paper-to-exemplar、ccf-integrity-auditor、ccf-paper-reviewer、
+ccf-idea-optimizer、ccf-idea-reviewer 和 ccf-literature-monitor。
+许可见 [LICENSE.ccfa-skills](LICENSE.ccfa-skills)。本项目按冻土与土壤生态研究重写了指导材料，
+使用本地文献库、写作项目、模型与检索设置执行。未捆绑上游论文库或安装器。
+
 PaperRefine: https://github.com/wp-a/paper-refine
 
 固定提交：`b531d3b5a12653f467ee0e1f551f46fd9bb34ecb`，获取日期 2026-11-30。

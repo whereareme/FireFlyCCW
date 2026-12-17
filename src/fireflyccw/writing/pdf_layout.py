@@ -21,11 +21,14 @@ from itertools import groupby
 from pathlib import Path
 from statistics import median
 from threading import Lock, RLock, local
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from PySide6.QtCore import QBuffer, QFile, QIODevice, QModelIndex, QPointF, QRect, QSize, Qt
+from PySide6.QtCore import QBuffer, QFile, QIODevice, QModelIndex, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter
-from PySide6.QtPdf import QPdfBookmarkModel, QPdfDocument
+from fireflyccw.qt_pdf import pdf_document
+
+if TYPE_CHECKING:
+    from PySide6.QtPdf import QPdfDocument
 
 
 MAX_PDF_BYTES = 35_000_000
@@ -72,6 +75,7 @@ def close_thread_pdf_documents() -> None:
 
 
 def _load_document(path: Path, source: tuple) -> QPdfDocument:
+    QPdfDocument = pdf_document(PdfLayoutError)
     if not hasattr(_DOCUMENTS, "pool"):
         _DOCUMENTS.pool = OrderedDict()
     pool = _DOCUMENTS.pool
@@ -162,6 +166,21 @@ def _page_size(doc: QPdfDocument, page_index: int) -> tuple[float, float]:
     return width, height
 
 
+def extract_pdf_page_texts(file_path: str | Path, *, max_pages=None, cancel_event=None) -> list[str]:
+    """Read pages under the viewer lock. Workers must close their thread's cache on exit."""
+    path, source = _pdf_source(file_path)
+    with _pdf_document(path, source) as doc:
+        count = doc.pageCount()
+    pages = []
+    for index in range(count if max_pages is None else min(count, max_pages)):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        # Release the QtPdf lock between pages so reader navigation can interleave.
+        with _pdf_document(path, source) as doc:
+            pages.append(doc.getAllText(index).text().strip())
+    return pages
+
+
 def get_pdf_page_sizes(file_path: str | Path) -> list[dict]:
     path, source = _pdf_source(file_path)
     with _pdf_document(path, source) as doc:
@@ -173,8 +192,21 @@ def get_pdf_page_sizes(file_path: str | Path) -> list[dict]:
 
 
 def _selection_boxes(selection):
-    return [rect for polygon in selection.bounds()
-            if not polygon.isEmpty() and not (rect := polygon.boundingRect()).isEmpty()]
+    rects = []
+    for polygon in selection.bounds():
+        if polygon.isEmpty():
+            continue
+        rect = polygon.boundingRect()
+        if rect.width() <= 0 and rect.height() <= 0:
+            continue
+        # Preserve thin horizontal strokes (e.g. en-dash / minus table cells) whose
+        # PDF bounding rect reports zero height and would otherwise fail isEmpty().
+        if rect.height() <= 0:
+            rect = QRectF(rect.x(), rect.y() - 0.5, rect.width(), 1.0)
+        elif rect.width() <= 0:
+            rect = QRectF(rect.x() - 0.5, rect.y(), 1.0, rect.height())
+        rects.append(rect)
+    return rects
 
 
 def _row_geometry(rects, page_width: float, page_height: float):
@@ -277,11 +309,21 @@ def _line_selection(doc, page_index: int, start: int, length: int):
 def _split_row(doc, page_index: int, start: int, content: str, bounds: list,
                page_width: float, cancel_event=None) -> list[tuple[int, int, list]]:
     """Map horizontal gaps back to contiguous ranges in Qt's text stream."""
+    # Mixed horizontal/vertical boxes (e.g. rotated table headers) or multi-row
+    # selections cannot be split by 1D x-cuts alone.
+    thicknesses = [min(box.width(), box.height()) for box in bounds if box.width() > 0 and box.height() > 0]
+    min_thick = max(thicknesses) if thicknesses else 8.0
+    has_vertical = any(box.height() > box.width() * 2.5 and box.width() < page_width * 0.04 for box in bounds)
+    multi_y = max(box.bottom() for box in bounds) - min(box.top() for box in bounds) > max(2.8 * min_thick, 16.0)
+    if has_vertical or multi_y:
+        mixed = _split_mixed_row(doc, page_index, start, content, min_thick, page_width, cancel_event)
+        if mixed:
+            return mixed
     ordered = sorted(bounds, key=lambda box: box.left())
     right = ordered[0].right()
     left = ordered[0].left()
-    margin_limit = max(3 * ordered[0].height(), page_width * 0.032)
-    threshold = max(3 * max(box.height() for box in bounds), page_width * 0.032)
+    margin_limit = max(3 * min(ordered[0].width(), ordered[0].height()), page_width * 0.032)
+    threshold = max(3 * min_thick, page_width * 0.032)
     cuts = []
     for box in ordered[1:]:
         # The small type in a line-number column can be much shorter than
@@ -349,54 +391,299 @@ def _split_row(doc, page_index: int, start: int, content: str, bounds: list,
     return ranges
 
 
+def _split_mixed_row(doc, page_index: int, start: int, content: str, min_thick: float,
+                     page_width: float, cancel_event=None) -> list[tuple[int, int, list]]:
+    """Split a multi-orientation or multi-row selection into independent table cells."""
+    tokens = list(re.finditer(r"\S+", content))
+    if len(tokens) < 2:
+        return []
+    h_gap = max(2.2 * min_thick, page_width * 0.018)
+    cells = []
+    cur_lo = cur_hi = None
+    cur_boxes = []
+    prev = None
+    for match in tokens:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError
+        lo, hi = match.span()
+        sel = _line_selection(doc, page_index, start + lo, hi - lo)
+        boxes = _selection_boxes(sel) if sel is not None else []
+        if not boxes:
+            return []
+        left = min(b.left() for b in boxes)
+        right = max(b.right() for b in boxes)
+        top = min(b.top() for b in boxes)
+        bottom = max(b.bottom() for b in boxes)
+        bw, bh = right - left, bottom - top
+        vert = bh > bw * 1.8 and bw < page_width * 0.035
+        new_cell = False
+        if prev is not None:
+            p_left, p_right, p_top, p_bottom, p_w, p_h, p_vert = prev
+            if vert != p_vert:
+                new_cell = True
+            elif vert:
+                same_col = abs((left + right) / 2 - (p_left + p_right) / 2) <= max(1.8 * max(bw, p_w), 8.0)
+                v_limit = max(3.0 * max(bw, p_w), 18.0)
+                if not same_col or top > p_bottom + v_limit or bottom < p_top - v_limit:
+                    new_cell = True
+            else:
+                same_y = abs((top + bottom) / 2 - (p_top + p_bottom) / 2) <= max(1.2 * max(bh, p_h), 6.0)
+                if not same_y or left - p_right > h_gap or left < p_left - 2.0:
+                    new_cell = True
+        if new_cell and cur_lo is not None:
+            cells.append((cur_lo, cur_hi, cur_boxes))
+            cur_lo, cur_hi, cur_boxes = lo, hi, list(boxes)
+        else:
+            if cur_lo is None:
+                cur_lo = lo
+            cur_hi = hi
+            cur_boxes.extend(boxes)
+        prev = (left, right, top, bottom, bw, bh, vert)
+    if cur_lo is not None:
+        cells.append((cur_lo, cur_hi, cur_boxes))
+    return cells if len(cells) >= 2 else []
+
+
+def _split_sparse_row(doc, page_index: int, start: int, content: str, box_h: float,
+                      page_width: float, cancel_event=None) -> list[tuple[int, int, list]]:
+    """Split a single wide QtPdf selection box whose words hide wide table column voids."""
+    tokens = list(re.finditer(r"\S+", content))
+    if len(tokens) < 2:
+        return []
+    gap_limit = max(4.5 * box_h, page_width * 0.045)
+    cells = []
+    cur_lo = cur_hi = None
+    cur_boxes = []
+    prev_right = None
+    for match in tokens:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError
+        lo, hi = match.span()
+        sel = _line_selection(doc, page_index, start + lo, hi - lo)
+        boxes = _selection_boxes(sel) if sel is not None else []
+        if not boxes:
+            return []
+        left = min(b.left() for b in boxes)
+        right = max(b.right() for b in boxes)
+        if prev_right is not None and left - prev_right > gap_limit:
+            cells.append((cur_lo, cur_hi, cur_boxes))
+            cur_lo, cur_hi, cur_boxes = lo, hi, list(boxes)
+        else:
+            if cur_lo is None:
+                cur_lo = lo
+            cur_hi = hi
+            cur_boxes.extend(boxes)
+        prev_right = right
+    if cur_lo is not None:
+        cells.append((cur_lo, cur_hi, cur_boxes))
+    return cells if len(cells) >= 2 else []
+
+
+_SUPERSCRIPT_CANDIDATE_RE = re.compile(
+    r"(?:(?<![\d.])(?:(?<=[A-Za-z)\]}%’”\"'.,;:])|(?<=\s))|^)"
+    r"([-–−]?\d+(?:\s*[,–—-]\s*\d+)*)"
+    r"(?=$|[\s.,;:)\]’”\"'†‡*])"
+)
+
+
+_SUB_DIGITS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+
+
+def _annotate_superscripts(doc, page_index: int, start: int, content: str, bounds: list,
+                           cancel_event=None) -> str | None:
+    """Wrap geometrically raised superscripts in <sup>...</sup> and convert lowered chemical/math subscripts."""
+    if len(bounds) < 2 or not content or not any(ch.isdigit() for ch in content):
+        return None
+    h_boxes = [b for b in bounds if b.height() >= 3.5 and b.width() > 0]
+    if not h_boxes:
+        return None
+    ref_h = max(b.height() for b in h_boxes)
+    main_boxes = [b for b in h_boxes if b.height() >= 0.72 * ref_h]
+    if not main_boxes:
+        return None
+    main_bot = median(b.bottom() for b in main_boxes)
+    main_top = median(b.top() for b in main_boxes)
+    has_raised = any(
+        1.5 <= b.height() <= 0.85 * ref_h
+        and b.bottom() <= main_bot - max(1.5, 0.22 * ref_h)
+        and b.top() <= main_top + 0.30 * ref_h
+        for b in bounds
+    )
+    has_lowered = any(
+        1.5 <= b.height() <= 0.85 * ref_h
+        and b.top() >= main_top + max(1.8, 0.25 * ref_h)
+        for b in bounds
+    )
+    if not has_raised and not has_lowered:
+        return None
+
+    hits = []
+    for match in _SUPERSCRIPT_CANDIDATE_RE.finditer(content):
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError
+        lo, hi = match.span(1)
+        if lo == 0 and hi < len(content) and not content[hi].isspace():
+            continue
+        msel = _line_selection(doc, page_index, start + lo, hi - lo)
+        mboxes = _selection_boxes(msel) if msel is not None else []
+        if not mboxes:
+            continue
+        m_top = min(b.top() for b in mboxes)
+        m_bot = max(b.bottom() for b in mboxes)
+        m_h = m_bot - m_top
+        if m_h > 0.85 * ref_h or m_h >= ref_h - 0.5:
+            continue
+        idx = lo - 1
+        while idx >= 0 and (content[idx].isspace() or content[idx] in ".,;:'\"’”"
+                            or any(a <= idx < b for a, b, _ in hits)):
+            idx -= 1
+        if idx < 0:
+            idx = hi
+            while idx < len(content) and (content[idx].isspace() or content[idx] in ".,;:'\"’”"):
+                idx += 1
+            if idx >= len(content):
+                continue
+        psel = _line_selection(doc, page_index, start + idx, 1)
+        pboxes = _selection_boxes(psel) if psel is not None else []
+        if not pboxes:
+            continue
+        p_top = min(b.top() for b in pboxes)
+        p_bot = max(b.bottom() for b in pboxes)
+        p_h = p_bot - p_top
+        is_desc = content[idx] in "gjpqy()[]"
+        min_lift = max(2.6, 0.36 * p_h) if is_desc else max(1.5, 0.25 * p_h)
+        token = match.group(1)
+        if has_raised and m_bot <= p_bot - min_lift and m_top <= p_top + max(0.8, 0.15 * p_h):
+            hits.append((lo, hi, f"<sup>{token}</sup>"))
+        elif (has_lowered and lo > 0 and content[lo - 1].isalpha()
+              and re.fullmatch(r"\d{1,3}", token)
+              and m_top >= p_top + max(2.0, 0.32 * p_h) and m_bot >= p_bot + 0.4):
+            hits.append((lo, hi, token.translate(_SUB_DIGITS)))
+    if not hits:
+        return None
+    parts = []
+    pos = 0
+    for lo, hi, replacement in hits:
+        parts.append(content[pos:lo])
+        parts.append(replacement)
+        pos = hi
+    parts.append(content[pos:])
+    return _clean_line("".join(parts))
+
+
 def _extract_lines(doc: QPdfDocument, page_index: int, raw_text: str,
                    page_width: float, page_height: float, cancel_event=None) -> list[dict]:
     lines = []
     offset = 0
-    # A discretionary hyphen can replace the newline before the next
-    # manuscript line number. Keep the character offsets in the original PDF.
+    pdf_drift = 0
+    # QtPdf / PDFium emits U+FFFE for every discretionary line-break hyphen
+    # without a newline, which can merge body lines across columns or into
+    # footers. Split every U+FFFE while keeping exact PDF character offsets.
     if "\ufffe" in raw_text:
-        raw_text = re.sub(r"\ufffe(?=\d{1,4}\s)", "\n", raw_text)
-    for raw_segment in raw_text.splitlines(keepends=True):
+        segments = re.findall(r"[^\r\n\ufffe]*(?:\r\n|\r|\n|\ufffe)|[^\r\n\ufffe]+", raw_text)
+    else:
+        segments = raw_text.splitlines(keepends=True)
+    for raw_segment in segments:
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError
-        content = raw_segment.rstrip("\r\n")
+        hyphen_break = raw_segment.endswith("\ufffe")
+        content = raw_segment.rstrip("\r\n\ufffe")
         start = offset
         offset += len(raw_segment)
         text = _clean_line(content)
         if not text:
             continue
-        selection = _line_selection(doc, page_index, start, len(content))
+        # Include the trailing U+FFFE glyph so the line box also covers the printed hyphen.
+        sel_len = len(content) + (1 if hyphen_break else 0)
+        sel_start = max(0, start + pdf_drift)
+        selection = _line_selection(doc, page_index, sel_start, sel_len)
+        if selection is None and hyphen_break:
+            sel_len = len(content)
+            selection = _line_selection(doc, page_index, sel_start, sel_len)
         if selection is None:
             continue
+        # QtPdf's internal PDFium text buffer can drift by +/-1+ chars from getAllText()
+        # around certain math symbols/ligatures, clipping the last glyph on every later line.
+        probe = content[:min(len(content), 16)]
+        text_fn = getattr(selection, "text", None)
+        if len(probe) >= 3 and callable(text_fn):
+            sel_text = text_fn()
+            if isinstance(sel_text, str) and not sel_text.startswith(probe):
+                win_start = max(0, sel_start - 8)
+                win_sel = _line_selection(doc, page_index, win_start, sel_len + 20)
+                win_text_fn = getattr(win_sel, "text", None) if win_sel is not None else None
+                if callable(win_text_fn):
+                    pos = win_text_fn().find(probe)
+                    if pos >= 0:
+                        sel_start = win_start + pos
+                        pdf_drift = sel_start - start
+                        reselected = _line_selection(doc, page_index, sel_start, sel_len)
+                        if reselected is not None:
+                            selection = reselected
         try:
             bounds = _selection_boxes(selection)
         except Exception:
             bounds = []
         if not bounds:
             continue
+        # QtPdf/PDFium can attach a 0/1pt discretionary hyphen glyph from the end of
+        # the preceding line onto the selection right after U+FFFE. Drop any tiny
+        # floating dash strictly above the main line so it never overlaps the row above.
+        if len(bounds) >= 2:
+            main = [b for b in bounds if b.height() >= 3.5]
+            if main:
+                main_top = min(b.top() for b in main)
+                cleaned_bounds = [
+                    b for b in bounds
+                    if not (b.height() <= 2.0 and b.width() <= 8.0 and b.bottom() <= main_top - 1.5)
+                ]
+                if cleaned_bounds:
+                    bounds = cleaned_bounds
         x, y, w, h, may_split = _row_geometry(bounds, page_width, page_height)
         row = {"text": text, "x": x, "y": y, "w": w, "h": h}
+        if hyphen_break:
+            row["_hyphen_break"] = True
         parts = None
         if may_split and not _is_header_footer(row):
-            parts = _split_row(doc, page_index, start, content, bounds, page_width, cancel_event)
+            parts = _split_row(doc, page_index, sel_start, content, bounds, page_width, cancel_event)
+        elif (len(bounds) == 1 and w >= 0.22 and len(content) >= 10
+              and not _is_header_footer(row)
+              and bounds[0].width() > len(content) * max(bounds[0].height() * 0.68, 4.5)):
+            parts = _split_sparse_row(
+                doc, page_index, sel_start, content, bounds[0].height(), page_width, cancel_event,
+            )
         if not parts:
             row["id"] = f"l{len(lines)}"
+            if sel_start != start:
+                row["pdf_drift"] = sel_start - start
             row["start_idx"], row["end_idx"] = start, start + len(content)
+            if not _is_header_footer(row):
+                tagged = _annotate_superscripts(doc, page_index, sel_start, content, bounds, cancel_event)
+                if tagged:
+                    row["_tagged"] = tagged
             lines.append(row)
             continue
-        for lo, hi, boxes in parts:
+        for idx, (lo, hi, boxes) in enumerate(parts):
             x, y, w, h, _ = _row_geometry(boxes, page_width, page_height)
-            lines.append({
+            entry = {
                 "id": f"l{len(lines)}", "text": _clean_line(content[lo:hi]),
                 "x": x, "y": y, "w": w, "h": h,
                 "start_idx": start + lo, "end_idx": start + hi, "_split": True,
-            })
+            }
+            if sel_start != start:
+                entry["pdf_drift"] = sel_start - start
+            if hyphen_break and idx == len(parts) - 1:
+                entry["_hyphen_break"] = True
+            if not _is_header_footer(entry):
+                tagged = _annotate_superscripts(doc, page_index, sel_start + lo, content[lo:hi], boxes, cancel_event)
+                if tagged:
+                    entry["_tagged"] = tagged
+            lines.append(entry)
     return lines
 
 
 _CAPTION_RE = re.compile(r"^(?:Extended\s+Data\s+Fig\.?|Figure|Fig\.?|Scheme)\s+[A-Za-z]?\d+[A-Za-z]?\b", re.I)
-_TABLE_RE = re.compile(r"^Table\s+[A-Za-z]?\d+[A-Za-z]?\b", re.I)
+_TABLE_RE = re.compile(r"^Table\s+[A-Za-z]?\d+[A-Za-z]?\b(?!\s*[)\],;])", re.I)
 _SECTION_NUMBER_RE = re.compile(r"^(?:(?:\d+|[A-Z])(?:\.\d+)+\.?|\d+[.)])(?=\s|$)")
 _HEADING_RE = re.compile(_SECTION_NUMBER_RE.pattern + r"\s+\d*[A-Z\u3400-\u9fff]")
 _SECTION_RE = re.compile(
@@ -406,11 +693,17 @@ _SECTION_RE = re.compile(
     r"Author Contributions|Research Article)\b\s*[:：]?", re.I,
 )
 _RUN_IN_RE = re.compile(r"^(?:Abstract|Plain Language Summary|Key Points)\b", re.I)
-_HEADER_RE = re.compile(r"10\.\d{4,9}/|\bJournal of\b|\bet al\.|\bof \d+\b|^Page \d+\b", re.I)
+_HEADER_RE = re.compile(
+    r"10\.\d{4,9}/|^.{0,30}\bJournal of\b|^Page \d+\b|(?:^|\s)\d+\s+of\s+\d+\s*$|"
+    r"^(?:\d+\s+)?(?:(?-i:[A-Z])[\w.'’‐-]*\s+){1,4}et al\.\s*(?:$|[|/–—]|\d+\s*$)", re.I,
+)
 _CONTACT_RE = re.compile(r"(?:(?:doi:\s*)?10\.\d{4,9}/\S+|(?:https?://|www\.)\S+|\S+@\S+\.\S+)", re.I)
-_REFERENCE_RE = re.compile(r"^(?:[A-Z][\w'’‐-]+, [A-Z]\.|[A-Z]{2,} ).* \((?:19|20)\d{2}[a-z]?\)\.")
+_REFERENCE_RE = re.compile(
+    r"^(?:[A-Z][\w'’‐-]+, [A-Z]\..*|[A-Z]{2,}(?:[\s,&/-]+[A-Z][A-Za-z&.-]*)*) \((?:19|20)\d{2}[a-z]?\)\."
+)
 _WRAPPED_URL_RE = re.compile(r"https?://(?:\S*[./‐-])?$")
 _BULLET_RE = re.compile(r"^(?:[•‣●\uf0b7◦▪▫▸▹◆◇]|[-–—]\s)")
+_NUMBERED_ITEM_RE = re.compile(r"^\d{1,2}[.)]\s+[A-Z\u3400-\u9fff]")
 _FIELD_RE = re.compile(
     r"^(?i:Title|Authors?|Author \d+|\*?Corresponding Author|All Author's Institution|"
     r"E-mail(?: and ORCID of the authors)?|ORCID|Tel|Contact Address|Keywords)\s*[:：]|^[a-z]\.\s+[A-Z]"
@@ -421,12 +714,19 @@ _PANEL_RE = re.compile(r"^(?:\(?[a-zA-Z]\)?|[a-zA-Z]\)|\([a-zA-Z]\)|R[²2]\s*=\s
 
 def _is_header_footer(line: dict, next_y: float | None = None) -> bool:
     x, y, w, h = (line[k] for k in "xywh")
+    # Full lines of running prose can reach into the margin in compact journals.
+    if (h > 0 and (y < .085 or y + h > .945) and .015 < y < .985 and w > .20
+            and len(re.findall(r"\b[a-z]{3,}\b", line["text"])) >= 5
+            and not _HEADER_RE.search(line["text"])):
+        return False
     if y < 0.055 or y + h > 0.945 or (w < 0.03 and h > 0.20 and (x < 0.04 or x + w > 0.96)):
         return True
     if y >= 0.085:
         return False
+    # A short journal masthead can use a larger display face than the article title.
+    masthead = w < .30 and x < .20 and len(line["text"].split()) <= 4 and line["text"].islower()
     return bool(_HEADER_RE.search(line["text"]) or (
-        y < 0.075 and h < 0.022 and next_y is not None and next_y - y - h > 0.018
+        y < 0.075 and (h < 0.022 or masthead) and next_y is not None and next_y - y - h > 0.018
         and not _SECTION_RE.fullmatch(line["text"]) and not _HEADING_RE.match(line["text"])
     ))
 
@@ -445,25 +745,31 @@ def _gutters(lines: list[dict]) -> list[tuple[float, float]]:
         if len(starts) - started < 2:
             break
         right = starts[started]
-        if right <= 0.84 and right - left >= 0.015 - 1e-9:
+        if right <= 0.94 and right - left >= 0.015 - 1e-9:
             candidates.append((started - count, left - right, left, right))
     return [(left, right) for _, _, left, right in sorted(candidates)]
 
 
 def _mark_table_rows(left: list[dict], right: list[dict]) -> None:
     # Baselines alone are not enough: a journal sidebar can line up with
-    # every row of the main text. Require repeated labels or split cells.
+    # every row of the main text. Require repeated labels, split cells, or numbered table rows.
     labels = [a for a in left if a.get("_split") or a["text"].endswith((":", "："))]
-    if len(labels) < 2 or len(labels) * 2 < len(left):
-        return
-    rows = [(a, b) for a in labels for b in right if _same_row(a, b)]
-    if len(rows) >= 2:
-        for a, b in rows:
-            a["_cell_start"] = b["_cell_start"] = True
+    if len(labels) >= 2 and len(labels) * 2 >= len(left):
+        rows = [(a, b) for a in labels for b in right if _same_row(a, b)]
+        if len(rows) >= 2:
+            for a, b in rows:
+                a["_cell_start"] = b["_cell_start"] = True
+            return
+    numbered = [a for a in left if _NUMBERED_ITEM_RE.match(a["text"])]
+    if len(numbered) >= 3:
+        rows = [(a, b) for a in numbered for b in right if _same_row(a, b)]
+        if len(rows) >= 3:
+            for a, b in rows:
+                a["_cell_start"] = b["_cell_start"] = True
 
 
 def _cut_columns(ordered: list[dict], depth: int = 0) -> list[list[dict]]:
-    if depth >= 2 or len(ordered) < 4:
+    if depth >= 7 or len(ordered) < 4:
         return [ordered] if ordered else []
     for left_edge, right_edge in _gutters(ordered):
         def spans(line):
@@ -485,6 +791,13 @@ def _cut_columns(ordered: list[dict], depth: int = 0) -> list[list[dict]]:
                     # Keep short title/caption continuations above the first
                     # paired row with their spanning lead, outside the cells.
                     prefix = next((i for i, row in enumerate(rows) if row.get("_cell_start")), 0)
+                    # A short tail of a spanning paragraph can sit above both columns.
+                    if (not prefix and pending and len(left) >= 3 and rows[0] is left[0]
+                            and left[0]["text"][:1].islower()
+                            and abs(left[0]["x"] - pending[-1]["x"]) < .015
+                            and _gap(pending[-1], left[0]) < .006
+                            and _gap(left[0], left[1]) > .018 and _gap(left[0], right[0]) > .018):
+                        prefix = 1
                     if prefix:
                         pending.extend(rows[:prefix])
                         left = [line for line in rows[prefix:] if line["x"] < right_edge]
@@ -492,7 +805,7 @@ def _cut_columns(ordered: list[dict], depth: int = 0) -> list[list[dict]]:
                         for line in pending:
                             line["_full_width"] = True
                     if pending:
-                        groups.append(pending)
+                        groups.extend(_cut_columns(pending, depth + 1) if len(pending) < len(ordered) else [pending])
                         pending = []
                     groups.extend(_cut_columns(left, depth + 1))
                     groups.extend(_cut_columns(right, depth + 1))
@@ -500,9 +813,44 @@ def _cut_columns(ordered: list[dict], depth: int = 0) -> list[list[dict]]:
             pending.extend(rows)
         if groups:
             if pending:
-                groups.append(pending)
+                groups.extend(_cut_columns(pending, depth + 1) if len(pending) < len(ordered) else [pending])
             return groups
     return [ordered]
+
+
+def _split_bands(ordered: list[dict]) -> list[list[dict]]:
+    """Split vertically separated layout regions (e.g. figures, full-width captions, and two-column prose)."""
+    if len(ordered) < 4:
+        return [ordered] if ordered else []
+    bands: list[list[dict]] = []
+    current: list[dict] = [ordered[0]]
+    max_bottom = ordered[0]["y"] + ordered[0]["h"]
+    band_is_caption = False
+    for idx in range(1, len(ordered)):
+        line = ordered[idx]
+        gap = line["y"] - max_bottom
+        is_caption = bool((_CAPTION_RE.match(line["text"]) or _TABLE_RE.match(line["text"]))
+                          and not re.match(
+                              r"^(?:Extended\s+Data\s+Fig\.?|Figure|Fig\.?|Scheme)\s+[A-Za-z]?\d+[A-Za-z]?\s+"
+                              r"(?:in|of|and|to|for|with|shows?|illustrates?|presents?|compares?)\b",
+                              line["text"], re.I,
+                          ))
+        spanning_caption = is_caption and (
+            line["w"] >= 0.50
+            or any(_same_row(line, other) and other["x"] >= 0.48 for other in ordered[idx + 1:idx + 4])
+        )
+        if gap >= 0.038 or (spanning_caption and gap >= 0.008) or (band_is_caption and gap >= 0.018):
+            bands.append(current)
+            current = [line]
+            max_bottom = line["y"] + line["h"]
+            band_is_caption = spanning_caption
+        else:
+            current.append(line)
+            bottom = line["y"] + line["h"]
+            if bottom > max_bottom:
+                max_bottom = bottom
+    bands.append(current)
+    return bands
 
 
 def _column_groups(lines: list[dict]) -> list[list[dict]]:
@@ -526,7 +874,11 @@ def _column_groups(lines: list[dict]) -> list[list[dict]]:
             margin.append([{**line, "_kind": "header_footer"}])
         else:
             body.append(line)
-    return headers + _cut_columns(body) + footers
+    groups = list(headers)
+    for band in _split_bands(body):
+        groups.extend(_cut_columns(band))
+    groups.extend(footers)
+    return groups
 
 
 def _same_row(a: dict, b: dict) -> bool:
@@ -536,14 +888,23 @@ def _same_row(a: dict, b: dict) -> bool:
     return abs(centers) <= 0.45 * height or overlap >= 0.5 * height
 
 
-def _merge_fragments(group: list[dict], page_width: float) -> list[dict]:
+def _is_vertical_line(line: dict) -> bool:
+    return (line["w"] < 0.035 and line["h"] >= 0.035
+            and line["h"] > line["w"] * 2.5 and len(line["text"]) >= 3)
+
+
+def _merge_fragments(group: list[dict], page_width: float, *, max_gap_pt: float | None = None) -> list[dict]:
     """Join superscripts and icon-separated runs only inside an established column."""
     merged = []
-    limit = max(22.0 / page_width, 0.035)
+    limit = (max_gap_pt / page_width) if max_gap_pt is not None else max(9.0 / page_width, 0.014)
     start = 0
     while start < len(group):
+        if _is_vertical_line(group[start]):
+            merged.append(group[start])
+            start += 1
+            continue
         end = start + 1
-        while end < len(group) and _same_row(group[start], group[end]):
+        while end < len(group) and not _is_vertical_line(group[end]) and _same_row(group[start], group[end]):
             end += 1
         # A raised marker can precede both of its neighbours in y order.
         row = sorted(group[start:end], key=lambda item: item["x"])
@@ -552,26 +913,40 @@ def _merge_fragments(group: list[dict], page_width: float) -> list[dict]:
         for b in row[1:]:
             a = merged[-1]
             gap = b["x"] - a["x"] - a["w"]
-            if not -2.0 / page_width <= gap <= limit or (b.get("_split") and gap >= 0.032):
+            inline_frac = (-12.0 / page_width <= gap < -2.0 / page_width
+                           and b["x"] + b["w"] > a["x"] + a["w"] + 0.04
+                           and b["x"] > a["x"] + 0.04)
+            if (not ((-2.0 / page_width <= gap <= limit) or inline_frac)
+                    or (b.get("_split") and gap >= 0.014)
+                    or (a["w"] > 0.20 and b["w"] > 0.15 and gap > 0.008)):
                 merged.append(b)
                 continue
             top = min(a["y"], b["y"])
-            separator = "" if b["text"].startswith((",", ".", ";", ":", ")", "]")) else " "
-            merged[-1] = {
+            separator = ("/" if inline_frac else
+                         "" if b["text"].startswith((",", ".", ";", ":", ")", "]")) else " ")
+            entry = {
                 **a, "text": a["text"] + separator + b["text"], "y": top,
                 "w": _round(max(a["w"], b["x"] + b["w"] - a["x"])),
                 "h": _round(max(a["y"] + a["h"], b["y"] + b["h"]) - top),
                 "start_idx": min(a["start_idx"], b["start_idx"]),
                 "end_idx": max(a["end_idx"], b["end_idx"]),
             }
+            if a.get("_tagged") or b.get("_tagged"):
+                b_tag = b.get("_tagged", b["text"])
+                tag_sep = ("/" if inline_frac else
+                           "" if (separator == "" or (b_tag.startswith("<sup>") and gap <= 2.5 / page_width)) else " ")
+                entry["_tagged"] = a.get("_tagged", a["text"]) + tag_sep + b_tag
+            merged[-1] = entry
     return merged
 
 
 def _author_list(text: str) -> bool:
+    # PDFium can flatten superscript affiliation lists into "Smitha,b,c, Jonesd".
+    text = re.sub(r"(?<=[a-z])(?:,[a-z])+(?=, | and | & |$)", "", text)
     # Require evidence beyond title case: affiliation markers, initials, or a list.
-    if not re.search(r"[a-z][\d¹²³⁰⁴-⁹]|(?:^| )[A-Z]\.|, ", text):
+    if not re.search(r"[a-z]\s*[\d¹²³⁰⁴-⁹]|(?:^| )[A-Z]\.|, ", text):
         return False
-    names = re.sub(r"(?<=[a-z])[\d¹²³⁰⁴-⁹]+(?:,\d+)*[*†‡]?", "", text)
+    names = re.sub(r"(?<=[a-z])\s*[\d¹²³⁰⁴-⁹]+(?:,\s*\d+)*(?:,?[*†‡])?", "", text)
     parts = re.split(r"\s*(?:,\s*(?:and\s+)?| & | and )\s*", names.strip(" ,"))
     return all(re.fullmatch(r"(?:[A-Z][a-zA-Z.'‐-]* ){1,3}[A-Z][a-zA-Z'‐-]+", name)
                for name in parts)
@@ -584,6 +959,8 @@ def _looks_like_figure_label(text: str) -> bool:
     if _PANEL_RE.fullmatch(text.strip()) or re.fullmatch(r"[\d.,%+\-–—=/() ]+", text):
         return False
     if re.search(r"(?:https?://|doi\.org/|10\.\d{4,9}/|@\w+|\b\d{4}\b|^(?:Received|Accepted)\b)", text, re.I):
+        return False
+    if re.match(r"^(?:View|Submit|Download|Access)\s+.*\b(?:articles?|material|data|journal|PDF|full text)\b", text, re.I):
         return False
     if re.search(r"\d", text) and ("," in text or re.search(r"\b\d+\b", text)):
         return False
@@ -600,11 +977,59 @@ def _looks_like_body_text(text: str) -> bool:
                 or (len(text) > 38 and _SECTION_RE.match(text) and len(re.findall(r"\b[a-z]{2,}\b", text)) >= 3))
 
 
-def _line_kind(line: dict, typical: float, *, starts_flow: bool, ends_flow: bool, large_pair: bool) -> str:
+_TRAILING_STOPWORD_RE = re.compile(
+    r"\b(?:the|a|an|of|to|in|on|at|for|with|from|by|and|or|as|that|which|is|are|was|were|be|been|has|have|had)\s*$",
+    re.I,
+)
+
+
+def _is_unnumbered_subheading(line: dict, prev: dict | None, following: dict | None,
+                              col_bounds: tuple[float, float], gap_limit: float) -> bool:
+    """Detect Nature/Science-style unnumbered flush-left subheadings above a prose paragraph."""
+    if following is None or _is_vertical_line(line) or _is_vertical_line(following):
+        return False
+    prev_ok = prev is None or _gap(prev, line) > gap_limit or prev.get("_kind") == "heading"
+    if not prev_ok:
+        return False
+    gap_below = _gap(line, following)
+    if _same_row(line, following) or not (-0.002 <= gap_below <= gap_limit):
+        return False
+    col_left, col_right = col_bounds
+    col_w = col_right - col_left
+    if col_w < 0.25 or line["x"] > col_left + 0.015 or abs(line["x"] - following["x"]) > 0.015:
+        return False
     text = line["text"]
-    if line.get("_cell_start"):
+    if (not (3 <= len(text) <= 95) or _looks_like_body_text(text) or _author_list(text)
+            or not re.match(r"^[A-Z\u3400-\u9fff]", text)
+            or text.endswith((".", "?", "!", ",", ";", ":", "。", "？", "！", "，", "；", "：", "-", "–", "—"))
+            or text.count("(") != text.count(")")
+            or re.search(r"[=±]|https?://|\b(?:19|20)\d{2}\b|^\d+\s+[a-z]", text)
+            or _TRAILING_STOPWORD_RE.search(text)):
+        return False
+    next_text = following["text"].strip()
+    if not next_text or (following["w"] < col_w * 0.60 and len(next_text) < 28):
+        return False
+    first_word = next_text.split()[0]
+    if not re.match(r"^[A-Z0-9\u3400-\u9fff]", first_word):
+        return False
+    remaining = col_right - (line["x"] + line["w"])
+    avg_char = line["w"] / max(len(text), 1)
+    word_w = (len(first_word) + 1) * avg_char
+    return line["w"] < col_w * 0.91 and remaining > max(word_w * 1.15, 0.032)
+
+
+def _line_kind(line: dict, typical: float, *, starts_flow: bool, ends_flow: bool, large_pair: bool,
+               prev: dict | None = None, following: dict | None = None,
+               col_bounds: tuple[float, float] = (0.0, 1.0), gap_limit: float = 0.012) -> str:
+    text = line["text"]
+    if line.get("_cell_start") or _is_vertical_line(line):
         return "paragraph"
-    if _CAPTION_RE.match(text):
+    if (_CAPTION_RE.match(text)
+            and not re.match(
+                r"^(?:Extended\s+Data\s+Fig\.?|Figure|Fig\.?|Scheme)\s+[A-Za-z]?\d+[A-Za-z]?\s+"
+                r"(?:in|of|and|to|for|with|shows?|illustrates?|presents?|compares?)\b",
+                text, re.I,
+            )):
         return "figure_caption"
     if _TABLE_RE.match(text):
         return "table"
@@ -612,35 +1037,115 @@ def _line_kind(line: dict, typical: float, *, starts_flow: bool, ends_flow: bool
         return "paragraph"
     if len(text) <= 140 and not text.endswith((",", ";", "，", "；")):
         # A section number's trailing dot is not a sentence boundary.
-        if _HEADING_RE.match(text) or _SECTION_RE.fullmatch(text):
+        # Unclosed parentheses or embedded citations belong to numbered table/list items, not headings.
+        if ((_HEADING_RE.match(text) and text.count("(") <= text.count(")")
+             and not re.search(r"\([^)]*(?:19|20)\d{2}", text)
+             and not re.match(r"^\d+[.)]\s+[A-Z][\w'’‐-]+,\s+[A-Z]\.", text))
+                or _SECTION_RE.fullmatch(text)):
             return "heading"
         if _looks_like_body_text(text):
             return "paragraph"
         if ((large_pair or (starts_flow and 1.45 * typical <= line["h"] <= 2.2 * typical))
-                and not _author_list(text) and not re.match(r"\d+\s+[a-z]", text)):
+                and not _author_list(text) and not re.match(r"^(?:\d+\s+[a-z]|[a-z(\[])", text)):
+            return "heading"
+        if _is_unnumbered_subheading(line, prev, following, col_bounds, gap_limit):
             return "heading"
     if starts_flow and ends_flow and _looks_like_figure_label(text):
         return "figure_label"
     return "paragraph"
 
 
-def _join_lines(lines: list[dict]) -> str:
+def _join_lines(lines: list[dict], *, tagged: bool = False) -> str:
     text = ""
+    prev_hyphen = False
     for line in lines:
-        piece = line["text"]
+        piece = line.get("_tagged", line["text"]) if tagged else line["text"]
         if not text:
             text = piece
         elif " " not in piece and _WRAPPED_URL_RE.search(text):
             text += piece
+        elif prev_hyphen and re.search(r"[A-Za-z]$", text) and re.match(r"[A-Za-z]", piece):
+            text += ("-" if piece[0].isupper() else "") + piece
+        elif re.search(r"[A-Za-z][\-‐‑]$", text) and re.match(r"[A-Z]", piece):
+            text += piece
         elif re.search(r"[A-Za-z][\-‐‑\u00ad]$", text) and re.match(r"[a-z]", piece):
             text = text[:-1] + piece
+        elif piece.startswith((",", ".", ";", ":", ")", "]")):
+            text += piece
+        elif tagged and piece.startswith("<sup>") and re.search(r"[A-Za-z)\]}%]$", text):
+            text += piece
         else:
             text += ("" if re.search(r"[\u3400-\u9fff]$", text) else " ") + piece
+        prev_hyphen = bool(line.get("_hyphen_break"))
+    if prev_hyphen and re.search(r"[A-Za-z]$", text):
+        text += "-"
     return _clean_line(text)
+
+
+_EQUATION_TAG_RE = re.compile(r"^[\(\[ð]\s*\d+[a-z]?\s*[\)\]Þ]$")
+_MATH_OP_RE = re.compile(r"[=×÷±≈≠≤≥∑∏∫∂√∝∞→↔]")
+_MATH_FUNCS = frozenset({
+    "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "exp", "min", "max",
+    "lim", "sum", "avg", "var", "cov", "std", "err", "abs", "mod", "det", "arg",
+    "dim", "sup", "inf", "sqrt", "mean", "med", "sgn", "erf", "diag", "rank", "prob",
+})
+
+
+def _has_prose_word(text: str) -> bool:
+    if re.search(r"[\u3400-\u9fff]", text):
+        return True
+    words = re.findall(r"[A-Za-z]+", text)
+    if any(len(w) >= 4 and not w.isupper() and w.lower() not in _MATH_FUNCS for w in words):
+        return True
+    lower3 = [w for w in words if len(w) >= 3 and w.islower() and w not in _MATH_FUNCS]
+    return len(lower3) >= 2
+
+
+def _is_math_equation_block(block: dict) -> bool:
+    if block.get("kind") in {"header_footer", "figure_caption", "table"}:
+        return False
+    text = block["text"].strip()
+    if not text or len(text) > 140 or _has_prose_word(text):
+        return False
+    if _EQUATION_TAG_RE.fullmatch(text):
+        return True
+    if _MATH_OP_RE.search(text):
+        return True
+    return bool(block["w"] < 0.35 and re.search(r"(?:^|\s)[A-Za-zα-ωΑ-Ω]\w{0,3}\s*[/+\-−]\s*[A-Za-z0-9α-ωΑ-Ω]", text))
+
+
+def _mark_equation_blocks(blocks: list[dict]) -> None:
+    """Keep display math formulas and their fraction/tag fragments untranslated."""
+    anchors = []
+    for block in blocks:
+        if _is_math_equation_block(block):
+            block["translatable"] = False
+            if block["kind"] == "heading":
+                block["kind"] = "paragraph"
+            if _MATH_OP_RE.search(block["text"]) or _EQUATION_TAG_RE.fullmatch(block["text"].strip()):
+                anchors.append(block)
+    if not anchors:
+        return
+    for block in blocks:
+        if not block.get("translatable") or block["kind"] in {"header_footer", "figure_caption", "table"}:
+            continue
+        if block["w"] >= 0.25 or _has_prose_word(block["text"]):
+            continue
+        cx = block["x"] + block["w"] / 2
+        top, bot = block["y"], block["y"] + block["h"]
+        for eq in anchors:
+            eq_cx = eq["x"] + eq["w"] / 2
+            if abs(cx - eq_cx) <= 0.35 and top <= eq["y"] + eq["h"] + 0.025 and bot >= eq["y"] - 0.025:
+                block["translatable"] = False
+                if block["kind"] == "heading":
+                    block["kind"] = "paragraph"
+                break
 
 
 def _translatable(kind: str, text: str, after_citation: bool) -> bool:
     if kind == "header_footer":
+        return False
+    if _PANEL_RE.fullmatch(text.strip()):
         return False
     if kind != "paragraph":
         return True
@@ -685,7 +1190,8 @@ def _make_block(lines: list[dict], typical: float, after_citation: bool,
         align = "center"
     if kind == "table" and len(lines) == 1 and len(re.split(r"\s{2,}|\t", lines[0]["text"])) > 1:
         align = "justify"
-    return {
+    vertical = all(_is_vertical_line(line) for line in lines) and (right - left) < 0.035
+    block = {
         "kind": kind,
         "text": text,
         "x": left,
@@ -699,6 +1205,13 @@ def _make_block(lines: list[dict], typical: float, after_citation: bool,
         "end_idx": max(line["end_idx"] for line in lines),
         "translatable": _translatable(kind, text, after_citation),
     }
+    if vertical:
+        block["vertical"] = True
+    if any(line.get("_tagged") for line in lines):
+        tagged_text = _join_lines(lines, tagged=True)
+        if tagged_text != text:
+            block["tagged_text"] = tagged_text
+    return block
 
 
 def _gap(a: dict, b: dict) -> float:
@@ -714,7 +1227,9 @@ def _centered_title_pair(a: dict, b: dict, page_width: float) -> bool:
 
 
 def _title_pair(a: dict, b: dict, typical: float, page_width: float) -> bool:
-    if _looks_like_body_text(a["text"]) or _looks_like_body_text(b["text"]):
+    if _is_vertical_line(a) or _is_vertical_line(b) or _looks_like_body_text(a["text"]) or _looks_like_body_text(b["text"]):
+        return False
+    if _author_list(b["text"]) or _HEADING_RE.match(b["text"]) or _SECTION_RE.fullmatch(b["text"]):
         return False
     height = min(a["h"], b["h"])
     indent = abs(a["x"] - b["x"])
@@ -724,14 +1239,21 @@ def _title_pair(a: dict, b: dict, typical: float, page_width: float) -> bool:
     inset = indent > 0.025 or (min(a["x"], b["x"]) > 0.14 and max(a["w"], b["w"]) < 0.70)
     if (height >= 1.35 * typical or cover) and inset and _centered_title_pair(a, b, page_width):
         return True
-    return (height >= 1.45 * typical and indent <= 0.025
+    # A short final row may lack descenders. A printed hyphen and a tight
+    # baseline step provide stronger evidence than its ink height.
+    wrapped = (a["y"] < .35 and a["h"] >= max(.0155, 1.35 * typical)
+               and _gap(a, b) <= .45 * a["h"]
+               and (a.get("_hyphen_break") or a["text"].endswith(("-", "‐", "‑"))
+                    or (height >= 1.35 * typical and
+                        (b["text"][:1].islower() or _TRAILING_STOPWORD_RE.search(a["text"])))))
+    return ((height >= 1.45 * typical or wrapped) and indent <= 0.025
             and abs(a["h"] - b["h"]) <= 0.28 * a["h"]
             and not _same_row(a, b) and _gap(a, b) <= a["h"] * 0.85)
 
 
-def _loose_gap(body: list[dict], pairs: list[bool]) -> float | None:
+def _loose_gap(body: list[dict], pairs: list[bool], col_bounds: tuple[float, float] = (0.0, 1.0)) -> float | None:
     """Estimate leading from repeated, aligned body rows within one column."""
-    if len(body) < 5:
+    if len(body) < 5 or col_bounds[1] - col_bounds[0] < 0.20:
         return None
     eligible = [not (pairs[i] or pairs[i + 1] or line.get("_cell_start")
                      or _HEADING_RE.match(line["text"]) or _SECTION_RE.fullmatch(line["text"])
@@ -750,34 +1272,81 @@ def _loose_gap(body: list[dict], pairs: list[bool]) -> float | None:
     return None
 
 
+def _has_horizontal_rule(ink, left: float, right: float, top: float, bottom: float) -> bool:
+    if ink is None or bottom - top < 0.004:
+        return False
+    height, width = ink.shape
+    # Stay strictly inside the vertical gap so anti-aliased text baselines never trigger.
+    y0 = max(0, math.ceil(top * height))
+    y1 = min(height, math.floor(bottom * height))
+    x0 = max(0, int(left * width))
+    x1 = min(width, math.ceil(right * width))
+    if y1 <= y0 or x1 - x0 < 8:
+        return False
+    band = ink[y0:y1, x0:x1]
+    return bool(band.mean(axis=1).max() >= 0.85)
+
+
 def _continues(current: list[dict], line: dict, typical: float, gap_limit: float, after_citation: bool,
-               loose_bounds: tuple[float, float] | None = None) -> bool:
+               col_bounds: tuple[float, float], *, loose: bool = False, ink=None) -> bool:
     first, prev = current[0], current[-1]
     kind = first["_kind"]
-    if line.get("_cell_start"):
+    if line.get("_cell_start") or _is_vertical_line(prev) or _is_vertical_line(line):
         return False
     if kind == "heading":
         return line["_kind"] == "heading" and line["_title_continuation"]
     if kind not in {"paragraph", "figure_caption", "table"} or line["_kind"] != "paragraph":
         return False
+    if kind == "paragraph" and _author_list(first["text"]) and not _author_list(line["text"]):
+        return False
     if _gap(prev, line) > gap_limit or _same_row(prev, line):
         return False
-    if loose_bounds:
-        left, right = loose_bounds
+    left, right = col_bounds
+    if _has_horizontal_rule(ink, min(prev["x"], line["x"]), max(prev["x"] + prev["w"], line["x"] + line["w"]),
+                            prev["y"] + prev["h"], line["y"]):
+        return False
+    col_w = max(right - left, 0.01)
+    indent_step = max(0.011, 0.9 * typical)
+    prev_ended = bool(_SENTENCE_END_RE.search(prev["text"]))
+    prev_initial = bool(re.search(r"\b[A-Z]\.$", prev["text"]))
+    prev_short = prev["x"] + prev["w"] < right - max(0.12 * col_w, 0.05)
+    if loose:
         # Indenting starts a paragraph; returning to the margin after its
         # first line does not, even if the indent exceeds the normal tolerance.
-        if line["x"] > left + 0.020 and abs(line["x"] - prev["x"]) > 0.015:
+        if line["x"] > left + max(0.015, indent_step) and abs(line["x"] - prev["x"]) > indent_step:
             return False
-        if (prev["x"] + prev["w"] < right - max(0.12 * (right - left), 0.08)
-                and _SENTENCE_END_RE.search(prev["text"])):
+        if prev["x"] + prev["w"] < right - max(0.12 * col_w, 0.08) and prev_ended:
             return False
         if _FIELD_RE.match(line["text"]):
             return False
-    elif abs(first["x"] - line["x"]) > 0.035:
+    else:
+        # Standard academic single-spaced paragraphs often have zero extra vertical
+        # gap and mark new paragraphs solely via first-line indentation (e.g. 10pt
+        # LaTeX \parindent). Guard against splitting hanging-indent continuations.
+        if (kind == "paragraph" and line["x"] >= left + indent_step
+                and line["x"] - prev["x"] >= indent_step
+                and ((prev_ended and not (len(current) == 1 and prev_initial)) or prev_short)):
+            return False
+        # Stepping back left to the column margin after a completed hanging-indent
+        # entry (reference or bullet item) starts a new block.
+        if (kind == "paragraph" and prev["x"] - line["x"] >= indent_step and prev_ended
+                and ((len(current) >= 2 and prev["x"] > first["x"] + indent_step * 0.7)
+                     or _BULLET_RE.match(first["text"]))):
+            return False
+        # A wide first-line indent can exceed 3.5% of the sheet. Only allow
+        # the return to a stable margin when the first row fills the column.
+        indented = (kind == "paragraph" and first["w"] >= .75 * col_w
+                    and first["x"] + first["w"] >= right - .025
+                    and 0 < first["x"] - line["x"] <= min(.06, .14 * col_w)
+                    and abs(line["x"] - left) <= .008
+                    and (len(current) > 1 or not prev_ended))
+        if abs(first["x"] - line["x"]) > 0.035 and not indented:
+            return False
+    if _BULLET_RE.match(line["text"]) or _NUMBERED_ITEM_RE.match(line["text"]) or _RUN_IN_RE.match(line["text"]):
         return False
-    if _BULLET_RE.match(line["text"]) or _RUN_IN_RE.match(line["text"]):
-        return False
-    if kind == "paragraph" and not after_citation and _REFERENCE_RE.match(line["text"]):
+    if (kind == "paragraph" and not after_citation
+            and (prev_ended or prev_short)
+            and _REFERENCE_RE.match(line["text"])):
         return False
     if _CONTACT_RE.fullmatch(prev["text"]):
         return False
@@ -790,13 +1359,18 @@ def _continues(current: list[dict], line: dict, typical: float, gap_limit: float
     return max(a, b) <= max(min(a, b), typical * 0.72) * 1.65
 
 
-def _cluster_blocks(groups: list[list[dict]], page_width: float = 612.0) -> list[dict]:
+def _cluster_blocks(groups: list[list[dict]], page_width: float = 612.0, *, ink=None) -> list[dict]:
     # _column_groups isolates running headers, footers and vertical watermarks.
     bodies = [[line for line in group if line.get("_kind") not in {"header_footer", "watermark"}]
               for group in groups]
     single_column = sum(bool(body) for body in bodies) == 1
-    heights = [line["h"] for body in bodies for line in body if line["h"] > 0]
-    typical = median(heights) if heights else 0.01
+    prose_heights = [line["h"] for body in bodies for line in body
+                     if line["h"] > 0 and line["w"] >= 0.25 and not _is_vertical_line(line)]
+    heights = [line["h"] for body in bodies for line in body if line["h"] > 0 and not _is_vertical_line(line)]
+    if len(prose_heights) >= 10 and len(prose_heights) * 2 < len(heights):
+        typical = median(prose_heights)
+    else:
+        typical = median(heights) if heights else 0.01
     # Use the page's normal ink height, not a preceding superscript/glued
     # selection. At 788 pt this keeps 3–5 pt wraps apart from 10 pt breaks.
     normal_gap = max(typical * 1.15, 0.0115)
@@ -807,7 +1381,7 @@ def _cluster_blocks(groups: list[list[dict]], page_width: float = 612.0) -> list
         col_bounds = (min((line["x"] for line in body), default=0.0),
                       max((line["x"] + line["w"] for line in body), default=1.0))
         pairs = [False] + [_title_pair(a, b, typical, page_width) for a, b in zip(group, group[1:])] + [False]
-        loose_gap = _loose_gap(body, pairs)
+        loose_gap = _loose_gap(body, pairs, col_bounds)
         gap_limit = max(normal_gap, loose_gap or 0.0)
         for i, line in enumerate(group):
             if line.get("_kind") == "header_footer":
@@ -818,13 +1392,18 @@ def _cluster_blocks(groups: list[list[dict]], page_width: float = 612.0) -> list
             line["_kind"] = _line_kind(
                 line, typical, starts_flow=prev is None or _gap(prev, line) > gap_limit,
                 ends_flow=following is None or _gap(line, following) > gap_limit, large_pair=pairs[i] or pairs[i + 1],
+                prev=prev, following=following, col_bounds=col_bounds, gap_limit=gap_limit,
             )
+            # Only the first line of a sentence-case title needs a capital.
+            if (pairs[i] and prev["_kind"] == "heading" and line["_kind"] == "paragraph"
+                    and not line.get("_cell_start") and not _BULLET_RE.match(line["text"])):
+                line["_kind"] = "heading"
 
         current = []
         after_citation = False
         for line in group:
             if current and not _continues(current, line, typical, gap_limit, after_citation,
-                                          col_bounds if loose_gap else None):
+                                          col_bounds, loose=bool(loose_gap), ink=ink):
                 blocks.append(_make_block(current, typical, after_citation, col_bounds, page_width, single_column))
                 after_citation = blocks[-1]["text"].lower().rstrip(":") == "citation"
                 current = []
@@ -839,6 +1418,17 @@ def _cluster_blocks(groups: list[list[dict]], page_width: float = 612.0) -> list
         blocks.sort(key=lambda item: (item["y"], item["x"]))
     for i, block in enumerate(blocks):
         block["id"] = f"b{i}"
+    _mark_equation_blocks(blocks)
+    # If a two-column figure caption continues into the adjacent right column at the
+    # same top baseline, keep both halves styled identically as figure_caption.
+    for left_cap in blocks:
+        if left_cap["kind"] != "figure_caption" or left_cap["x"] + left_cap["w"] > 0.52:
+            continue
+        for right_cap in blocks:
+            if (right_cap is not left_cap and right_cap["kind"] == "paragraph"
+                    and right_cap["x"] >= 0.48 and abs(right_cap["y"] - left_cap["y"]) <= 0.008
+                    and right_cap["y"] + right_cap["h"] <= left_cap["y"] + left_cap["h"] + 0.025):
+                right_cap["kind"] = "figure_caption"
     return blocks
 
 
@@ -942,27 +1532,54 @@ def _figure_ink_bounds(ink, left: float, top: float, right: float, bottom: float
     return {"x": _round(x), "y": _round(y), "w": _round(end_x - x), "h": _round(end_y - y)}
 
 
-def _detect_figure_regions(doc, page_index, blocks, page_width, page_height) -> list[dict]:
-    captions = [b for b in blocks if b["kind"] in {"figure_caption", "table"}]
-    if not captions:
-        return []
+def _page_ink(doc, page_index, page_width, page_height):
     import numpy as np
 
     preview = _render_on_white(doc, page_index, page_width, page_height, 420)
     preview = preview.convertToFormat(QImage.Format.Format_RGBX8888)
     pixels = np.frombuffer(preview.constBits(), dtype=np.uint8).reshape(preview.height(), preview.width(), 4)
-    ink = (pixels[:, :, 0] < 245) | (pixels[:, :, 1] < 245) | (pixels[:, :, 2] < 245)
+    return (pixels[:, :, 0] < 245) | (pixels[:, :, 1] < 245) | (pixels[:, :, 2] < 245)
+
+
+def _detect_figure_regions(doc, page_index, blocks, page_width, page_height, *, ink=None) -> list[dict]:
+    captions = [b for b in blocks if b["kind"] in {"figure_caption", "table"}
+                and (_CAPTION_RE.match(b["text"]) or _TABLE_RE.match(b["text"]))]
+    if not captions:
+        return []
+    if ink is None:
+        ink = _page_ink(doc, page_index, page_width, page_height)
 
     # A vertical download watermark is also classified as header_footer.
     margins = [b for b in blocks if b["kind"] == "header_footer" and b["h"] < 0.1]
     header = max((b["y"] + b["h"] + 0.022 for b in margins if b["y"] < 0.1), default=0.022)
     footer = min((b["y"] - 0.01 for b in margins if b["y"] > 0.85), default=0.99)
-    body = [b for b in blocks if b["kind"] not in {"header_footer", "figure_label"}]
+    # Short non-sentence labels (axis titles, panel legends) live inside figures and
+    # must not block figure-bound detection from reaching the full graphic above/below.
+    def _is_prose_barrier(b: dict) -> bool:
+        if b["kind"] in {"header_footer", "figure_label"} or b.get("vertical"):
+            return False
+        if b["kind"] in {"figure_caption", "table", "heading"}:
+            return True
+        text = b["text"].strip()
+        if _FIGURE_CODE_RE.fullmatch(text) and not re.search(r"[a-z]{3,}", text):
+            return False
+        if len(b.get("line_rects") or ()) == 1 and not _SENTENCE_END_RE.search(text) and not _looks_like_body_text(text):
+            return False
+        if b["w"] < 0.25 and not _SENTENCE_END_RE.search(text) and not _looks_like_body_text(text):
+            return False
+        return True
+
+    body = [b for b in blocks if _is_prose_barrier(b)]
     figures = []
     for block in captions:
         table = block["kind"] == "table"
         left, right = 0.035, 0.955
-        if block["w"] < 0.48:
+        has_right_cont = any(
+            b is not block and b["kind"] == "figure_caption"
+            and b["x"] >= 0.48 and abs(b["y"] - block["y"]) <= 0.008
+            for b in blocks
+        )
+        if block["w"] < 0.48 and not has_right_cont:
             if block["x"] + block["w"] <= 0.5:
                 right = 0.5
             elif block["x"] >= 0.5:
@@ -1027,6 +1644,39 @@ def cached_pdf_page_layout(file_path, page_number, *, include_image=False):
     return _cached_page(source, page_number, include_image, _DEFAULT_IMAGE_WIDTH)
 
 
+_FIGURE_CODE_RE = re.compile(
+    r"^(?:(?:\([a-zA-Z]\)|[A-Z0-9/%±()\-–—.,*]+|n\.?s\.?|n\s*=\s*\d+|GOF\s*=\s*[\d.]+)\s*)+$"
+)
+
+
+def _refine_figure_blocks(blocks: list[dict], figures: list[dict]) -> None:
+    """Keep text inside figure graphics compact (figure_label) and leave pure chart codes untranslated."""
+    figure_boxes = [f for f in figures if f.get("kind") == "figure"]
+    if not figure_boxes:
+        return
+    caption_ids = {f.get("caption_block_id") for f in figures}
+    for block in blocks:
+        if block["id"] in caption_ids or block["kind"] in {"figure_caption", "table", "header_footer"}:
+            continue
+        cx = block["x"] + block["w"] / 2
+        cy = block["y"] + block["h"] / 2
+        inside = any(
+            f["x"] - 0.005 <= cx <= f["x"] + f["w"] + 0.005
+            and f["y"] - 0.005 <= cy <= f["y"] + f["h"] + 0.005
+            for f in figure_boxes
+        )
+        if not inside:
+            continue
+        text = block["text"].strip()
+        block["in_figure"] = True
+        if not block.get("vertical"):
+            block["kind"] = "figure_label"
+            block["align"] = "center"
+        # Skip short chart codes, site abbreviations, panel markers, and statistical badges.
+        if (_FIGURE_CODE_RE.fullmatch(text) and not re.search(r"[a-z]{3,}", text)) or len(text) <= 2:
+            block["translatable"] = False
+
+
 def extract_pdf_page_layout(file_path: str | Path, page_number: int, *,
                             include_image: bool = True, max_image_width: int = _DEFAULT_IMAGE_WIDTH,
                             cancel_event=None) -> dict:
@@ -1056,23 +1706,30 @@ def extract_pdf_page_layout(file_path: str | Path, page_number: int, *,
         if text_page is None:
             raw_text = doc.getAllText(page_index).text()
             lines = _extract_lines(doc, page_index, raw_text, page_width, page_height, cancel_event)
+            # Rejoin tight same-row superscript/punctuation breaks (<= 4pt, far narrower than
+            # any column gutter) before column cutting so split lines never straddle a column cut.
+            lines = _merge_fragments(sorted(lines, key=lambda l: (l["y"], l["x"])), page_width, max_gap_pt=4.0)
             groups = [_merge_fragments(group, page_width) for group in _column_groups(lines)]
-            blocks = _cluster_blocks(groups, page_width)
+            has_table = len(groups) >= 4 or any(_TABLE_RE.match(line["text"]) for line in lines)
+            ink = _page_ink(doc, page_index, page_width, page_height) if has_table else None
+            blocks = _cluster_blocks(groups, page_width, ink=ink)
             lines = [line for group in groups for line in group]
             for line in lines:
-                for flag in ("_kind", "_split", "_cell_start", "_title_continuation", "_full_width"):
+                for flag in ("_kind", "_split", "_cell_start", "_title_continuation", "_full_width", "_tagged"):
                     line.pop(flag, None)
+            figures = _detect_figure_regions(doc, page_index, blocks, page_width, page_height, ink=ink)
+            _refine_figure_blocks(blocks, figures)
             result = {
                 "page_number": page_number,
                 "page_count": page_count,
                 "page_width": page_width,
                 "page_height": page_height,
                 "raw_text": raw_text,
-                "source_hash": "v5:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:24],
+                "source_hash": "v18:" + hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:24],
                 "paragraphs": [block["text"] for block in blocks if block["text"]],
                 "lines": lines,
                 "blocks": blocks,
-                "figures": _detect_figure_regions(doc, page_index, blocks, page_width, page_height),
+                "figures": figures,
             }
             json_fields = json.dumps(result, separators=(",", ":"), allow_nan=False)[1:-1]
             result["image_data_url"] = ""
@@ -1227,6 +1884,8 @@ def extract_pdf_outline(file_path: str | Path) -> list[dict]:
 
 
 def _document_outline(doc):
+    from PySide6.QtPdf import QPdfBookmarkModel
+
     model = QPdfBookmarkModel()
     model.setDocument(doc)
     result = []
@@ -1250,6 +1909,92 @@ def _document_outline(doc):
     finally:
         del visit
         model.setDocument(None)
+
+
+def _sentence_spans(text: str):
+    spans, start, depth = [], 0, 0
+    for i, char in enumerate(text):
+        if char in "（([【":
+            depth += 1
+        elif char in "）)]】":
+            depth = max(0, depth - 1)
+        if depth or char not in ".!?。！？":
+            continue
+        if char == "." and i + 1 < len(text) and (
+            not text[i + 1].isspace()
+            or re.search(r"\b(?:et al|figs?|eqs?|refs?|no|[a-z]|e\.g|i\.e)$", text[max(0, i - 8):i], re.I)
+        ):
+            continue
+        spans.append((start, i + 1))
+        start = i + 1
+    if text[start:].strip():
+        spans.append((start, len(text)))
+    return spans
+
+
+def _aligned_quote(source, full, start, text):
+    if re.search("[A-Za-z0-9]", text):
+        hits = list(re.finditer(r"(?<![A-Za-z0-9])" + re.escape(text) + r"(?![A-Za-z0-9])", source))
+        if len(hits) == 1 and full.count(text) == 1:
+            return *hits[0].span(), "exact"
+    en, zh = _sentence_spans(source), _sentence_spans(full)
+    selected = [i for i, (a, b) in enumerate(zh) if a < start + len(text) and b > start]
+    if selected and len(en) == len(zh):
+        return en[selected[0]][0], en[selected[-1]][1], "sentence"
+    return 0, len(source), "block"
+
+
+def resolve_translated_selection(file_path, layout, ranges):
+    """Map displayed text to PDF glyphs, keeping Chinese offsets for future reflow."""
+    path, source = _pdf_source(file_path)
+    blocks = {b["id"]: b for b in layout["blocks"]}
+    lines = {tuple(line[k] for k in "xywh"): line for line in layout["lines"]}
+    quotes, anchors, rects, offsets = [], [], [], []
+    raw = layout["raw_text"]
+    if not isinstance(ranges, list) or not ranges or len(ranges) > len(blocks):
+        raise PdfLayoutError("请选择本页的译文。")
+    with _pdf_document(path, source) as doc:
+        for part in ranges:
+            block = blocks.get(part["id"])
+            full, text, start = part["full"], part["text"], part["start"]
+            if (not block or block["text"] != part["source"] or not text.strip()
+                    or type(start) is not int or start < 0 or not full.startswith(text, start)):
+                raise PdfLayoutError("译文位置已变化，请重新划选。")
+            a, b, level = _aligned_quote(block["text"], full, start, text)
+            quote = block["text"][a:b].strip()
+            # _join_lines removes discretionary hyphens and folds whitespace.
+            # Retain the index of every other glyph in Qt's original stream.
+            def glyphs(value):
+                return re.finditer(r"[^\s\-‐‑\u00ad\ufffe\x00]", value)
+
+            rows = [lines.get(tuple(rect[k] for k in "xywh")) for rect in block["line_rects"]]
+            chars = [(m.group(), row, row["start_idx"] + m.start()) for row in rows if row
+                     for m in glyphs(raw[row["start_idx"]:row["end_idx"]])]
+            left = sum(1 for _ in glyphs(block["text"][:a]))
+            right = left + sum(1 for _ in glyphs(quote))
+            if left == right or "".join(c[0] for c in chars[left:right]) != "".join(m.group() for m in glyphs(quote)):
+                # Merged formulas and out-of-order superscripts can have no contiguous text stream.
+                if not block["line_rects"]:
+                    raise PdfLayoutError("无法定位对应的英文原文，请在原文侧标记。")
+                quote, level = block["text"], "block"
+                rects.extend(block["line_rects"])
+                offsets.extend((block["start_idx"], block["end_idx"]))
+                right = left
+            for row, group in groupby(chars[left:right], key=lambda c: c[1]):
+                indices = [c[2] for c in group]
+                first, last = indices[0], indices[-1] + 1
+                offsets.extend((first, last))
+                boxes = []
+                if first > row["start_idx"] or last < row["end_idx"]:
+                    sel = _line_selection(doc, layout["page_number"] - 1, first + row.get("pdf_drift", 0), last - first)
+                    if sel and sel.text() == raw[first:last]:
+                        boxes = _selection_rects(sel, layout["page_width"], layout["page_height"])
+                rects.extend(boxes or [{k: row[k] for k in "xywh"}])
+            quotes.append(quote)
+            anchors.append({"id": block["id"], "source": block["text"], "start": start, "text": text,
+                            "alignment": level})
+    return {"quote_text": "\n".join(quotes), "rects": rects, "start_idx": min(offsets), "end_idx": max(offsets),
+            "translation": {"quote": "\n".join(a["text"] for a in anchors), "ranges": anchors}}
 
 
 def extract_selection_context(raw_text: str, selected_text: str, *, start_idx: int = -1,

@@ -138,9 +138,20 @@ class ContextMeter(AgentMiddleware):
 
 
 class ContextSummarization(SummarizationMiddleware):
-    def __init__(self, *args, on_usage=None, **kwargs):
+    def __init__(self, *args, on_usage=None, standalone_request=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.on_usage = on_usage
+        self.standalone_request = standalone_request
+
+    def wrap_model_call(self, request, handler):
+        if self.standalone_request and (standalone := self.standalone_request(request)) is not None:
+            return handler(standalone)
+        return super().wrap_model_call(request, handler)
+
+    async def awrap_model_call(self, request, handler):
+        if self.standalone_request and (standalone := self.standalone_request(request)) is not None:
+            return await handler(standalone)
+        return await super().awrap_model_call(request, handler)
 
     @property
     def name(self):
@@ -163,12 +174,12 @@ class ContextSummarization(SummarizationMiddleware):
         return summary
 
 
-def summarization_engine(model, backend, total=None, *, keep=None, on_usage=None):
+def summarization_engine(model, backend, total=None, *, keep=None, on_usage=None, standalone_request=None):
     total = total or (model.profile or {}).get("max_input_tokens") or DEFAULT_CONTEXT_WINDOW
     output = getattr(model, "max_tokens", None) or 4096
     trigger = max(1, min(int(total * 0.8), int(total * 0.95) - output))
     return ContextSummarization(
-        model=model, backend=backend, on_usage=on_usage,
+        model=model, backend=backend, on_usage=on_usage, standalone_request=standalone_request,
         trigger=("tokens", trigger),
         keep=("tokens", keep if keep is not None else max(1, int(total * 0.2))),
         token_counter=count_context,

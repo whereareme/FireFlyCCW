@@ -631,16 +631,30 @@ def test_bridge_code_project_creation_open_and_rebind(bridge, tmp_path):
     opened = json.loads(bridge.openProjectFolder())
     assert opened["ok"] and opened["project_id"] != writing["id"]
     assert bridge.mode == "code"
+    (repo / "app.py").write_text("old", encoding="utf-8")
+    assert json.loads(bridge.addCodeContextRef("file", "app.py"))["ok"]
+    bridge.setCodePermissionMode("turbo", False)
+    assert json.loads(bridge.bindProjectFolder())["ok"]
+    assert bridge.payload()["code_context_refs"][0]["path"] == "app.py"
+    assert bridge.payload()["code_permission_mode"] == "turbo"
     other = tmp_path / "rebound"
     other.mkdir()
     bridge.folder_picker = lambda *_: str(other)
     assert json.loads(bridge.bindProjectFolder())["ok"]
     assert bridge.store.workspace_dir(bridge.active["code"]) == other.resolve()
+    assert not bridge.payload()["code_context_refs"]
+    assert bridge.payload()["code_permission_mode"] == "request_review"
     assert bridge.store.project_workspace_dir(writing["id"]) == repo.resolve()
     empty = bridge.store.create_project(mode="code")
     bridge.selectProject(empty["id"])
     assert bridge.active["code"] is None
+    bridge.setCodePermissionMode("turbo", False)
+    bridge.selectProject(created["project_id"])
+    assert bridge.payload()["code_permission_mode"] == "request_review"
+    bridge.selectProject(empty["id"])
+    assert bridge.payload()["code_permission_mode"] == "turbo"
     key = bridge._ensure_active_conversation()
+    assert bridge._permission_state(key).mode == "turbo"
     assert bridge.store.get(key)["project_id"] == empty["id"]
 
 

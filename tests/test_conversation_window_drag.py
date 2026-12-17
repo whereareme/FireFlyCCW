@@ -150,14 +150,17 @@ def test_canvas_script_parses(script):
     subprocess.run(["node", "--check", script], cwd=ui.WEB, check=True)
 
 
-def test_drag_freezes_both_canvas_bitmaps_and_resumes_at_final_dpr():
+def test_canvas_drag_resize_dialog_and_populated_chat_lifecycle():
     # Drive the real scripts with a deterministic frame clock. Both clearRect and
     # assigning a canvas dimension erase its contents, even if the size is unchanged.
     subprocess.run(["node", "-e", r"""
         const assert = require("node:assert/strict");
         const frames = new Map(), observers = [], resizes = [];
-        let id = 0, dragging = false;
+        let id = 0, empty = true;
+        const bodyClasses = new Set();
+        const settings = {open: false}, picker = {open: false};
         global.window = global;
+        global.Element = class {};
         global.requestAnimationFrame = fn => { frames.set(++id, fn); return id; };
         global.cancelAnimationFrame = key => frames.delete(key);
         function tick(now) {
@@ -171,16 +174,22 @@ def test_drag_freezes_both_canvas_bitmaps_and_resumes_at_final_dpr():
         global.MutationObserver = class {
           constructor(fn) { this.fn = fn; }
           observe(target, options) {
-            if (target === document.body && options.attributeFilter.includes("class")) observers.push(this.fn);
+            observers.push({target, attributes: options.attributeFilter, fn: this.fn});
           }
         };
+        function notify(target, name) {
+          for (const observer of observers) {
+            if (observer.target === target && observer.attributes.includes(name)) observer.fn();
+          }
+        }
         const main = {clientWidth: 800, clientHeight: 600, addEventListener() {},
-                      classList: {contains: name => name === "empty", remove() {}}};
+                      getBoundingClientRect: () => ({left: 0, top: 0}),
+                      classList: {contains: name => name === "empty" && empty, remove() {}}};
         function canvas() {
-          const bitmap = {clears: 0, paints: 0};
+          const bitmap = {clears: 0, paints: 0, blank: true};
           const ctx = new Proxy({
-            clearRect() { bitmap.clears++; },
-            drawImage() { bitmap.paints++; },
+            clearRect() { bitmap.clears++; bitmap.blank = true; },
+            drawImage() { bitmap.paints++; bitmap.blank = false; },
           }, {get: (obj, key) => obj[key] ?? (() => ({addColorStop() {}}))});
           bitmap.getContext = () => ctx;
           return new Proxy(bitmap, {set(obj, key, value) {
@@ -191,10 +200,12 @@ def test_drag_freezes_both_canvas_bitmaps_and_resumes_at_final_dpr():
         }
         const ambient = canvas(), avatar = canvas();
         global.document = {
-          body: {dataset: {}, classList: {contains: key => key === "window-dragging" && dragging}},
+          body: {dataset: {}, classList: {contains: key => bodyClasses.has(key)}},
           documentElement: {dataset: {}}, addEventListener() {}, createElement: canvas,
-          querySelector: () => main,
-          getElementById: key => ({"ambient-stage-canvas": ambient, "welcome-particles": avatar})[key],
+          querySelector: selector => selector === "dialog[open]" ? [settings, picker].find(d => d.open) : main,
+          querySelectorAll: selector => selector === "dialog" ? [settings, picker] : [],
+          getElementById: key => ({"ambient-stage-canvas": ambient, "welcome-particles": avatar,
+                                   "settings-dialog": settings})[key],
         };
         require("./ambient-effects.js");
         require("./avatar-particles.js");
@@ -205,8 +216,8 @@ def test_drag_freezes_both_canvas_bitmaps_and_resumes_at_final_dpr():
         const snapshot = () => [ambient.clears, avatar.clears, ambient.paints, avatar.paints];
         const before = snapshot();
         resizes.forEach(fn => fn()); // already queued when the drag begins
-        dragging = true;
-        observers.forEach(fn => fn());
+        bodyClasses.add("window-dragging");
+        notify(document.body, "class");
         assert.equal(frames.size, 0);
         main.clientWidth = 1000;
         global.devicePixelRatio = 1.5;
@@ -214,12 +225,68 @@ def test_drag_freezes_both_canvas_bitmaps_and_resumes_at_final_dpr():
         tick(5000);
         assert.deepEqual(snapshot(), before);
         assert.equal(frames.size, 0);
-        dragging = false;
-        observers.forEach(fn => fn());
+        bodyClasses.delete("window-dragging");
+        notify(document.body, "class");
         tick(10000);
         assert.equal(ambient.width, 1500);
         assert.equal(avatar.width, 330);
         assert(ambient.paints > before[2] && avatar.paints > before[3]);
         assert(fireflyAvatarParticles.stats().butterflyBoost > 0.98);
         assert.equal(frames.size, 2);
+
+        const origin = {x: 500, y: 300};
+        let now = 10000;
+        for (const pause of ["is-resizing-sidebar", "lib-resizing-panel", "model-picker"]) {
+          function toggle(on) {
+            if (pause === "model-picker") {
+              picker.open = on;
+              notify(picker, "open");
+            } else {
+              if (on) bodyClasses.add(pause); else bodyClasses.delete(pause);
+              notify(document.body, "class");
+            }
+          }
+          fireflyAmbientEffects.burstFrom(origin);
+          const count = fireflyAmbientEffects.stats().bursts;
+          toggle(true);
+          assert.equal(frames.size, 0, pause);
+          const frozen = snapshot();
+          fireflyAmbientEffects.burstFrom(origin);
+          assert.equal(fireflyAmbientEffects.stats().bursts, count);
+          assert.equal(fireflyAmbientEffects.stats().sparks, 0);
+          assert.equal(fireflyAmbientEffects.stats().transientButterflies, 0);
+          resizes.forEach(fn => fn());
+          tick(now += 50);
+          assert.deepEqual(snapshot(), frozen);
+          toggle(false);
+          tick(now += 50);
+          assert.equal(frames.size, 2, pause);
+        }
+
+        empty = false;
+        notify(main, "class");
+        function assertIdle() {
+          assert.equal(frames.size, 0);
+          assert(!fireflyAmbientEffects.isRunning() && !fireflyAvatarParticles.isRunning());
+          assert(ambient.blank);
+          const idle = snapshot();
+          notify(document.body, "class");
+          resizes.forEach(fn => fn());
+          tick(now += 1000);
+          assert.deepEqual(snapshot(), idle);
+          assert.equal(frames.size, 0);
+        }
+        assertIdle();
+        const count = fireflyAmbientEffects.stats().bursts;
+        const paints = ambient.paints;
+        fireflyAmbientEffects.burstFrom(origin);
+        assert.equal(fireflyAmbientEffects.stats().bursts, count + 1);
+        assert(fireflyAmbientEffects.isRunning() && !fireflyAvatarParticles.isRunning());
+        tick(now += 50);
+        tick(now += 50);
+        assert(ambient.paints > paints);
+        for (let i = 0; i < 60; i++) tick(now += 50);
+        assert.equal(fireflyAmbientEffects.stats().sparks, 0);
+        assert.equal(fireflyAmbientEffects.stats().transientButterflies, 0);
+        assertIdle();
     """], cwd=ui.WEB, check=True)

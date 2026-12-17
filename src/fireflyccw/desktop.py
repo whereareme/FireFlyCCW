@@ -142,6 +142,7 @@ def _raise_topmost_noactivate(widget) -> None:
         pass
 
 from PySide6.QtCore import (
+    QCoreApplication,
     QEasingCurve,
     QEvent,
     QLockFile,
@@ -170,6 +171,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
@@ -206,7 +208,7 @@ from fireflyccw.preferences import (
     read_saved_rendering_mode,
 )
 from fireflyccw.runtime import DATA_ROOT, PROJECT_ROOT, make_screen_companion_model
-from fireflyccw.screen_companion import ScreenCompanionController
+from fireflyccw.screen_companion import ScreenCompanionController, get_foreground_context, needs_low_load
 from fireflyccw.usage import TokenUsageStore
 
 logger = logging.getLogger(__name__)
@@ -842,11 +844,21 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.sync_timer = QTimer(self)
         self.sync_timer.setInterval(350)
         self.sync_timer.timeout.connect(self._poll_mood)
-        self.setWindowFlags(
-            Qt.WindowType.Popup
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-        )
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        # Qt explicitly brings a Popup to the foreground on Windows when the
+        # app is inactive, even with WindowDoesNotAcceptFocus.
+        self._dismiss_timer = None
+        if sys.platform == "win32" and QApplication.focusWindow() is None:
+            flags |= Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus
+            if owner.always_on_top:
+                flags |= Qt.WindowType.WindowStaysOnTopHint
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+            self._dismiss_timer = QTimer(self)
+            self._dismiss_timer.setInterval(20)
+            self._dismiss_timer.timeout.connect(self._check_dismiss)
+        else:
+            flags |= Qt.WindowType.Popup
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._build_ui()
 
@@ -898,12 +910,21 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         header.addWidget(self.status_label)
         layout.addLayout(header)
 
+        primary_row = QHBoxLayout()
+        primary_row.setSpacing(6)
         self.primary_btn = QPushButton("打开对话", card)
         self.primary_btn.setObjectName("menuPrimaryBtn")
         self.primary_btn.setFixedHeight(32)
         self.primary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.primary_btn.clicked.connect(self._open_conversation)
-        layout.addWidget(self.primary_btn)
+        primary_row.addWidget(self.primary_btn, 3)
+        self.browser_btn = QPushButton("内置浏览器", card)
+        self.browser_btn.setObjectName("menuSmallBtn")
+        self.browser_btn.setFixedHeight(32)
+        self.browser_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.browser_btn.clicked.connect(self._open_browser)
+        primary_row.addWidget(self.browser_btn, 2)
+        layout.addLayout(primary_row)
 
         companion_row = QHBoxLayout()
         companion_row.setContentsMargins(0, 0, 0, 0)
@@ -1223,6 +1244,14 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.close()
         self.owner.conversation_requested.emit()
 
+    def _open_browser(self):
+        browser = getattr(getattr(self.owner, "conversation_window", None), "browser", None)
+        if browser is None:
+            self._open_conversation()
+            return
+        self.close()
+        browser.show_window()
+
     def _poll_mood(self):
         if hasattr(self.owner, "request_mood_sync"):
             self.owner.request_mood_sync()
@@ -1431,14 +1460,34 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         y = max(owner_geo.top(), global_pos.y() - 24)
         self.move(max(min_x, min(x, max_x)), max(min_y, min(y, max_y)))
         self.show()
-        self.activateWindow()
+        if self._dismiss_timer is None:
+            self.activateWindow()
         self.sync_timer.start()
 
+    @staticmethod
+    def _dismiss_keys():
+        # A background tool window doesn't receive clicks outside it or Esc.
+        pressed = ctypes.windll.user32.GetAsyncKeyState
+        return {vk for vk in (0x01, 0x02, 0x04, 0x1B) if pressed(vk) & 0x8000}
+
+    def _check_dismiss(self):
+        keys = self._dismiss_keys()
+        newly_pressed = keys - self._held_keys
+        self._held_keys = keys
+        if newly_pressed and QApplication.activePopupWidget() is None:
+            if 0x1B in newly_pressed or not self.frameGeometry().contains(QCursor.pos()):
+                self.close()
+
     def showEvent(self, event):
+        if self._dismiss_timer is not None:
+            self._held_keys = self._dismiss_keys()  # Ignore the opening right-click.
+            self._dismiss_timer.start()
         self._bind_theme_signals()
         super().showEvent(event)
 
     def hideEvent(self, event):
+        if self._dismiss_timer is not None:
+            self._dismiss_timer.stop()
         self.sync_timer.stop()
         super().hideEvent(event)
 
@@ -2282,6 +2331,13 @@ class Live2DWindow(QWidget):
         self._focus_timer.timeout.connect(self._flush_pending_focus)
         self._pending_focus: tuple[float, float] | None = None
         self._last_focus_at = 0.0
+        self._low_load = False
+        self._game_hwnd = 0
+        self._display_changed = False
+        self._foreground_timer = QTimer(self, interval=1000)
+        self._foreground_timer.timeout.connect(self._sync_game_overlay)
+        self._overlay_retry = QTimer(self, interval=1600, singleShot=True)
+        self._overlay_retry.timeout.connect(self._restore_game_overlay)
         self._global_focus_timer = QTimer(self)
         self._global_focus_timer.setInterval(self._GLOBAL_FOCUS_POLL_MS)
         self._global_focus_timer.timeout.connect(self._poll_global_mouse_focus)
@@ -2361,11 +2417,17 @@ class Live2DWindow(QWidget):
             except ValueError:
                 self.overlay_toggle_hotkey = ""
         self.setWindowTitle("FireFlyCCW · 流萤")
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        # Keep mouse interaction without taking the foreground from a fullscreen game.
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
         if self.always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
         self.setToolTip("单击互动 · 双击对话 · 左键拖动 · 滚轮缩放 · 右键菜单")
         width = 430 if check else int(self.settings.value("width", 430))
@@ -2528,6 +2590,8 @@ class Live2DWindow(QWidget):
             reason = str(health.get("error") or "Live2D 渲染上下文异常") if isinstance(health, dict) else "Live2D 渲染状态异常"
             self._recover_renderer(reason, pending_mood=mood)
             return
+        if health.get("hidden"):
+            return
         if health.get("paused") and not self._is_drag_in_progress():
             self.command("setPaused", False)
             self.command("setMood", mood)
@@ -2582,7 +2646,7 @@ class Live2DWindow(QWidget):
             or health.get("disposed")
             or health.get("contextLost")
             or health.get("error")
-            or int(health.get("frames", 0)) <= before
+            or (not health.get("hidden") and int(health.get("frames", 0)) <= before)
         ):
             self._recover_renderer("Live2D 渲染帧停滞", pending_mood=mood)
 
@@ -2759,6 +2823,8 @@ class Live2DWindow(QWidget):
         if not self.ready:
             self.ready = True
             self._recovering = False
+            if getattr(self, "_low_load", False):
+                self.command("setLowLoad", True)
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
@@ -2824,6 +2890,8 @@ class Live2DWindow(QWidget):
             except (TypeError, ValueError, OSError):
                 msg = None
             if msg is not None:
+                if msg.message == 0x007E:  # WM_DISPLAYCHANGE, e.g. a game switching resolution
+                    self._display_changed = True
                 if msg.message == _WM_HOTKEY and int(msg.wParam) == self._OVERLAY_HOTKEY_ID:
                     QTimer.singleShot(0, lambda: self.toggle_overlay_click_through(notify_toast=True))
                     return True, 0
@@ -2843,6 +2911,51 @@ class Live2DWindow(QWidget):
         sync_follow = getattr(self, "_sync_global_focus_timer", None)
         if sync_follow is not None:
             sync_follow()
+        if sys.platform == "win32" and not getattr(self, "check", True) and hasattr(self, "_foreground_timer"):
+            self._foreground_timer.start()
+
+    def _sync_game_overlay(self):
+        if not self.isVisible() or self.isMinimized() or self._is_drag_in_progress():
+            return
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return
+        reduced = needs_low_load(get_foreground_context())
+        switched = reduced != self._low_load
+        if switched:
+            self._low_load = reduced
+            self.command("setLowLoad", reduced)
+            self._cancel_pending_focus()
+            self._global_focus_timer.setInterval(150 if reduced else self._GLOBAL_FOCUS_POLL_MS)
+            if self.conversation_window is not None:
+                self.conversation_window._set_page_class("game-in-foreground", reduced)
+        if switched or self._display_changed or (reduced and hwnd != self._game_hwnd):
+            self._game_hwnd = hwnd if reduced else 0
+            self._display_changed = False
+            self._overlay_retry.stop()
+            self._restore_game_overlay()
+            if reduced:
+                # A game can recreate its swap chain just after taking the foreground.
+                self._overlay_retry.start()
+
+    def _restore_game_overlay(self):
+        if not self.isVisible() or self.isMinimized() or self._is_drag_in_progress():
+            return
+        if self._game_hwnd and self._game_hwnd != ctypes.windll.user32.GetForegroundWindow():
+            return
+        # A resolution or monitor change can leave the avatar outside the desktop.
+        if not any(s.geometry().contains(self.frameGeometry().center()) for s in QApplication.screens()):
+            area = QApplication.primaryScreen().availableGeometry()
+            self.move(max(area.left(), area.right() - self.width() - 35),
+                      max(area.top(), area.bottom() - self.height() - 35))
+        if self.always_on_top:
+            for widget in (self, self.speech_bubble, self.live_watch_bar):
+                _raise_topmost_noactivate(widget)
+        if self.ready:
+            self.view.update()
+            if not self._low_load:
+                self.command("resumeVisible")
+                self._probe_renderer_health(self.current_mood)
 
     def _is_drag_in_progress(self) -> bool:
         return bool(
@@ -3193,6 +3306,10 @@ class Live2DWindow(QWidget):
         super().leaveEvent(event)
 
     def hideEvent(self, event):
+        if hasattr(self, "_foreground_timer"):
+            self._foreground_timer.stop()
+            self._overlay_retry.stop()
+            self._game_hwnd = 0
         timer = getattr(self, "_global_focus_timer", None)
         if timer is not None:
             timer.stop()
@@ -4028,12 +4145,14 @@ class Live2DWindow(QWidget):
             self.settings.setValue("mirror_mode", self.mirror_mode)
             self.settings.setValue("mouse_follow_range", getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
             self.settings.sync()
-        QApplication.instance().quit()
+        # The browser and conversation windows normally ignore close requests
+        # to keep background tasks alive. This is an explicit desktop exit.
+        QApplication.instance().exit(0)
         event.accept()
 
 
 _WEBENGINE_MEMORY_FLAGS = (
-    "--js-flags=--max-old-space-size=192",
+    "--js-flags=--max-old-space-size=384",
     "--disable-extensions",
     "--disable-background-networking",
     "--disable-component-update",
@@ -4044,12 +4163,16 @@ _GPU_COMPOSITING_OVERRIDES = frozenset({
     "--enable-gpu-compositing",
     "--disable-gpu",
 })
+_DIRECT_COMPOSITION_OVERRIDES = frozenset({
+    "--disable-direct-composition",
+    "--enable-direct-composition",
+})
 
 
-def _detect_hybrid_gpu_windows() -> bool:
-    """Detect distinct hardware GPU models without starting a GPU process or creating a device."""
+def _enumerate_hardware_gpus_windows() -> set[tuple[int, int]] | None:
+    """Return distinct hardware GPU models, or None if DXGI enumeration is unavailable."""
     if os.name != "nt":
-        return False
+        return None
     try:
         from uuid import UUID
 
@@ -4085,7 +4208,7 @@ def _detect_hybrid_gpu_windows() -> bool:
 
         factory = ctypes.c_void_p()
         if create_factory(iid, ctypes.byref(factory)) != 0 or not factory:
-            return False
+            return None
         try:
             hardware_devices = set()
             index = 0
@@ -4095,38 +4218,62 @@ def _detect_hybrid_gpu_windows() -> bool:
                 if status == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
                     break
                 if status != 0 or not adapter:
-                    return False
+                    return None
                 try:
                     desc = DXGI_ADAPTER_DESC1()
                     if get_desc(adapter, ctypes.byref(desc)) != 0:
-                        return False
+                        return None
                     # DXGI can expose the same GPU under multiple adapter LUIDs.
                     if not (desc.Flags & 0x2) and desc.VendorId not in (0, 0x1414):
                         hardware_devices.add((desc.VendorId, desc.DeviceId))
                 finally:
                     release(adapter)
                 index += 1
-            return len(hardware_devices) >= 2
+            return hardware_devices
         finally:
             release(factory)
     except Exception:
         logger.debug("DXGI adapter detection failed", exc_info=True)
-        return False
+        return None
+
+
+def _detect_hybrid_gpu_windows() -> bool:
+    gpus = _enumerate_hardware_gpus_windows()
+    return bool(gpus and len(gpus) >= 2)
+
+
+def _has_hardware_gpu_windows() -> bool:
+    gpus = _enumerate_hardware_gpus_windows()
+    return bool(gpus)
 
 
 def _configure_webengine_memory(
-    *, rendering_mode: str = "auto", hybrid_gpu: bool | None = None
+    *,
+    rendering_mode: str = "auto",
+    hybrid_gpu: bool | None = None,
+    has_hardware_gpu: bool | None = None,
 ) -> str:
-    """Configure Chromium before QApplication, keeping hardware WebGL available to Live2D."""
+    """Configure Chromium before QApplication, keeping hardware compositing and WebGL fast by default."""
     mode = rendering_mode if rendering_mode in RENDERING_MODES else DEFAULT_RENDERING_MODE
     existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").strip()
     switches = {token.strip('"').partition("=")[0] for token in existing.split()}
     flags = _WEBENGINE_MEMORY_FLAGS
-    if os.name == "nt" and switches.isdisjoint(_GPU_COMPOSITING_OVERRIDES):
-        if mode == "auto" and hybrid_gpu is None:
-            hybrid_gpu = _detect_hybrid_gpu_windows()
-        if mode == "compatible" or (mode == "auto" and hybrid_gpu):
+    if os.name == "nt":
+        # Default "auto" keeps GPU compositing enabled (fast 60fps scrolling/PDF) while disabling
+        # DirectComposition to prevent Windows swap-chain flicker. Only explicit compatibility modes
+        # fall back to software compositing.
+        if mode == "auto" and switches.isdisjoint(_DIRECT_COMPOSITION_OVERRIDES):
+            flags += ("--disable-direct-composition",)
+        if mode in ("compatible", "d3d11_compatible") and switches.isdisjoint(
+            _GPU_COMPOSITING_OVERRIDES
+        ):
             flags += ("--disable-gpu-compositing",)
+        if (
+            mode == "compatible"
+            and not os.environ.get("QSG_RHI_BACKEND", "").strip()
+            and not os.environ.get("QT_QUICK_BACKEND", "").strip()
+        ):
+            os.environ["QSG_RHI_BACKEND"] = "opengl"
     additions = [flag for flag in flags if flag.partition("=")[0] not in switches]
     merged = " ".join([existing, *additions]).strip()
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = merged
@@ -4154,13 +4301,49 @@ def _configure_webengine_profile() -> None:
     profile.setSpellCheckEnabled(False)
 
 
+def _activate_desktop(lock: QLockFile) -> bool:
+    info = lock.getLockInfo()
+    if not info or not info[0]:
+        return False
+    client = QLocalSocket()
+    client.connectToServer(f"FireFlyCCW-desktop-{info[0]}")
+    if not client.waitForConnected(1000):
+        return False
+    return (client.bytesAvailable() or client.waitForReadyRead(3000)) and client.read(1) == b"1"
+
+
+def _listen_for_activation(window, conv):
+    listener = QLocalServer()
+    listener.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+
+    def activate():
+        client = listener.nextPendingConnection()
+        if client is None:
+            return
+        if window is not None:
+            window.showNormal()
+            window.raise_()
+        conv.reveal()
+        client.disconnected.connect(client.deleteLater)
+        client.write(b"1")
+        client.disconnectFromServer()
+
+    listener.newConnection.connect(activate)
+    if not listener.listen(f"FireFlyCCW-desktop-{QCoreApplication.applicationPid()}"):
+        logger.warning("Desktop activation unavailable: %s", listener.errorString())
+    return listener
+
+
 def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
-    DATA_ROOT.mkdir(parents=True, exist_ok=True)
-    lock = QLockFile(str(DATA_ROOT / ("live2d-check.lock" if check else "desktop.lock")))
+    data_root = DATA_ROOT
+    data_root.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(data_root / ("live2d-check.lock" if check else "desktop.lock")))
     if not lock.tryLock(0):
+        if not check and _activate_desktop(lock):
+            return 0
         raise ValueError("FireFlyCCW Live2D 已在运行。")
     original_render_env = {k: os.environ.get(k) for k in _RENDER_ENV_KEYS}
-    rendering_mode = read_saved_rendering_mode(DATA_ROOT)
+    rendering_mode = read_saved_rendering_mode(data_root)
     _configure_webengine_memory(rendering_mode=rendering_mode)
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication([])
@@ -4183,13 +4366,14 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         logger.warning("Live2D unavailable; starting conversation window standalone", exc_info=True)
         live2d_enabled = False
     restart_requested = False
+    activation = None
     window = None
     conv = None
     result = 1
     try:
         if live2d_enabled:
             try:
-                window = Live2DWindow(server.url, check=check, screenshot=screenshot)
+                window = Live2DWindow(server.url, check=check, screenshot=screenshot, data_root=data_root)
             except (ValueError, OSError):
                 if check:
                     raise
@@ -4203,7 +4387,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         if not check or not live2d_enabled:
             from fireflyccw.conversation.window import ConversationWindow
 
-            conv = ConversationWindow(desktop=window)
+            conv = ConversationWindow(root=data_root, desktop=window)
             conv._standalone_desktop = not live2d_enabled
             if window is not None:
                 window.conversation_window = conv
@@ -4218,12 +4402,17 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
             conv.show()
         if window is not None:
             window.show()
+        if not check:
+            activation = _listen_for_activation(window, conv)
         result = app.exec()
         restart_requested = bool(
             (window and window.restart_requested)
             or (conv and getattr(conv, "restart_requested", False))
         )
     finally:
+        if activation is not None:
+            activation.close()
+            activation.deleteLater()
         if conv is not None:
             conv.shutdown()
             conv.close()

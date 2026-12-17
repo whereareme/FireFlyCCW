@@ -10,6 +10,15 @@ description: 从主题和资料起草中文/英文论文、综述、开题报告
 
 ## 确定本次任务
 
+科研助手按任务读取相应指南。调用 get_research_report 可查看当前项目的报告目录，
+传 report_id 可读取指定结果。报告是研究资料，核实原文后才能把结论写入稿件。
+
+- [范文学习](references/research-exemplar.md) 只迁移论证与组织技巧。论文写作时用 default_exemplar=true 检查项目范文。
+- [证据核验](references/research-audit.md) 核对文稿论断与具体文献原文。
+- [模拟审稿](references/research-review.md) 定位问题并给出修订条件。
+- [思路与创新性](references/research-idea.md) 分开发展假设与质疑假设。
+- [研究追踪](references/research-monitor.md) 在科研助手里更新或订阅主题。没有更新记录时不要声称已追踪。
+
 小说任务先读 [novel-writing](references/novel-writing.md)，切换为文学/叙事思维，
 以下学术表达与论文结构要求仅适用于学术任务，不套用到小说，也不主动检索学术文献。
 小说按需读取：正文续写 [draft](references/novel-mode-draft.md)（默认）、
