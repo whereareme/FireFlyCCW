@@ -76,7 +76,7 @@ _register("综合性期刊1区 Top", [
     ("Proceedings of the National Academy of Sciences of the United States of America", "9.5",
      "PNAS", "PNAS USA", "Proc Natl Acad Sci USA", "Proc Natl Acad Sci U S A",
      "Proceedings of the National Academy of Sciences"),
-    ("Nature Communications", "18.1", "Nat Commun", "Nat Comm"),
+    ("Nature Communications", "18.1", "Nat Commun", "Nat Comm", "Nature Communication"),
     ("Science Advances", "13.9", "Sci Adv"),
     ("Science Bulletin", "20.7", "Sci Bull"),
     ("National Science Review", "18.1", "NSR"),

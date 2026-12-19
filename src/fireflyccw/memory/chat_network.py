@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import unicodedata
 from contextlib import nullcontext
 from datetime import timedelta
@@ -41,8 +42,12 @@ def _sanitize_untrusted(value: str) -> str:
 
 
 class ChatMemoryNetwork:
-    def __init__(self, data_root: Path):
+    def __init__(self, data_root: Path, *, read_only: bool = False):
         self.path = Path(data_root) / "memory" / "chat_network.sqlite"
+        if read_only:
+            self.db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.3)
+            self.db.row_factory = sqlite3.Row
+            return
         self.db = connect_sqlite(self.path)
         try:
             self.db.executescript("""

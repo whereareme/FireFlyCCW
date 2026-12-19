@@ -1,6 +1,6 @@
-# 三阶段科研文献阅读入口
+# 文献阅读与写作
 
-文献与学术写作任务先判断用户目标，再选择 `map`、`deconstruct`、`critique`、`figure` 或 `polish`。没有明确指定时，单篇论文默认使用 `deconstruct`。
+先看用户本轮想得到什么，按需组合下列方法。单篇论文要求通读时可从 `deconstruct` 开始。只问某处数据时直接核对并回答。要求写成正文时，把核查结果落实到文稿里。无需让用户选模式，也无需逐项展示中间报告。
 
 - `map`：综述、多篇调研、刚进入新方向，建立问题版图、术语、演进、实验行规、前沿和精读路线。
 - `deconstruct`：单篇论文，输出定位、痛点、作者切入点、核心直觉、方法机制、实验证据、边界与可迁移经验。
@@ -12,6 +12,6 @@
 
 精读需要证据时按需调用全文和 `view_pdf_page`，只嵌入解释所需的关键图。所有页码使用真实 PDF 页序 `(p.X)`；摘要或检索元数据不足以支持的内容必须明确写“未核实”，不得补造页码、数据或因果结论。
 
-结尾给出 2–3 条能推动下一轮阅读、对比或迁移的追问钩子。建图完成或更新时调用 `save_domain_map`；单篇拆解或审读完成时调用 `save_paper_note`；写 Related Work 或横向比较前优先调用 `query_reading_notes`；只有已核实条目需要进入当前写作方向、术语、事实或待补项时，才调用 `promote_note_to_writing_memory`。
+建图完成或更新时调用 `save_domain_map`。完整精读或审读后调用 `save_paper_note`。写 Related Work 或横向比较前优先调用 `query_reading_notes`。只有已核实条目需要进入当前写作方向、术语、事实或待补项时，才调用 `promote_note_to_writing_memory`。
 
 具体格式分别读取 `reading-mode-map.md`、`reading-mode-deconstruct.md`、`reading-mode-critique.md`、`reading-mode-figure.md` 和 `reading-mode-polish.md`。

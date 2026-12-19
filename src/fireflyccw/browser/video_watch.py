@@ -11,6 +11,20 @@ from PySide6.QtGui import QImage, QPainter
 from .dom_scripts import _PLAYER_JS
 
 
+# The detail share picker scrolls the player and its switch arrows behind the header.
+FOCUS_DETAIL_JS = r"""(() => {
+  if (location.hostname !== 'www.douyin.com' || !/^\/video\/\d+\/?$/.test(location.pathname) ||
+      new URLSearchParams(location.search).has('modal_id')) return {ok:true};
+  const players = [...document.querySelectorAll('[data-e2e="video-detail"] video')]
+    .filter(v => v.offsetWidth && v.offsetHeight && getComputedStyle(v).visibility !== 'hidden');
+  const player = players.sort((a,b) => b.offsetWidth*b.offsetHeight - a.offsetWidth*a.offsetHeight)[0];
+  if (!player) return {ok:true};
+  player.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+  const r = player.getBoundingClientRect();
+  return {ok:true,point:{x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}};
+})()"""
+
+
 def playback_script(video_id, resume=False):
     return "(() => {" + _PLAYER_JS + "const [expected,resume]=" + json.dumps([video_id, resume]) + r""";
       if (!card || videoId !== expected)
@@ -23,7 +37,8 @@ def playback_script(video_id, resume=False):
           player=v; rect={x,y,width,height}; largest=width*height;
         }
       }
-      if (!player || player.error) return {ok:true, unavailable:true};
+      if (!player) return {ok:true, unavailable:true};
+      if (player.error) return {ok:true, error:player.error.code};
       if (resume && player.paused && !player.ended) player.play().catch(()=>{});
       return {ok:true, rect, position:player.currentTime, duration:player.duration,
               rate:player.playbackRate, ended:player.ended, loop:player.loop, seeking:player.seeking,
@@ -33,7 +48,8 @@ def playback_script(video_id, resume=False):
 
 def played_interval(before, after, elapsed):
     """Count continuous playback, excluding stalls, seeks and playback speed changes."""
-    if not before.get("playing") or before.get("seeking") or after.get("seeking") or "position" not in after:
+    if (not before.get("playing") or before.get("seeking") or after.get("seeking")
+            or "position" not in after or before.get("rate") != after.get("rate")):
         return 0
     rate = before.get("rate") or 1
     delta = after["position"] - before["position"]
@@ -42,6 +58,19 @@ def played_interval(before, after, elapsed):
     if rate <= 0 or delta <= 0 or delta / rate > elapsed + 0.25:
         return 0
     return min(elapsed, delta / rate)
+
+
+def merge_ranges(ranges):
+    """Retain only time spans actually sampled, counting replayed sections once."""
+    merged = []
+    for start, end in sorted(ranges):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _strip(frames):
@@ -62,19 +91,28 @@ def _strip(frames):
 
 def observe(seconds, read, wait, capture=None):
     """The controller provides cancellable page operations bound to one video ID."""
-    start = last = time.monotonic()
+    start = time.monotonic()
     state = read(True)
+    last = time.monotonic()
     watched = 0.0
+    ranges = []
     frames, positions = [], []
     count = min(9, max(4, math.ceil(seconds) + 1))
     samples = [0.15 + (seconds - 0.15) * i / (count - 1) for i in range(count)]
     while watched < seconds and time.monotonic() - start < seconds + 4:
-        if state.get("ended") or state.get("unavailable"):
+        if state.get("ended") or state.get("error"):
             break
         wait(max(60, min(400, round((samples[0] - watched) * 1000))))
-        current = read(False)
+        current = read(bool(state.get("unavailable")))
         now = time.monotonic()
-        watched += played_interval(state, current, now - last)
+        played = played_interval(state, current, now - last)
+        if played:
+            a, b = state["position"], current["position"]
+            if b < a:
+                ranges.extend(((a, state["duration"]), (0, b)))
+            else:
+                ranges.append((a, b))
+        watched += played
         last, state = now, current
         if watched >= samples[0] or state.get("ended"):
             samples.pop(0)
@@ -85,7 +123,10 @@ def observe(seconds, read, wait, capture=None):
                                                Qt.TransformationMode.SmoothTransformation))
                     positions.append(round(state["position"], 2))
     result = {"watched": round(watched, 2), "ended": bool(state.get("ended")),
+              "duration": state.get("duration"), "ranges": merge_ranges(ranges),
               "stalled": watched < seconds and not state.get("ended")}
+    if state.get("error"):
+        result["error"] = state["error"]
     if len(frames) >= 2 and (strip := _strip(frames)):
         result.update(frame_strip=strip, positions=positions)
     return result

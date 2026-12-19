@@ -313,6 +313,7 @@
     function isActive() {
       if (!pageActive || document.hidden || dragging() || document.body.classList.contains("reviewing")) return false;
       if (main.classList && !main.classList.contains("empty")) return false;
+      if (document.body.classList.contains("static-welcome") || document.body.classList.contains("writing-draft")) return false;
       if (reviewWorkspace && !reviewWorkspace.hidden && reviewWorkspace.dataset.presentation !== "docked") return false;
       if (settingsDialog?.open || (typeof document.querySelector === "function" && Boolean(document.querySelector("dialog[open]")))) return false;
       return true;

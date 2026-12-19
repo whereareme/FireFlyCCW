@@ -31,7 +31,7 @@ from PySide6.QtCore import (
     QProcess, QThreadPool, QTimer, Qt, QUrl, Signal, Slot,
 )
 from shiboken6 import isValid
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QImage, QPalette, QPixmap
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -43,7 +43,9 @@ from fireflyccw.browser import BrowserActionError, BrowserBridge, BrowserControl
 from fireflyccw.conversation.store import MAX_ATTACHMENT_SIZE, MODES, PROJECT_MODES, ConversationStore
 from fireflyccw.conversation.attachments import message_content
 from fireflyccw.conversation.thumbnails import attachment_full_image, attachment_preview
-from fireflyccw.runtime import DATA_ROOT, DEFAULT_CONTEXT_WINDOW, make_model, open_agent
+from fireflyccw.runtime import (
+    DATA_ROOT, DEFAULT_CONTEXT_WINDOW, STEERING_PREFIX, EmptyWritingReply, make_model, open_agent,
+)
 from fireflyccw.coding.background import BackgroundProcessManager
 from fireflyccw.coding.permissions import PERMISSION_MODES, SessionPermissionState
 from fireflyccw.coding.shell import DEFAULT_TIMEOUT, redact_sensitive_text, shell_tool
@@ -290,8 +292,9 @@ class RequestWorker(QThread):
                  workspace_dir: Path | None = None, review_store=None, search_settings=None,
                  literature_settings=None, image_settings_provider=None, browser_controller=None,
                  project_name: str = "", memory_queue=None, reading_mode: str = "",
-                 writing_track: str = "academic", novel_mode: str = "draft",
+                 writing_track: str = "academic", novel_mode: str = "",
                  conversation_attachments: list[dict] | None = None,
+                 image_references: dict[str, list[Path]] | None = None,
                  desktop_context: dict | None = None,
                  permission_state: SessionPermissionState | None = None,
                  background_manager: BackgroundProcessManager | None = None,
@@ -309,6 +312,7 @@ class RequestWorker(QThread):
         self.message_id, self.attachments = message_id, attachments
         self.is_retry = is_retry
         self.conversation_attachments = conversation_attachments or []
+        self.image_references = image_references
         self.desktop_context = desktop_context or {}
         self.desktop_context_consumed = False
         self.context_window, self.compose = context_window, compose
@@ -324,7 +328,7 @@ class RequestWorker(QThread):
         self.memory_queue = memory_queue
         self.reading_mode = reading_mode if reading_mode in READING_MODES else ""
         self.writing_track = writing_track if writing_track in WRITING_TRACKS else "academic"
-        self.novel_mode = novel_mode if novel_mode in NOVEL_MODES else "draft"
+        self.novel_mode = novel_mode if novel_mode in NOVEL_MODES else ""
         self._scanned_tools = set()
         self.permission_state = permission_state
         self.background_manager = background_manager
@@ -371,7 +375,7 @@ class RequestWorker(QThread):
                 self._steering_closed = True
         messages = []
         for message_id, text, refs in pending:
-            content = "（用户在执行中补充，请结合之前的任务继续，冲突时以本条为准。）\n" + text
+            content = STEERING_PREFIX + text
             if refs:
                 content += "\n\n" + self._render_code_refs(message_id, refs)
             messages.append(HumanMessage(content=content, id=f"ui-{message_id}"))
@@ -672,10 +676,12 @@ class RequestWorker(QThread):
                 "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
                 "model": self.model, "context_window": self.context_window, "data_root": self.root,
                 "workspace_dir": self.workspace_dir,
+                "writing_track": self.writing_track if item["mode"] == "writing" else "academic",
                 "search_settings": self.search_settings,
                 "browser_controller": self.browser_controller,
                 "literature_settings": self.literature_settings,
                 "image_settings_provider": self.image_settings_provider,
+                "image_references": self.image_references,
                 "attachment_pdfs": self.conversation_attachments,
                 "on_usage": self.on_usage,
                 "permission_state": self.permission_state,
@@ -823,6 +829,8 @@ class RequestWorker(QThread):
         except Exception as exception:
             if self.isInterruptionRequested() or self.cancel_event.is_set():
                 error = "请求已取消。"
+            elif isinstance(exception, EmptyWritingReply):
+                error = str(exception)
             else:
                 logger.warning(
                     "RequestWorker failed (%s, mode=%s): %s",
@@ -835,6 +843,8 @@ class RequestWorker(QThread):
                 )
         trace.finish(failed=bool(error))
         progress(force=True)
+        if not error and item["mode"] == "writing" and not trace.content.strip():
+            error = "模型没有返回正文，请点击重试。"
         return ("" if error else trace.content.strip() or "本轮没有生成文字回复。"), error
 
     @staticmethod
@@ -1022,7 +1032,7 @@ class ConversationBridge(QObject):
         self.mode = "chat"
         self.reading_mode = ""
         self.writing_track = "academic"
-        self.novel_mode = "draft"
+        self.novel_mode = ""
         self._runs: dict[str, SessionRun] = {}
         self._legacy_worker = None
         self._legacy_busy_id = None
@@ -1451,10 +1461,18 @@ class ConversationBridge(QObject):
 
     @Slot(str, result=str)
     def openExternalUrl(self, url: str) -> str:
+        return self._open_web_url(url, self.open_external_url)
+
+    @Slot(str, result=str)
+    def openInSystemBrowser(self, url: str) -> str:
+        return self._open_web_url(url, QDesktopServices.openUrl)
+
+    @staticmethod
+    def _open_web_url(url, opener):
         safe = _safe_external_url(url)
         if safe is None:
             return json.dumps({"ok": False, "error": "仅支持在浏览器中打开 http/https 外部链接。"}, ensure_ascii=False)
-        if self.open_external_url(safe) is False:
+        if opener(safe) is False:
             return json.dumps({"ok": False, "error": "系统未能打开浏览器。"}, ensure_ascii=False)
         return json.dumps({"ok": True, "url": safe.toString()}, ensure_ascii=False)
 
@@ -1783,6 +1801,7 @@ class ConversationBridge(QObject):
             "busy_ids": self.busy_ids, "current_busy": self.is_conversation_busy(key),
             "current_cancelling": bool(current and current.cancelling),
             "current_accepts_followups": bool(current and current.accepts_followups),
+            "running_writing_track": current.worker.writing_track if current and current.mode == "writing" and current.live else None,
             "running_code_workflow": {
                 "mode": current.worker.code_mode, "web_search": current.worker.code_web_search,
             } if current and current.mode == "code" and current.live else None,
@@ -1918,12 +1937,20 @@ class ConversationBridge(QObject):
             return
         values = ({"mode": self.code_mode, "web_search": self.code_web_search}
                   if self.mode == "code" else
-                  {"track": self.writing_track, "reading": self.reading_mode, "novel": self.novel_mode})
+                  {"track": self.writing_track})
         key = self.active[self.mode]
         if key:
             self.store.save_workflow(key, values)
         else:
             self._workflow_drafts[self.mode, self.active_project] = values
+
+    @staticmethod
+    def _workflow_values(raw):
+        try:
+            values = json.loads(raw or "{}")
+        except ValueError:
+            return {}
+        return values if isinstance(values, dict) else {}
 
     def _restore_workflow(self, key, candidates):
         scope = (self.active_project, key)
@@ -1932,12 +1959,7 @@ class ConversationBridge(QObject):
         self._workflow_scope[self.mode] = scope
         if key:
             raw = next(item["workflow_json"] for item in candidates if item["id"] == key)
-            try:
-                values = json.loads(raw or "{}")
-            except ValueError:
-                values = {}
-            if not isinstance(values, dict):
-                values = {}
+            values = self._workflow_values(raw)
         else:
             values = self._workflow_drafts.get((self.mode, self.active_project), {})
         if self.mode == "code":
@@ -1948,9 +1970,9 @@ class ConversationBridge(QObject):
                 self.code_web_search = values["web_search"]
         else:
             self.writing_track = "novel" if values.get("track") == "novel" else "academic"
-            reading, novel = str(values.get("reading", "")), str(values.get("novel", ""))
-            self.reading_mode = reading if reading in READING_MODES else ""
-            self.novel_mode = novel if novel in NOVEL_MODES else "draft"
+            # Old conversations persisted the last task (e.g. figure or outline).
+            # Only the writing direction should carry over to the next request.
+            self.reading_mode = self.novel_mode = ""
 
     def _adopt_project_draft(self, mode, project, key):
         values = self._workflow_drafts.pop((mode, project), None)
@@ -2355,6 +2377,7 @@ class ConversationBridge(QObject):
         if track not in WRITING_TRACKS:
             return
         self.writing_track = track
+        self.reading_mode = self.novel_mode = ""
         self._save_workflow()
         self.publish()
 
@@ -2424,6 +2447,8 @@ class ConversationBridge(QObject):
         key = self.store.create(self.mode, project_id=self.active_project if self.mode in PROJECT_MODES else None)
         if self.mode in PROJECT_MODES and not self.active[self.mode]:
             self._adopt_project_draft(self.mode, self.active_project, key)
+        elif self.mode == "writing":
+            self.store.save_workflow(key, {"track": self.writing_track})
         self.active[self.mode] = key
         if self.mode in PROJECT_MODES:
             self.active_project = self.store.get(key)["project_id"]
@@ -2447,8 +2472,18 @@ class ConversationBridge(QObject):
     def newProjectConversation(self, project_id):
         try:
             mode = self.store.get_project(project_id).get("mode") or "writing"
+            track = None
+            if mode == "writing":
+                if self.mode == "writing" and project_id == self.active_project:
+                    track = self.writing_track
+                elif (mode, project_id) not in self._workflow_drafts:
+                    items = self.store.list_project_conversations(project_id)
+                    if items:
+                        track = self._workflow_values(items[0]["workflow_json"]).get("track")
             key = self.store.create(mode, project_id=project_id)
             self._adopt_project_draft(mode, project_id, key)
+            if track in ("academic", "novel"):
+                self.store.save_workflow(key, {"track": track})
             self.mode, self.active_project = mode, project_id
             self.active[mode] = key
             self.show_archived = False
@@ -3096,6 +3131,8 @@ class ConversationBridge(QObject):
         if followup:
             refs = self._code_context_refs.pop(key, []) if mode == "code" else []
             steer = steer and run.succeeded is None and not self._has_draft_attachments(key)
+            if mode == "writing" and run.worker.writing_track != self.writing_track:
+                steer = False
             if code_workflow and (run.worker.code_mode != self.code_mode
                                   or run.worker.code_web_search != self.code_web_search):
                 steer = False
@@ -3242,6 +3279,7 @@ class ConversationBridge(QObject):
             conversation, text, model, self.root, self,
             message_id=message_id, attachments=attachments, is_retry=is_retry,
             conversation_attachments=conversation_attachments,
+            image_references=self.store.image_references(key, message_id, attachments) if not compose else None,
             context_window=self._context_window_for(mode),
             compose=compose,
             documents=documents,
@@ -3709,6 +3747,7 @@ class ConversationWindow(QMainWindow):
         self.channel.registerObject("novel", self.novel)
         self.library = LibraryBridge(
             self.bridge, self,
+            attachment_file_picker=lambda name, flt: QFileDialog.getSaveFileName(self, "附件另存为", name, flt)[0],
             card_file_picker=lambda name, flt: QFileDialog.getSaveFileName(self, "导出精读笔记", name, flt)[0],
             file_picker=lambda title, start, flt: QFileDialog.getOpenFileName(self, title, start, flt)[0],
             folder_picker=self.bridge.folder_picker,
@@ -3774,7 +3813,13 @@ class ConversationWindow(QMainWindow):
         background = prefs.get("custom_bg") or (dark_bg if dark else light_bg)
         previous = self._window_theme_signature
         if previous is None or previous[2] != background:
-            self.view.page().setBackgroundColor(QColor(background))
+            color = QColor(background)
+            self.view.page().setBackgroundColor(color)
+            # Match the native backing store to the page while Chromium presents a new frame.
+            palette = self.palette()
+            palette.setColor(QPalette.ColorRole.Window, color)
+            palette.setColor(QPalette.ColorRole.Base, color)
+            self.setPalette(palette)
         if previous is None or previous[1] != firefly_theme:
             self._apply_window_icon(firefly_theme)
         self._window_theme_signature = (dark, firefly_theme, background)
@@ -3884,24 +3929,11 @@ class ConversationWindow(QMainWindow):
         super().changeEvent(event)
 
     def _refresh_webengine_surface(self) -> None:
-        """Request a fresh WebEngine backing-store paint after a Windows restore/activation.
-
-        Chromium can retain stale compositor tiles after the window is restored while
-        DirectComposition is disabled. Re-enabling Qt updates and repainting the view
-        is enough to recover the surface without reloading the conversation document.
-        """
+        # Show and activation often arrive together. Let Qt coalesce their paints
+        # without disabling updates or forcing a synchronous intermediate frame.
         view = getattr(self, "view", None)
-        if view is None:
-            return
-        try:
-            view.setUpdatesEnabled(False)
-            view.setUpdatesEnabled(True)
+        if view is not None and not getattr(self, "_shutdown_done", False):
             view.update()
-            view.repaint()
-            QTimer.singleShot(0, view.update)
-            QTimer.singleShot(120, view.update)
-        except RuntimeError:
-            pass
 
     def hideEvent(self, event):
         self._set_window_dragging(False)

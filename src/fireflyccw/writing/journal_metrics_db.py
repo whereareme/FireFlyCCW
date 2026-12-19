@@ -153,7 +153,8 @@ def lookup_local_journal(journal: str, *, issn: str = "", scheme: str | None = N
                     break
     if not row:
         return None
-    result = {k: row[k] for k in ("impact_factor", "jcr_quartile", *VALID_SCHEMES, "wos", "jcr_year", "warning")}
+    result = {k: row[k] for k in ("title", "issn", "eissn", "impact_factor", "jcr_quartile",
+                                   *VALID_SCHEMES, "wos", "jcr_year", "warning")}
     # OpenAlex's two-year mean is an offline estimate, not an imported JCR value.
     if (refresh_openalex and not (row["jcr_quartile"] and row[scheme])
             and meta.get("openalex_if:" + row["norm_name"]) == result["impact_factor"]):

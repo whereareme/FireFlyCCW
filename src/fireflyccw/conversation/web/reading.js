@@ -84,20 +84,12 @@ window.FireflyReading = (() => {
     section.append(node("summary", label), fields(entries));
     return section;
   }
-  function start(mode, prompt = "") {
-    // Reuse app.js's radio handler so the bridge, local selection and placeholder agree.
-    document.querySelector(`[data-reading-mode="${mode}"]`)?.click();
-    const input = $("input");
-    if (prompt) input.value = prompt;
-    input.dispatchEvent(new Event("input", {bubbles: true}));
-    input.focus();
-  }
   function empty(target, message) {
     const box = node("div", "", "reading-empty");
     const actions = node("div", "", "reading-empty-actions");
     actions.append(
-      button("开始建图", () => start("map"), "secondary-button"),
-      button("拆解单篇", () => start("deconstruct"), "secondary-button")
+      button("梳理领域", () => window.insertWritingRequest("请梳理这个方向的主要问题、代表方法和分歧，并给出有依据的阅读顺序。"), "secondary-button"),
+      button("精读论文", () => window.insertWritingRequest("请精读这篇论文，结合关键图表解释它解决了什么问题、方法为什么有效、证据有哪些局限。"), "secondary-button")
     );
     box.append(node("p", message), actions);
     target.append(box);
@@ -137,18 +129,18 @@ window.FireflyReading = (() => {
     chips.append(node("span", speciesNames[paper.species] || paper.species, "reading-chip"),
       node("span", stageNames[paper.reading_stage] || paper.reading_stage, "reading-chip"));
     card.append(chips, fields([
-      ["痛点", paper.problem_solved || "尚待拆解"], ["切入点", paper.author_insight || "尚待拆解"],
-      ["实测水位", paper.achieved_level || "尚待核实"],
+      ["研究问题", paper.problem_solved || "尚待精读"], ["切入点", paper.author_insight || "尚待精读"],
+      ["实验结果", paper.achieved_level || "尚待核实"],
     ]), details("方法机制与实验", [
-      ["领域定位", paper.position_in_field], ["方法机制", paper.method_mechanics || "尚待拆解"],
+      ["领域定位", paper.position_in_field], ["方法原理", paper.method_mechanics || "尚待精读"],
       ["实验设置", paper.experiment_setup], ["局限与启发", paper.limitations_and_takeaways],
       ["证据出处", paper.evidence_anchors],
     ]));
-    if (hasValue(paper.critique)) card.append(details("审读要点", [["审稿人深挖", paper.critique]]));
+    if (hasValue(paper.critique)) card.append(details("审读要点", [["审读意见", paper.critique]]));
     const actions = node("div", "", "reading-card-actions");
     actions.append(button("继续审读", () => {
       if (epoch !== generation) return;
-      start("critique", `请继续审读《${paper.title || paper.paper_key}》（paper_key: ${paper.paper_key}），重点核查消融动机、代价转移、混杂因子与创新切口，并更新文献卡片。`);
+      window.insertWritingRequest(`请继续审读《${paper.title || paper.paper_key}》（paper_key: ${paper.paper_key}），核对核心结论与证据，指出研究局限并更新文献卡片。`);
     }), deleteButton(epoch, "deletePaperNote", paper.paper_key));
     const promote = node("details", "", "reading-promote");
     const choices = node("div");
@@ -165,7 +157,7 @@ window.FireflyReading = (() => {
     card.append(node("h3", map.topic), node("p", map.overview || "领域概览尚待补充。"));
     for (const [label, value] of [
       ["问题版图", map.subproblems], ["高频术语表", map.glossary], ["演进脉络", map.evolution],
-      ["实验行规", map.experiment_norms], ["前沿水位", map.frontier_summary], ["精读路线图", map.reading_roadmap],
+      ["实验规范", map.experiment_norms], ["研究进展", map.frontier_summary], ["阅读顺序", map.reading_roadmap],
     ]) card.append(details(label, [["内容", hasValue(value) ? value : "尚待补充"]]));
     const actions = node("div", "", "reading-card-actions");
     actions.append(deleteButton(generation, "deleteDomainMap", map.id));
@@ -188,7 +180,7 @@ window.FireflyReading = (() => {
     const missingProject = !chat?.active_project;
     if (!paperList.children.length) empty(paperList, missingProject
       ? "选择一个写作项目，让文献笔记随项目沉淀。"
-      : papers.length ? "当前物种下还没有文献，试试切换筛选或拆解一篇。" : "还没有文献卡片。从一篇论文开始，逐步积累自己的判断。");
+      : papers.length ? "当前类型下还没有文献，可以切换筛选条件。" : "上传论文或指定项目中的文献，精读后可在这里查看笔记。");
     if (!mapList.children.length) empty(mapList, missingProject
       ? "选择一个写作项目，开始建立领域地图。"
       : "还没有领域地图。输入想入门的方向，把问题、术语与精读路线串起来。");

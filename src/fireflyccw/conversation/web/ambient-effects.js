@@ -416,6 +416,8 @@
 
     function active() {
       return pageActive && !document.hidden && !reducedMotion && !dragging()
+        && !document.body.classList.contains("static-welcome")
+        && !document.body.classList.contains("writing-draft")
         && (resizePending || (width > 0 && height > 0))
         && !document.body.classList.contains("reviewing")
         && !document.body.classList.contains("library-workspace-open")

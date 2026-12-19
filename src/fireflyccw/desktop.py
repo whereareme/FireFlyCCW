@@ -270,7 +270,12 @@ ACTION_ITEMS = [
     ("一起看", "watch"),
     ("很可爱", "cute"),
 ]
-PERSISTENT_MOODS = frozenset({"idle", "thinking", "cat", "sunglasses"})
+SKIN_LABELS = {
+    "classic": "筑梦萤火", "winter": "冬日晴雪", "pajamas": "居家睡衣",
+    "holiday": "双旦星愿", "spring": "锦绣新春", "maid": "茶会女仆", "jk": "春日手信",
+    "afterflare": "流萤末光",
+}
+PERSISTENT_MOODS = frozenset({"idle", "thinking", "sunglasses"})
 ACTION_RESET_MS = {
     "ignite": 3200,
     "smile": 11000,
@@ -827,6 +832,21 @@ class FireflyLiveWatchBar(_ThemedDesktopWidget):
                   max(geo.top(), min(y, geo.bottom() - self.height() + 1)))
 
 
+class _OutfitMenu(_DesktopMenuCanvas):
+    """Use the desktop card's palette and painting for the second level."""
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key.Key_Escape, Qt.Key.Key_Left):
+            self.close()
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.focusNextPrevChild(key == Qt.Key.Key_Down)
+        elif key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and isinstance(self.focusWidget(), QPushButton):
+            self.focusWidget().click()
+        else:
+            super().keyPressEvent(event)
+
+
 class FireflyDesktopMenu(_ThemedDesktopWidget):
     """Floating themed quick-action card for the Live2D desktop companion."""
 
@@ -840,6 +860,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.firefly_theme = self._resolve_firefly_theme(firefly_theme)
         self.mood_buttons: dict[str, QPushButton] = {}
         self.mirror_buttons: dict[str, QPushButton] = {}
+        self.skin_buttons: dict[str, QPushButton] = {}
         self._active_mood = getattr(owner, "current_mood", "idle")
         self.sync_timer = QTimer(self)
         self.sync_timer.setInterval(350)
@@ -888,7 +909,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.card = card
         layout = QVBoxLayout(card)
         layout.setContentsMargins(12, 12, 12, 10)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         header = QHBoxLayout()
         header.setContentsMargins(1, 0, 1, 0)
@@ -975,6 +996,43 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             section_layout.addWidget(section)
             section_layout.addWidget(self._chip_tray(card, items, columns))
             layout.addLayout(section_layout)
+
+        skin_row = QHBoxLayout()
+        skin_title = QLabel("服装", card)
+        skin_title.setObjectName("menuControlLabel")
+        skin_row.addWidget(skin_title)
+        skin_row.addStretch(1)
+        self.skin_btn = QPushButton(card)
+        self.skin_btn.setObjectName("menuSkinBtn")
+        self.skin_btn.setFixedSize(116, 26)
+        self.skin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.skin_btn.clicked.connect(self._show_skin_menu)
+        self.skin_arrow = QLabel(self.skin_btn)
+        self.skin_arrow.setObjectName("menuSkinArrow")
+        self.skin_arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.skin_arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        skin_row.addWidget(self.skin_btn)
+        layout.addLayout(skin_row)
+
+        self.skin_menu = _OutfitMenu(self, theme=self.theme_name, accent=t["accent"], firefly_theme=self.firefly_theme)
+        # Match the parent's non-activating tool mode when a game has focus.
+        self.skin_menu.setWindowFlags(self.windowFlags())
+        if self._dismiss_timer is not None:
+            self.skin_menu.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.skin_menu.setObjectName("outfitMenu")
+        self.skin_menu.setFixedWidth(132)
+        skin_rows = QVBoxLayout(self.skin_menu)
+        skin_rows.setContentsMargins(8, 8, 8, 8)
+        skin_rows.setSpacing(2)
+        for key, label in SKIN_LABELS.items():
+            button = QPushButton(label, self.skin_menu)
+            button.setObjectName("menuChip")
+            button.setFixedHeight(28)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _checked=False, skin=key: self._choose_skin(skin))
+            self.skin_buttons[key] = button
+            skin_rows.addWidget(button)
+        self.sync_skin()
 
         scale_row = QHBoxLayout()
         scale_row.setContentsMargins(0, 0, 0, 0)
@@ -1208,7 +1266,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
     @staticmethod
     def _stylesheet(t: dict) -> str:
         return f"""
-            #desktopMenuCanvas {{
+            #desktopMenuCanvas, #outfitMenu {{
                 font-family: "Microsoft YaHei UI", "Segoe UI Variable Text", "Segoe UI", sans-serif;
             }}
             #menuTitle {{ color: {t["ink"]}; font-size: 13px; font-weight: 600; }}
@@ -1222,7 +1280,11 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             #menuChip:hover:enabled, #menuSmallBtn:hover, #menuFooterBtn:hover {{ background: {t["hover"]}; color: {t["ink"]}; }}
             #menuChip:disabled {{ color: {t["muted"]}; }}
             #menuChip[active="true"] {{ background: {t["active_bg"]}; border-color: {t["active_border"]}; color: {t["accent"]}; font-weight: 600; }}
-            #menuStepper {{ background: {t["surface"]}; border: 1px solid {t["divider"]}; border-radius: 8px; }}
+            #menuStepper, #menuSkinBtn {{ background: {t["surface"]}; border: 1px solid {t["divider"]}; border-radius: 8px; }}
+            #menuSkinBtn {{ color: {t["ink_secondary"]}; font-size: 11.5px; font-weight: 500; }}
+            #menuSkinBtn:hover, #menuSkinBtn:pressed {{ background: {t["hover"]}; border-color: {t["active_border"]}; }}
+            #menuSkinArrow {{ color: {t["accent"]}; font-size: 17px; font-weight: 600; background: transparent; }}
+            #outfitMenu > #menuChip:focus {{ border-color: {t["active_border"]}; }}
             #menuStepperBtn {{ background: transparent; color: {t["ink_secondary"]}; border: none; border-radius: 6px; font-size: 14px; font-weight: 600; }}
             #menuStepperBtn:hover {{ background: {t["hover"]}; color: {t["ink"]}; }}
             #menuThemeBtn {{ background: transparent; color: {t["ink_secondary"]}; border: 1px solid transparent; border-radius: 6px; padding: 0 4px; font-size: 11px; font-weight: 500; }}
@@ -1326,6 +1388,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             firefly_theme=self.firefly_theme,
         )
         self.card.set_theme(self.theme_name, t["accent"], self.firefly_theme)
+        self.skin_menu.set_theme(self.theme_name, t["accent"], self.firefly_theme)
         self.shadow.setColor(t["shadow"])
         self.avatar.setPixmap(_rounded_avatar_pixmap(22, t["ring"], self.firefly_theme))
         self.dark_theme_btn.setProperty("active", self.theme_name == "dark")
@@ -1355,6 +1418,51 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         for key, btn in self.mirror_buttons.items():
             btn.setProperty("active", key == target)
             self._refresh_style(btn)
+
+    def sync_skin(self):
+        current = getattr(self.owner, "skin", "classic")
+        self.skin_btn.setText(SKIN_LABELS.get(current, SKIN_LABELS["classic"]))
+        self.skin_btn.setAccessibleName(f"服装，当前为{self.skin_btn.text()}")
+        available = getattr(self.owner, "state", {}).get("availableSkins", ["classic"])
+        for key, button in self.skin_buttons.items():
+            button.setProperty("active", key == current)
+            button.setEnabled(self.owner.ready and key in available)
+            button.setToolTip("" if key in available else f"{SKIN_LABELS[key]}资源未就绪")
+            self._refresh_style(button)
+
+    def _position_skin_menu(self):
+        menu = self.skin_menu
+        menu.adjustSize()
+        anchor = self.skin_btn.mapToGlobal(self.skin_btn.rect().center())
+        screen = (QApplication.screenAt(anchor) or self.screen()).availableGeometry()
+        origin = self.card.mapToGlobal(QPoint(0, 0))
+        left = origin.x() - menu.width() - 5
+        right = origin.x() + self.card.width() + 5
+        # Open away from the model where space permits.
+        open_left = left >= screen.left() and (
+            right + menu.width() > screen.right() + 1 or anchor.x() < self.owner.frameGeometry().center().x()
+        )
+        x = left if open_left else right
+        self.skin_arrow.setText("‹" if open_left else "›")
+        self.skin_arrow.setGeometry(4 if open_left else 94, 0, 18, 25)
+        current = self.skin_buttons.get(getattr(self.owner, "skin", "classic"), self.skin_buttons["classic"])
+        y = anchor.y() - current.geometry().center().y()
+        menu.move(max(screen.left(), min(x, screen.right() - menu.width() + 1)),
+                  max(screen.top(), min(y, screen.bottom() - menu.height() + 1)))
+        return current
+
+    def _show_skin_menu(self):
+        if self.skin_menu.isVisible():
+            self.skin_menu.close()
+            return
+        self.sync_skin()
+        current = self._position_skin_menu()
+        self.skin_menu.show()
+        current.setFocus()
+
+    def _choose_skin(self, skin):
+        self.skin_menu.close()
+        self.owner.set_skin(skin)
 
     def _set_mirror_mode(self, mode: str):
         if hasattr(self.owner, "set_mirror_mode"):
@@ -1475,10 +1583,18 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         newly_pressed = keys - self._held_keys
         self._held_keys = keys
         if newly_pressed and QApplication.activePopupWidget() is None:
+            if self.skin_menu.isVisible():
+                if 0x1B in newly_pressed:
+                    self.skin_menu.close()
+                    return
+                if self.skin_menu.frameGeometry().contains(QCursor.pos()) or self.skin_btn.underMouse():
+                    return
+                self.skin_menu.close()
             if 0x1B in newly_pressed or not self.frameGeometry().contains(QCursor.pos()):
                 self.close()
 
     def showEvent(self, event):
+        self._position_skin_menu()
         if self._dismiss_timer is not None:
             self._held_keys = self._dismiss_keys()  # Ignore the opening right-click.
             self._dismiss_timer.start()
@@ -1488,6 +1604,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
     def hideEvent(self, event):
         if self._dismiss_timer is not None:
             self._dismiss_timer.stop()
+        self.skin_menu.close()
         self.sync_timer.stop()
         super().hideEvent(event)
 
@@ -2383,6 +2500,8 @@ class Live2DWindow(QWidget):
         self.companion_bubble_duration_ms = 11000
         self.restart_requested = False
         self.settings = QSettings(str(data_root / "desktop.ini"), QSettings.Format.IniFormat)
+        saved_skin = "classic" if check else self.settings.value("skin", "classic")
+        self.skin = saved_skin if saved_skin in SKIN_LABELS else "classic"
         self.always_on_top = True if check else self.settings.value("always_on_top", True, type=bool)
         saved_mirror_mode = str(self.settings.value("mirror_mode", "auto") or "auto").strip()
         self.mirror_mode = "normal" if check else (
@@ -2828,6 +2947,14 @@ class Live2DWindow(QWidget):
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
+            if self.skin != "classic":
+                if self.skin in self.state.get("availableSkins", []):
+                    self.command("setSkin", self.skin)
+                else:
+                    logger.warning("%s未能加载，当前使用%s", SKIN_LABELS[self.skin], SKIN_LABELS["classic"])
+                    self.skin = "classic"
+            if self.desktop_menu is not None:
+                self.desktop_menu.sync_skin()
             sync_follow = getattr(self, "_sync_global_focus_timer", None)
             if sync_follow is not None:
                 sync_follow()
@@ -3370,6 +3497,19 @@ class Live2DWindow(QWidget):
         if changed:
             self._schedule_bubble_reposition(immediate=True)
         return self.mirrored
+
+    def set_skin(self, skin: str):
+        if not self.ready or skin not in SKIN_LABELS:
+            return
+        if skin not in self.state.get("availableSkins", ["classic"]):
+            return
+        self.command("setSkin", skin)
+        self.skin = skin
+        if self.desktop_menu is not None:
+            self.desktop_menu.sync_skin()
+        if not self.check:
+            self.settings.setValue("skin", skin)
+            self.settings.sync()
 
     def set_mirror_mode(self, mode: str) -> str:
         target = str(mode or "auto").strip()

@@ -62,6 +62,13 @@ app.whenReady().then(() => {
                        backgroundThrottling:!automated }
     })
     const web = win.webContents
+    // Douyin serves the chat shell indefinitely to embedded Electron user agents.
+    // Present the bundled Chromium as a regular Chrome browser instead of exposing
+    // the Electron token in navigator.userAgent.
+    web.setUserAgent(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
+      '(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+    )
     if (automated) web.setAudioMuted(true)
     pages.set(tab, {win, mounted:false, automated})
     const history = web.navigationHistory

@@ -440,7 +440,8 @@ class SettingsWorker(QThread):
         try:
             if self.isInterruptionRequested() or self.search_cancelled.is_set():
                 raise asyncio.CancelledError
-            self.result = await asyncio.wait_for(self.execute(), self.deadlines[self.operation])
+            is_draw = self.operation == "test" and self.values.get("FIREFLY_TEST_MODE") == "image"
+            self.result = await asyncio.wait_for(self.execute(), 160 if is_draw else self.deadlines[self.operation])
         except asyncio.CancelledError:
             self.result = {"ok": False, "cancelled": True, "message": "已取消请求，可以继续操作。"}
         except Exception as error:
@@ -512,7 +513,7 @@ class SettingsWorker(QThread):
                 "A minimal glowing mint star icon on a dark background",
                 settings=self.values,
                 size="1024x1024",
-                timeout=35,
+                timeout=150,
                 retries=0,
             )
             return {"ok": True, "message": f"生图连接成功，已收到模型返回图像：{self.values['FIREFLY_MODEL']}。"}
@@ -630,8 +631,16 @@ class SettingsWorker(QThread):
             if context is not None and not 1 <= context <= MAX_CONTEXT_WINDOW:
                 context = None
             model_id = get("id")
+            architecture = get("architecture")
+            outputs = get("output_modalities")
+            if not outputs and isinstance(architecture, dict):
+                outputs = architecture.get("output_modalities")
+            if isinstance(outputs, list):
+                outputs = [item.get("type") if isinstance(item, dict) else item for item in outputs]
             return ApiProfiles.normalize_model({
                 "id": model_id,
+                "output_modalities": outputs,
+                "image_source": get("image_source"),
                 "context_window": context,
                 "context_source": "api" if context else "unknown",
                 "supports_vision": supports_vision,

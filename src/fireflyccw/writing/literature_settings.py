@@ -10,7 +10,7 @@ from pathlib import Path
 from fireflyccw.api_profiles import DATA_ROOT, data_paths
 
 LITERATURE_SETTINGS_PATH = DATA_ROOT / "literature-settings.json"
-SOURCES = {"auto", "openalex", "semantic_scholar", "arxiv"}
+SOURCES = {"auto", "combined", "openalex", "semantic_scholar", "arxiv"}
 DEFAULTS = {
     "version": 1,
     "enabled": True,

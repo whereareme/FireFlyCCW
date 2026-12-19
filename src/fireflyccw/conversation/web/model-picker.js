@@ -30,8 +30,18 @@ function renderPicker() {
     typeof model === "string" ? {id: model} : model,
   ]));
   if (picker.selected && !records.size) records.set(picker.selected, {id: picker.selected});
-  const ids = [...records.keys()];
-  const matches = ids.filter(id => id.toLowerCase().includes(query.toLowerCase()));
+  const isImage = picker.mode === "image";
+  const ids = [...records.keys()].filter(id => {
+    const outputs = records.get(id)?.output_modalities;
+    if (!outputs?.length || !picker.mode) return true;
+    return outputs.includes(isImage ? "image" : "text");
+  });
+  function imageSource(id) {
+    if (records.get(id)?.image_source) return records.get(id).image_source;
+    return records.get(id)?.output_modalities?.includes("image") ? "生图" : "";
+  }
+  if (isImage) ids.sort((a,b) => Number(Boolean(imageSource(b))) - Number(Boolean(imageSource(a))));
+  const matches = ids.filter(id => `${id} ${isImage ? imageSource(id) : ""}`.toLowerCase().includes(query.toLowerCase()));
   for (const id of matches) {
     const button = document.createElement("button");
     button.type = "button";
@@ -43,10 +53,11 @@ function renderPicker() {
     label.textContent = id;
     button.append(label);
     const context = records.get(id)?.context_window;
-    if (context) {
+    const source = isImage && imageSource(id);
+    if (source || context) {
       const meta = document.createElement("small");
       meta.className = "picker-context";
-      meta.textContent = formatContext(context);
+      meta.textContent = source || formatContext(context);
       button.append(meta);
     }
     if (id === picker.selected) {
@@ -61,13 +72,13 @@ function renderPicker() {
     button.onclick = () => choosePickerModel(id);
     list.append(button);
   }
-  pickerElement("picker-count").textContent = `${picker.models.length} 个缓存模型`;
+  pickerElement("picker-count").textContent = `${ids.length} 个${isImage ? "候选生图" : "缓存"}模型`;
   pickerElement("picker-status").textContent = picker.loading ? "正在请求，支持取消或关闭…" : picker.error || (
     picker.selected && !records.has(picker.selected) ? `当前所选模型「${picker.selected}」不在模型列表中，请刷新列表并切换可用模型。` :
     !matches.length ? "没有匹配模型，可刷新列表或输入模型 ID。" : !picker.models.length ? "还没有缓存列表，可使用当前模型或主动刷新。" : ""
   );
   pickerElement("picker-profile").disabled = picker.loading;
-  pickerElement("picker-custom").hidden = !query || ids.includes(query);
+  pickerElement("picker-custom").hidden = !query || records.has(query);
   pickerElement("picker-custom").textContent = `使用模型 ID：${query}`;
   pickerElement("picker-custom").disabled = picker.loading;
   pickerElement("picker-refresh").textContent = picker.loading ? "取消请求" : "刷新列表";

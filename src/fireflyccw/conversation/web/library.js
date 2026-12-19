@@ -16,6 +16,11 @@ window.FireflyLibrary = (() => {
     zotero_local: "Zotero 本地文库", zotero_local_api: "Zotero 7 本地 API", zotero_web: "Zotero Web API",
     endnote_local: "EndNote 文库", endnote_xml: "EndNote XML",
   };
+  const itemTypeLabels = {
+    journalArticle: "期刊论文", manuscript: "审稿中", preprint: "预印本",
+    conferencePaper: "会议论文", thesis: "学位论文", book: "图书",
+    bookSection: "图书章节", report: "报告", webpage: "网页",
+  };
   const paths = {
     all: "M4 4v16m5-16v16m5-16 5 16M3 8h7",
     unread: "M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9Z",
@@ -28,9 +33,11 @@ window.FireflyLibrary = (() => {
     file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4",
     clip: "m20 11-8 8a6 6 0 0 1-9-8l8-8a4 4 0 0 1 6 6l-8 8a2 2 0 0 1-3-3l8-8",
     open: "M13 4h7v7m0-7-10 10m0-9H4v15h15v-6",
+    save: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
     copy: "M9 9h12v12H9zM5 15H3V3h12v2",
     plus: "M5 12h14M12 5v14",
     zoom: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6M7 10h6m-3-3v6",
+    book: "M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 22V5.5Zm16 0A2.5 2.5 0 0 0 17.5 3H12v17h5.5a2.5 2.5 0 0 1 2.5 2V5.5Z",
   };
   const pageSize = 200, unfolded = new Set(), collapsed = new Set(), drafts = new Map();
   let library, project, available = false, open = false, wide = false;
@@ -141,9 +148,9 @@ window.FireflyLibrary = (() => {
     catch { return; }
     pdfRequests.get(result?.request_id)?.(result);
   }
-  async function requestPdfPage(id, number, includeImage) {
+  async function requestPdfPage(id, number, includeImage, purpose = "pdf") {
     if (!asyncPdfPages) return call("getPdfPage", id, number, includeImage);
-    const key = `pdf-${Date.now()}-${++pdfRequestId}`;
+    const key = `${purpose}-${Date.now()}-${++pdfRequestId}`;
     // Register before invoking the slot: even a queued result can beat its acknowledgement.
     const ready = new Promise(resolve => pdfRequests.set(key, resolve));
     try {
@@ -249,6 +256,9 @@ window.FireflyLibrary = (() => {
       badge.textContent = badge.hidden ? "" : String(data.counts.all);
       badge.title = `我的文库 · ${data.counts.all} 篇`;
       if (!open) return;
+      if (data.translation_save_failures) {
+        notice(`有 ${data.translation_save_failures} 份译文附件未写入，已保留翻译进度。请检查文件占用和目录权限后刷新。`, true);
+      }
       if (offset) {
         const known = new Set(snapshot.items.map(item => item.id));
         if (!data.items.length || data.items.some(item => known.has(item.id))) return refresh();
@@ -258,9 +268,15 @@ window.FireflyLibrary = (() => {
       snapshot = data;
       const visible = new Map(data.items.map(item => [item.id, item]));
       for (const tab of readerTabs.values()) {
-        if (tab.item) tab.item = visible.get(tab.item.id) || tab.item;
+        const item = visible.get(tab.item?.id);
+        if (!item) continue;
+        tab.item = item;
+        if (tab.info) tab.info.siblings = item.attachments;
       }
-      if (reader) renderReadControl($("library-pdf-read-toggle"), reader.item);
+      if (reader) {
+        renderReadControl($("library-pdf-read-toggle"), reader.item);
+        drawAttachments();
+      }
       for (const id of checkedPapers) if (!visible.has(id) || visible.get(id).trashed) checkedPapers.delete(id);
       if ((filter.source_id && !data.sources.some(s => s.id === filter.source_id)) ||
           (filter.collection_id && !data.collections.some(c => c.id === filter.collection_id))) {
@@ -302,6 +318,10 @@ window.FireflyLibrary = (() => {
     panel.classList.toggle("lib-columns", wide);
     showInspector(wide);
   }
+  async function autoEnrichIncomplete() {
+    if (typeof library?.enrichIncompleteItems !== "function") return;
+    try { await call("enrichIncompleteItems"); } catch {}
+  }
   function setLibraryOpen(next) {
     if (open === Boolean(next && available)) return;
     open = Boolean(next && available);
@@ -320,6 +340,7 @@ window.FireflyLibrary = (() => {
       loadMetricsStatus();
       refresh();
       checkStaleSources({quiet: true});
+      autoEnrichIncomplete();
       restoreTabs({autoOpen: true});
     } else {
       for (const dialog of [addDialog, connectDialog, aiDialog, metricsDialog, endnoteDialog, collectionDialog]) {
@@ -734,17 +755,104 @@ window.FireflyLibrary = (() => {
   function pills(item) {
     const group = el("div", "", "lib-pills");
     for (const [kind, text] of Object.entries(metrics(item))) {
-      const pill = kind === "cas" && text.startsWith("新锐") ? "xr" : kind;
-      if (text) group.append(el("span", text, `lib-pill-${pill}`));
+      if (!text) continue;
+      const isXr = kind === "cas" && text.startsWith("新锐");
+      const pill = isXr ? "xr" : kind;
+      let tier = "";
+      if (kind === "if") {
+        const num = parseFloat(text.replace(/^IF\s*/i, ""));
+        if (Number.isFinite(num) && num >= 10) tier = " is-high";
+      } else if (kind === "jcr" && /\bQ1\b/i.test(text)) {
+        tier = " is-top";
+      } else if (kind === "cas" && !isXr && (text.includes("1区") || /\bTop\b/i.test(text))) {
+        tier = " is-top";
+      }
+      group.append(el("span", text, `lib-pill-${pill}${tier}`));
     }
     return group;
+  }
+  function statusBadge(item) {
+    if (item.item_type === "manuscript") {
+      const badge = el("span", "审稿中", "lib-status-badge is-manuscript");
+      badge.title = item.extra || "审稿中稿件（Manuscript Draft）";
+      return badge;
+    }
+    if (item.item_type === "preprint") {
+      const badge = el("span", "预印本", "lib-status-badge is-preprint");
+      badge.title = item.extra || "预印本（Preprint）";
+      return badge;
+    }
+    return null;
+  }
+  function primaryReadable(item) {
+    const files = item.attachments || [];
+    const preferred = item.primary_attachment_id && files.find(f => f.id === item.primary_attachment_id && isReadable(f) && f.link_mode !== "external_url");
+    return preferred || files.find(f => isReadable(f) && f.link_mode !== "external_url") || null;
+  }
+  function translationSignal(item) {
+    const files = item.attachments || [];
+    const tr = files.find(f => f.translation_of);
+    if (!tr) return null;
+    const match = String(tr.title || "").match(/已译\s*(\d+)(?:\/(\d+))?\s*页/);
+    const done = match ? Number(match[1]) : 0;
+    const total = match && match[2] ? Number(match[2]) : 0;
+    const label = total && done >= total ? `已全译 ${total}页` : total ? `已译 ${done}/${total}页` : done ? `已译 ${done}页` : "有译文";
+    const original = files.find(f => f.id === tr.translation_of) || primaryReadable(item);
+    return {label, complete: Boolean(total && done >= total), title: tr.title || label, original};
+  }
+  function manuscriptNumber(item) {
+    const m = String(item.extra || "").match(/Manuscript\s+(?:Number|ID)\s*[:：]\s*([A-Za-z0-9_./-]+)/i);
+    return m ? m[1] : "";
+  }
+  function rowSignals(item) {
+    const strip = el("div", "", "lib-row lib-wrap lib-signals");
+    const tr = translationSignal(item);
+    if (tr) {
+      const chip = button(tr.label, () => {
+        if (tr.original) openPdf(tr.original);
+        else select(item);
+      }, `lib-signal-chip is-translation${tr.complete ? " is-complete" : ""}`, "", `${tr.title}（点击打开阅读）`);
+      chip.addEventListener("click", event => event.stopPropagation());
+      strip.append(chip);
+    }
+    if (item.has_reading_card) {
+      const chip = button("精读笔记", () => {
+        select(item);
+        showTab(false, true);
+      }, "lib-signal-chip is-card", "", "查看精读笔记");
+      chip.addEventListener("click", event => event.stopPropagation());
+      strip.append(chip);
+    }
+    if (item.annotation_count > 0) {
+      const chip = el("span", `批注 ${item.annotation_count}`, "lib-signal-chip is-note");
+      chip.title = `包含 ${item.annotation_count} 条 PDF 批注高亮`;
+      strip.append(chip);
+    }
+    if (item.ai_summary) {
+      const chip = el("span", "AI 速览", "lib-signal-chip is-summary");
+      chip.title = "已生成 AI 核心速览";
+      strip.append(chip);
+    }
+    const msNo = item.item_type === "manuscript" ? manuscriptNumber(item) : "";
+    if (msNo) {
+      const chip = el("span", `稿号 ${msNo}`, "lib-signal-chip is-manuscript-id");
+      chip.title = item.extra || `稿号 ${msNo}`;
+      strip.append(chip);
+    }
+    return strip.childElementCount ? strip : null;
+  }
+  function authorLine(roleText, name, cls = "") {
+    const span = el("span", "", "lib-clip lib-author-line");
+    const role = el("b", roleText, `lib-author-role${cls ? " " + cls : ""}`);
+    span.append(role, " ", name);
+    return span;
   }
   function authors(item) {
     const box = el("td", "", "lib-authors");
     const first = item.first_author || item.authors?.[0], corresponding = item.corresponding_author;
     box.title = (item.authors || []).join("、");
-    if (first) box.append(clip(`${first === corresponding ? "一作 · 通讯 *" : "一作"} ${first}`));
-    if (corresponding && first !== corresponding) box.append(clip(`通讯 * ${corresponding}`));
+    if (first) box.append(authorLine(first === corresponding ? "一作 · 通讯 *" : "一作", first, first === corresponding ? "is-corr" : ""));
+    if (corresponding && first !== corresponding) box.append(authorLine("通讯 *", corresponding, "is-corr"));
     if (!first && !corresponding) box.textContent = "—";
     for (const child of box.children) child.title = box.title || child.textContent;
     return box;
@@ -762,9 +870,6 @@ window.FireflyLibrary = (() => {
     if (control.dataset.readToggle) {
       control.title = read ? "已读（点击标为未读）" : "未读（点击标记为已读）";
       control.closest(".lib-item").classList.toggle("is-read", read);
-      const badge = control.parentElement.querySelector(".lib-read-badge");
-      if (read && !badge) control.parentElement.append(el("span", "已读", "lib-read-badge"));
-      if (!read) badge?.remove();
     } else {
       control.textContent = read ? "已读 ✓" : control.id === "library-read-toggle" ? "标记为已读" : "标为已读";
       if (control.id === "library-read-toggle") control.title = read ? "点击标记为未读" : "点击标记为已读";
@@ -1077,9 +1182,38 @@ window.FireflyLibrary = (() => {
     if (skipped.length) report.append(el("div", "已跳过不可读或空文件：" + skipped.join("、")));
     report.append(button("收起", () => { report.hidden = true; }));
   }
+  async function resumeTranslation(original) {
+    await openPdf(original);
+    if (reader?.id !== original.id || !reader.panes.length) return;
+    if (reader.mode === "original") setMode("bilingual", false);
+    const done = new Set(reader.translated);
+    let first = 1;
+    while (done.has(first)) first++;
+    if (first > reader.info.page_count) return notice("所有页面均已有译文，可选择页面重翻。");
+    jumpTo(first);
+    if (pdfBatches.has(original.id) || reader.busy.size) return;
+    setRange(true, true);
+    rangeForm.dataset.resume = original.id;
+    rangeForm.elements.first.value = first;
+    rangeForm.elements.force.checked = false;
+  }
   function fileRow(file, detail, item) {
     const row = el("div", "", "lib-file");
     const name = file.title || file.filename || "附件";
+    if (file.link_mode !== "external_url") {
+      row.addEventListener("contextmenu", event => {
+        event.preventDefault();
+        window.fireflyContextMenu.open(event.clientX, event.clientY, [{
+          label: "另存为…", icon: icon("save"),
+          action: async () => {
+            try {
+              const result = await call("saveAttachmentAs", file.id);
+              if (!result.cancelled) notice(`附件已另存为：${result.path}`);
+            } catch (error) { notice(error.message, true); }
+          },
+        }]);
+      });
+    }
     const readable = isReadable(file);
     const openFile = () => openExternal(file);
     const link = button("", readable ? () => openPdf(file) : openFile, "lib-file-name", "", `打开 ${name}`);
@@ -1101,6 +1235,11 @@ window.FireflyLibrary = (() => {
     const action = (symbol, text, title, handler) => button(detail ? text : "", handler,
       symbol === "trash" ? "lib-danger" : "", symbol, title);
     if (readable) actions.append(button("内置阅读", () => openPdf(file), "lib-read"));
+    const original = file.translation_of && item.attachments.find(f => f.id === file.translation_of);
+    if (original && !item.trashed) {
+      actions.append(button("继续翻译", () => resumeTranslation(original), "lib-read", "",
+        "前往首个未译页，续译后更新此附件"));
+    }
     if (detail && localDocument && !item.trashed && (!primary || file.is_primary)) {
       actions.append(button(primary ? "恢复自动识别" : "设为主文档", async () => {
         await call("setPrimaryAttachment", item.id, primary ? "" : file.id);
@@ -1153,6 +1292,23 @@ window.FireflyLibrary = (() => {
     syncListFilters();
     refresh();
   }
+  function bindToolsMenu() {
+    const tools = $("library-tools");
+    const closeOutside = event => {
+      if (tools.open && !tools.contains(event.target)) tools.open = false;
+    };
+    document.addEventListener("click", closeOutside, true);
+    document.addEventListener("focusin", closeOutside);
+    tools.addEventListener("click", event => {
+      if (event.target.closest("button")) tools.open = false;
+    });
+    tools.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || !tools.open) return;
+      event.preventDefault();
+      tools.open = false;
+      tools.querySelector("summary").focus();
+    });
+  }
   function bindListFilters() {
     for (const key of ["filter", "columns"]) {
       const toggle = $("library-" + key + "-toggle");
@@ -1192,7 +1348,9 @@ window.FireflyLibrary = (() => {
   }
   function renderTable(offset = 0) {
     const {items, sources, collections} = snapshot;
-    const columns = visibleColumns();
+    const fields = visibleColumns();
+    const showTranslation = fields.includes("zh");
+    const columns = fields.filter(name => name !== "zh");
     for (const head of panel.querySelectorAll("th[data-column]")) head.hidden = !columns.includes(head.dataset.column);
     const label = collections.find(c => c.id === filter.collection_id)?.name ||
       sources.find(s => s.id === filter.source_id)?.name || views[filter.view];
@@ -1200,7 +1358,7 @@ window.FireflyLibrary = (() => {
     $("writing-library-count").textContent = `${label} · ${items.length < total ? items.length + " / " : ""}${total} 篇`;
     $("library-more").hidden = items.length >= total;
     $("library-more").textContent = `加载更多（剩余 ${total - items.length} 篇）`;
-    const filtered = filter.query || filter.attachment || filter.year_from || filter.year_to || filter.read_status || filter.quartile;
+    const filtered = filter.query || filter.attachment || filter.year_from || filter.year_to || filter.read_status || filter.quartile || filter.item_type;
     const empty = $("library-empty");
     empty.hidden = Boolean(items.length);
     empty.textContent = filtered ? "没有匹配的文献，请调整关键词或筛选条件。" :
@@ -1259,39 +1417,67 @@ window.FireflyLibrary = (() => {
       check.setAttribute("aria-label", `勾选 ${paper.title}`);
       title.append(titleRow);
       row.append(title);
-      if (item.trashed) titleRow.append(icon("file"), paper);
+      const titles = el("div", "", "lib-titles");
+      titles.append(paper);
+      if (item.trashed) titleRow.append(icon("file"), titles);
       else {
         const readToggle = button("", () => toggleRead(item), "lib-read-toggle");
         readToggle.dataset.readToggle = item.id;
         readToggle.addEventListener("click", event => event.stopPropagation());
-        titleRow.append(readToggle, paper);
+        titleRow.append(readToggle, titles);
         renderReadControl(readToggle, item);
       }
-      const zh = el("td", "", "lib-translation"), translated = el("div", "", "lib-row lib-zh");
-      if (item.title_zh) translated.append(paperTitle(item.title_zh));
-      else if (!item.trashed) translated.append(button("手动编辑", () => select(item, true)));
-      zh.append(translated);
+      if (showTranslation && (item.title_zh || !item.trashed)) {
+        const zh = el("div", "", "lib-row lib-translation"), translated = el("div", "", "lib-zh");
+        if (item.title_zh) {
+          const text = paperTitle(item.title_zh);
+          const source = {ai: "AI 翻译", manual: "手动翻译", external: "导入"}[item.title_zh_source];
+          if (source) text.title += `（${source}）`;
+          translated.append(text);
+        } else translated.append(button("手动编辑", () => select(item, true)));
+        zh.append(translated);
+        if (!item.trashed) {
+          const ai = button(item.title_zh ? "AI 重翻" : "AI 翻译", () => translateItem(item, false),
+            item.title_zh ? "lib-on-hover" : "");
+          ai.dataset.translateId = item.id;
+          ai.disabled = translating.has(item.id);
+          ai.setAttribute("aria-busy", String(ai.disabled));
+          zh.append(ai);
+        }
+        titles.append(zh);
+      }
       if (!item.trashed) {
-        const actions = el("div", "", "lib-row lib-zh-actions");
-        const source = {ai: "AI", manual: "手动", external: "导入"}[item.title_zh_source];
-        if (item.title_zh && source) actions.append(el("span", source, "lib-type"));
-        const ai = button(item.title_zh ? "AI 重翻" : "AI 翻译", () => translateItem(item, false));
-        ai.dataset.translateId = item.id;
-        ai.disabled = translating.has(item.id);
-        ai.setAttribute("aria-busy", String(ai.disabled));
-        actions.append(ai);
-        zh.append(actions);
+        const signals = rowSignals(item);
+        if (signals) titles.append(signals);
       }
       const journal = el("td", "", "lib-journal");
       const labels = pills(item);
       if (columns.includes("if")) labels.querySelector(".lib-pill-if")?.remove();
-      journal.append(clip([item.journal, !columns.includes("year") && item.year].filter(Boolean).join(" · ") || "—"), labels);
+      labels.title = [...labels.children].map(label => label.textContent).join(" · ");
+      const publication = el("div", "", "lib-row lib-publication");
+      const badge = statusBadge(item);
+      if (badge) publication.append(badge);
+      if (item.journal) publication.append(clip(item.journal));
+      if (item.year && !columns.includes("year")) {
+        const yearNode = el("span", (item.journal ? "· " : "") + item.year, "lib-year-chip");
+        publication.append(yearNode);
+      }
+      if (!publication.childElementCount) publication.textContent = "—";
+      journal.append(publication, labels);
       const actions = el("td"), tools = el("div", "", "lib-row lib-tools");
+      const readable = !item.trashed ? primaryReadable(item) : null;
+      if (readable) {
+        const readBtn = button("阅读", () => openPdf(readable), "lib-quick-read", "book", `打开阅读：${readable.filename || readable.title || "主文档"}`);
+        readBtn.addEventListener("click", event => event.stopPropagation());
+        tools.append(readBtn);
+      }
       if (files.length) tools.append(button(String(files.length), toggle, "", "clip", `附件 ${files.length} 个`));
-      if (!item.trashed) tools.append(button("", () => attach(item), "", "plus", "+ 附件"));
-      tools.append(disposition(item, true));
+      if (!item.trashed) tools.append(button("", () => attach(item), files.length ? "lib-on-hover" : "", "plus", "+ 附件"));
+      const controls = disposition(item, true);
+      if (!item.trashed) controls.classList.add("lib-on-hover");
+      tools.append(controls);
       actions.append(tools);
-      const cells = {zh, authors: authors(item), journal, year: el("td", item.year || "—"),
+      const cells = {authors: authors(item), journal, year: el("td", item.year || "—"),
         if: el("td", metrics(item).if || "—"), tools: actions};
       for (const name of columns) row.append(cells[name]);
       rows.append(row);
@@ -1359,7 +1545,10 @@ window.FireflyLibrary = (() => {
     }
     if (editor.dataset.id !== item.id) $("library-details-pane").scrollTop = 0;
     editor.dataset.id = item.id;
-    info.append(appendScientificText(el("strong"), item.title), pills(item));
+    const infoPills = pills(item);
+    const infoStatus = statusBadge(item);
+    if (infoStatus) infoPills.prepend(infoStatus);
+    info.append(appendScientificText(el("strong"), item.title), infoPills);
     if (item.title_zh) info.append(paperTitle(item.title_zh, "lib-info-zh"));
     const files = item.attachments?.filter(isReadable) || [];
     const summary = $("library-summary"), file = files[0];
@@ -1377,8 +1566,9 @@ window.FireflyLibrary = (() => {
     pushEndnote.hidden = !canPushItemToEndnote(item);
     pushEndnote.disabled = pushEndnote.hidden;
     itemBusy(item.id);
-    const metadata = [item.source_name || "我的文库", item.item_type, item.volume && `卷 ${item.volume}`,
-      item.issue && `期 ${item.issue}`, item.pages, item.issn && `ISSN ${item.issn}`, ...(item.tags || [])];
+    const metadata = [item.source_name || "我的文库", itemTypeLabels[item.item_type] || item.item_type,
+      item.volume && `卷 ${item.volume}`, item.issue && `期 ${item.issue}`, item.pages,
+      item.issn && `ISSN ${item.issn}`, ...(item.tags || [])];
     info.append(el("p", metadata.filter(Boolean).join(" · ")));
     $("library-metadata").hidden = Boolean(item.trashed);
     for (const source of new Set(Object.values(item.metadata_sources || {}))) {
@@ -1431,8 +1621,9 @@ window.FireflyLibrary = (() => {
     notice("已保存修改。");
     refresh();
   }
-  const metadataLabels = {abstract: "摘要", doi: "DOI", tags: "标签", journal: "期刊", year: "年份",
-    authors: "作者", volume: "卷", issue: "期", pages: "页码", issn: "ISSN", url: "网址"};
+  const metadataLabels = {title: "标题", item_type: "文献类型", abstract: "摘要", doi: "DOI", tags: "标签",
+    journal: "期刊", year: "年份", authors: "作者", corresponding_author: "通讯作者", volume: "卷",
+    issue: "期", pages: "页码", issn: "ISSN", url: "网址", extra: "稿件信息"};
   const metadataDialog = $("library-metadata-dialog"), metadataStatus = $("library-metadata-status");
   let metadataIds = [], metadataTask = "";
   function openMetadata(ids) {
@@ -2128,6 +2319,9 @@ window.FireflyLibrary = (() => {
       if (tab === reader) row.scrollIntoView({inline: "nearest", block: "nearest"});
     }
     setAttachments(false);
+    drawAttachments();
+  }
+  function drawAttachments() {
     attachmentsMenu.replaceChildren();
     attachmentsBtn.disabled = !reader?.info;
     if (!reader?.info) return;
@@ -2138,7 +2332,7 @@ window.FireflyLibrary = (() => {
     badge.textContent = files.length;
     for (const file of files) {
       const readable = isReadable(file);
-      const name = file.filename || file.title || "附件";
+      const name = file.translation_of ? file.title : file.filename || file.title || "附件";
       const entry = button("", () => {
         setAttachments(false);
         return readable ? openPdf(file) : openExternal(file);
@@ -2212,7 +2406,10 @@ window.FireflyLibrary = (() => {
     session.engine = "image";
     session.references = null;
     session.destinations?.clear();
-    if (oldDoc) oldDoc.destroy().catch(() => {});
+    const worker = session.pdfWorker;
+    session.pdfWorker = null;
+    if (oldDoc) oldDoc.destroy().catch(() => {}).finally(() => worker?.release());
+    else worker?.release();
   }
   async function openVectorDocument(session) {
     if (session.pdfDoc || typeof library?.getPdfBinary !== "function" || session.info.size_bytes > 50 * 1024 * 1024) return;
@@ -2232,7 +2429,9 @@ window.FireflyLibrary = (() => {
         bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; ++i) bytes[i] = binary.charCodeAt(i);
       }
-      session.documentTask = pdfjs.getDocument({data: bytes, isEvalSupported: false, useSystemFonts: true, verbosity: 0});
+      session.pdfWorker = pdfjs.acquireWorker?.();
+      session.documentTask = pdfjs.getDocument({data: bytes, worker: session.pdfWorker?.worker,
+        isEvalSupported: false, useSystemFonts: true, verbosity: 0});
       const doc = await Promise.race([session.documentTask.promise, deadline]);
       if (!doc || !active() || doc.numPages !== session.info.page_count) return;
       session.documentTask = null;
@@ -2244,7 +2443,7 @@ window.FireflyLibrary = (() => {
       // Older bridges, unsupported documents and timeouts use the existing per-page renderer.
     } finally {
       clearTimeout(timer);
-      if (active() && session.documentTask) destroyDocument(session);
+      if (active() && !session.pdfDoc && (session.documentTask || session.pdfWorker)) destroyDocument(session);
     }
   }
 
@@ -2278,6 +2477,8 @@ window.FireflyLibrary = (() => {
     clearTimeout(reader.zoomTimer);
     clearTimeout(reader.scrollIdleTimer);
     reader.scrolling = false;
+    reader.scrollDirection = 0;
+    reader.lastScrollTop = null;
     reader.zoomTimer = 0;
     for (const pane of reader.panes) {
       if (reader.engine === "pdfjs") {
@@ -2295,6 +2496,7 @@ window.FireflyLibrary = (() => {
   function closePdf(switching = false) {
     if (!reader) return;
     if (figureDialog.open) figureDialog.close();
+    if (reader.metadataPending) library.cancelPdfLayout?.(reader.id);
     const {id, number, mode, zoom, qaVisible, returnFocus} = reader;
     if (reader.panes.length) {
       reader.position = scrollPosition();
@@ -2707,7 +2909,15 @@ window.FireflyLibrary = (() => {
     // A mirrored scroll event must not cancel a smooth jump that is still moving the source.
     if (scrollTop === pane.syncedTop && scrollLeft === pane.syncedLeft) return;
     const session = reader;
-    if (!session.scrolling && session.engine === "pdfjs") queuePaper();
+    const previous = session.lastScrollTop ?? 0;
+    const direction = Math.sign(scrollTop - previous) || session.scrollDirection || 1;
+    const turning = direction !== session.scrollDirection;
+    session.lastScrollTop = scrollTop;
+    session.scrollDirection = direction;
+    if (!session.scrolling && session.engine === "pdfjs" && session.metadataPending) {
+      library.cancelPdfLayout?.(session.id);
+    }
+    if ((!session.scrolling || turning) && session.engine === "pdfjs") queuePaper();
     session.scrolling = true;
     clearTimeout(session.scrollIdleTimer);
     session.scrollIdleTimer = setTimeout(() => {
@@ -2847,10 +3057,13 @@ window.FireflyLibrary = (() => {
     if (!node.clientWidth || !session.fitWidth) return;
     const first = pageAt(node.scrollTop), last = pageAt(node.scrollTop + node.clientHeight);
     const distance = n => Math.max(first - n, n - last, 0);
-    const radius = vectorRadius(session), preload = session.scrolling ? 0 : radius;
+    const radius = vectorRadius(session);
+    // Keep one raster ahead of motion, without building its text/translation layers.
+    const before = session.scrolling ? Number(session.scrollDirection < 0) : radius;
+    const after = session.scrolling ? Number(session.scrollDirection > 0) : radius;
     const theme = pdfView.dataset.paperTheme || "white";
     const wanted = [];
-    for (let n = Math.max(first - preload, 1); n <= Math.min(last + preload, info.page_count); n++) wanted.push(n);
+    for (let n = Math.max(first - before, 1); n <= Math.min(last + after, info.page_count); n++) wanted.push(n);
     wanted.sort((a, b) => distance(a) - distance(b) || Math.abs(a - number) - Math.abs(b - number));
     for (const n of mounted) {
       const gap = distance(n);
@@ -2876,9 +3089,9 @@ window.FireflyLibrary = (() => {
       if (primary.paint && primary.paint.theme !== theme) stopVector(primary);
       const visible = !distance(n);
       const raster = stages.some(stage => needsRaster(stage, width, theme));
-      // Overlap the worker with the raster. A legacy slot must wait for a visible, finished frame.
-      const canLoad = asyncPdfPages ? !session.metadataPending || (visible && !session.scrolling) :
-        visible && !session.scrolling && !raster;
+      // Layout extraction and overlay construction compete with the next frame.
+      const canLoad = !session.scrolling && (visible || session.mode !== "original") &&
+        (asyncPdfPages ? !session.metadataPending || visible : visible && !raster);
       if (canLoad && page.waitingMetadata && !page.metadataRequested) {
         page.metadataRequested = true;
         loadMetadata(session, n, page);
@@ -2927,11 +3140,11 @@ window.FireflyLibrary = (() => {
   async function loadMetadata(session, number, page) {
     session.metadataPending++;
     try {
-      const data = await requestPdfPage(session.id, number, false);
+      const data = await requestPdfPage(session.id, number, false, "layout");
       if (reader !== session || session.pages.get(number) !== page) return;
       const {node} = session.panes[0];
-      const radius = session.scrolling ? 0 : vectorRadius(session);
-      if (!data || number < pageAt(node.scrollTop) - radius ||
+      const radius = vectorRadius(session);
+      if (session.scrolling || !data || number < pageAt(node.scrollTop) - radius ||
           number > pageAt(node.scrollTop + node.clientHeight) + radius) {
         page.metadataRequested = false;
         return;
@@ -3956,6 +4169,11 @@ window.FireflyLibrary = (() => {
   }
   function setMode(mode, translate = true) {
     if (translate) for (const task of reader.busy.values()) task.reveal = false;
+    if (translate && mode !== "original" && reader.info) {
+      const session = reader;
+      call("saveTranslationAttachment", session.id, mode, session.info.page_count)
+        .catch(error => { if (reader === session) notice("译文附件保存失败。" + error.message, true); });
+    }
     if (mode === reader.mode || !reader.panes.length) return;
     const position = scrollPosition();
     hideCard();
@@ -4040,6 +4258,7 @@ window.FireflyLibrary = (() => {
     }
   }
   function setRange(visible, all = false) {
+    delete rangeForm.dataset.resume;
     rangeForm.hidden = !visible;
     $("library-pdf-batch").setAttribute("aria-expanded", String(visible));
     if (!visible) return;
@@ -4066,6 +4285,8 @@ window.FireflyLibrary = (() => {
     const end = last.valueAsNumber, overwrite = force.checked;
     if (start > end) throw new Error("结束页不能小于起始页。");
     if (pdfBatches.has(id)) return;
+    // Older saved pages can still be read in the attachment even if their layout hash changed.
+    const saved = new Set(!overwrite && rangeForm.dataset.resume === id ? reader.translated : []);
     const batch = {total: end - start + 1, done: 0, cached: 0, failed: 0, stopping: false};
     pdfBatches.set(id, batch);
     setRange(false);
@@ -4074,8 +4295,15 @@ window.FireflyLibrary = (() => {
     try {
       // The bridge prepares at most 30 pages per task. Continue from its acknowledged range.
       while (start <= end && !batch.stopping) {
+        if (saved.has(start)) {
+          batch.cached++;
+          batch.done++;
+          start++;
+          continue;
+        }
         const {done, cached, failed} = batch;
-        let through = Math.min(end, start + 29);
+        let through = start;
+        while (through < end && through < start + 29 && !saved.has(through + 1)) through++;
         const update = event => {
           if (event.end_page) through = event.end_page;
           batch.task = event.task_id;
@@ -5808,7 +6036,7 @@ window.FireflyLibrary = (() => {
       if (!event.ctrlKey) event.stopPropagation();
     }, {passive: true});
     pdfBody.addEventListener("mousemove", event => {
-      if (!reader || reader.drag || event.buttons || cropDrag) return;
+      if (!reader || reader.scrolling || reader.drag || event.buttons || cropDrag) return;
       // Resolve glossary hits synchronously, before queuing the heavier bilingual preview.
       if (reader.abbrPattern && !reader.pending && !reader.card && !previewHovered && attachmentsMenu.hidden &&
           !pdfBody.classList.contains("is-crop-mode") && !preview.classList.contains("is-pinned") &&
@@ -6285,6 +6513,7 @@ window.FireflyLibrary = (() => {
       $("library-scroll").scrollTop = 0;
       schedule(220);
     });
+    bindToolsMenu();
     bindListFilters();
     bind($("library-more"), () => refresh(true));
     $("library-detail-toggle").addEventListener("click", () => showInspector(inspector.hidden));

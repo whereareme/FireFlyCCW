@@ -41,18 +41,11 @@ window.FireflyNovel = (() => {
       });
     } catch (error) { done({ok: false, error: error.message || "小说操作失败。"}); }
   }
-  function start(mode, prompt = "") {
-    document.querySelector(`[data-novel-mode="${mode}"]`)?.click();
-    const input = $("input");
-    if (prompt) input.value = prompt;
-    input.dispatchEvent(new Event("input", {bubbles: true}));
-    input.focus();
-  }
   function empty(target, message) {
     const box = node("div", "", "novel-empty"), actions = node("div", "", "novel-card-actions");
     actions.append(
-      button("建立故事总纲", () => start("bible")),
-      button("推演第一章大纲", () => start("outline"))
+      button("建立故事总纲", () => window.insertWritingRequest("请根据已有创意拟一份故事总纲，写清主角的目标、阻碍和关键转折。")),
+      button("推演第一章大纲", () => window.insertWritingRequest("请根据现有设定推演第一章，从开场场景写到章末悬念，说明每场戏如何推动主角做出选择。"))
     );
     box.append(node("p", chat?.active_project ? message : "选择一个写作项目，让人物与伏笔随故事沉淀。"), actions);
     target.append(box);
@@ -108,7 +101,7 @@ window.FireflyNovel = (() => {
     boundary.append(node("strong", "知情边界"), node("p", item.knowledge_boundary || "尚待明确"));
     const actions = node("div", "", "novel-card-actions");
     actions.append(button("写TA戏份", () => {
-      if (epoch === generation) start("draft", `请撰写${item.name}的戏份（char_key: ${item.char_key}），遵循人物性格、口癖与当前状态，严格核对知情边界：${item.knowledge_boundary || "请先查询设定集"}。`);
+      if (epoch === generation) window.insertWritingRequest(`请写一段${item.name}的戏份（char_key: ${item.char_key}），保持人物语气和当前状态。人物知情范围为${item.knowledge_boundary || "设定集中的已有记录"}。`);
     }), deleteButton(epoch, "deleteCharacter", item.char_key, "删除人物"));
     card.append(boundary, actions);
     return card;
@@ -135,7 +128,7 @@ window.FireflyNovel = (() => {
       fields([["章节标识", item.chapter_key], ["POV", item.pov_character], ["目标冲突", item.goal_conflict], ["章末钩子", item.hook]]));
     const actions = node("div", "", "novel-card-actions");
     actions.append(button("按纲续写", () => {
-      if (epoch === generation) start("draft", `请按章节细纲续写《${item.title}》（chapter_key: ${item.chapter_key}），POV：${item.pov_character || "按设定"}，目标冲突：${item.goal_conflict || "查询章节卡"}，章末钩子：${item.hook || "查询章节卡"}。先核对人物知情边界与待回收伏笔。`);
+      if (epoch === generation) window.insertWritingRequest(`请按章节细纲续写《${item.title}》（chapter_key: ${item.chapter_key}），采用${item.pov_character || "原文"}的视角。主要冲突为${item.goal_conflict || "章节卡中的冲突"}，章末悬念为${item.hook || "章节卡中的悬念"}。先核对上章结尾、人物知情范围与伏笔。`);
     }), deleteButton(epoch, "deleteChapterCard", item.chapter_key, "删除章节"));
     card.append(actions);
     return card;

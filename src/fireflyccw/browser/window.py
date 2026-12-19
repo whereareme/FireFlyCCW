@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from fireflyccw.browser.security import BrowserSecurityError, normalize_user_input_to_url
+from .translation import PAGE_BLOCKS_JS, TranslationPanel, page_batches
 from .video import MediaEngine, MediaView
 
 logger = logging.getLogger(__name__)
@@ -353,6 +354,7 @@ class BrowserTabRecord:
     closed: bool = False
     media: bool = False
     has_media_draft: bool = False
+    opener_tab_id: str = ""
 
     @property
     def is_task(self) -> bool:
@@ -411,6 +413,7 @@ class _BrowserPage(QWebEnginePage):
             return None
         record = self._owner_window.create_tab(
             owner=self._tab_owner,
+            opener_tab_id=opener.tab_id,
             activate=(self._tab_owner == "user"),
             load_start_page=False,
             profile_key=opener.profile_key,
@@ -446,7 +449,8 @@ class FireflyBrowserWindow(QMainWindow):
         self._banner_mode = "idle"  # "idle" | "ai_working" | "takeover"
         self._banner_text = ""
         self._translation_request = 0
-        self._page_translation_results: dict[str, list[str]] = {}
+        self._translation_retry = None
+        self._selection_request = 0
 
         self.setWindowTitle("FireFly 浏览器")
         self.resize(1120, 740)
@@ -629,7 +633,8 @@ class FireflyBrowserWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction(act_clear)
         self.more_btn.setMenu(menu)
-        self.translate_btn = self._tool_button(nav, "一键翻译当前页面", self._translate_page)
+        self.translate_btn = self._tool_button(nav, "翻译当前页面，再次点击关闭", self._toggle_translation, 46)
+        self.translate_btn.setFixedHeight(30)
         self.translate_btn.setText("译")
         self.translate_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.translate_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
@@ -639,7 +644,7 @@ class FireflyBrowserWindow(QMainWindow):
         translate_selection.triggered.connect(self._translate_selection)
         translate_page = QAction("一键翻译当前页面", self.translate_menu)
         translate_page.triggered.connect(self._translate_page)
-        restore_page = QAction("恢复原文", self.translate_menu)
+        restore_page = QAction("关闭翻译，恢复原文", self.translate_menu)
         restore_page.triggered.connect(self._restore_translation)
         self.translate_menu.addAction(translate_selection)
         self.translate_menu.addAction(translate_page)
@@ -689,7 +694,14 @@ class FireflyBrowserWindow(QMainWindow):
 
         self.stack = QStackedWidget(root)
         self.stack.setFrameShape(QFrame.Shape.NoFrame)
-        layout.addWidget(self.stack, 1)
+        content = QHBoxLayout()
+        content.setSpacing(0)
+        content.addWidget(self.stack, 1)
+        self.translation_panel = TranslationPanel(root)
+        self.translation_panel.dismissed.connect(self._restore_translation)
+        self.translation_panel.retry.connect(self._retry_translation)
+        content.addWidget(self.translation_panel)
+        layout.addLayout(content, 1)
         self.toast = QLabel(root)
         self.toast.setObjectName("browserToast")
         self.toast.setTextFormat(Qt.TextFormat.PlainText)
@@ -699,25 +711,8 @@ class FireflyBrowserWindow(QMainWindow):
         self._toast_timer.setSingleShot(True)
         self._toast_timer.timeout.connect(self.toast.hide)
 
-        self.translation_panel = QFrame(root)
-        self.translation_panel.setObjectName("browserTranslationPanel")
-        self.translation_panel.hide()
-        translation_layout = QVBoxLayout(self.translation_panel)
-        translation_layout.setContentsMargins(14, 10, 14, 10)
-        translation_layout.setSpacing(5)
-        translation_head = QHBoxLayout()
-        self.translation_title = QLabel("流萤翻译")
-        self.translation_title.setObjectName("browserTranslationTitle")
-        close_translation = self._tool_button(self.translation_panel, "关闭翻译结果", self.translation_panel.hide, 22)
-        translation_head.addWidget(self.translation_title)
-        translation_head.addStretch(1)
-        translation_head.addWidget(close_translation)
-        translation_layout.addLayout(translation_head)
-        self.translation_text = QLabel()
-        self.translation_text.setObjectName("browserTranslationText")
-        self.translation_text.setWordWrap(True)
-        self.translation_text.setTextFormat(Qt.TextFormat.PlainText)
-        translation_layout.addWidget(self.translation_text)
+        self._dismiss_shortcut = QShortcut(QKeySequence("Esc"), self, self._dismiss_translation)
+        self._dismiss_shortcut.setEnabled(False)
 
         self.selection_panel = QFrame(root)
         self.selection_panel.setObjectName("browserSelectionPanel")
@@ -726,19 +721,14 @@ class FireflyBrowserWindow(QMainWindow):
         selection_layout.setContentsMargins(9, 7, 9, 7)
         selection_layout.setSpacing(5)
         selection_buttons = QHBoxLayout()
-        for label, action in (("翻译", "translate"), ("上下文翻译", "translate"),
-                              ("语境解释", "explain"), ("问 AI", "ask")):
+        for label, action in (("翻译", "translate"), ("上下文翻译", "context"), ("语境解释", "explain")):
             button = QPushButton(label, self.selection_panel)
             button.setProperty("browserSelectionAction", action)
             button.clicked.connect(lambda _=False, a=action: self._translate_selected_action(a))
             selection_buttons.addWidget(button)
+        self.close_selection = self._tool_button(self.selection_panel, "关闭划词工具 (Esc)", self._hide_selection, 22)
+        selection_buttons.addWidget(self.close_selection)
         selection_layout.addLayout(selection_buttons)
-        self.selection_result = QLabel(self.selection_panel)
-        self.selection_result.setObjectName("browserSelectionResult")
-        self.selection_result.setWordWrap(True)
-        self.selection_result.setTextFormat(Qt.TextFormat.PlainText)
-        self.selection_result.hide()
-        selection_layout.addWidget(self.selection_result)
         self._browser_selection: dict = {}
 
         for key, callback in (
@@ -818,19 +808,46 @@ class FireflyBrowserWindow(QMainWindow):
         self.toast.adjustSize()
         self.toast.move(16, root.height() - self.toast.height() - 16)
 
-    def _position_translation_panel(self) -> None:
-        root = self.centralWidget()
-        width = min(max(360, root.width() - 48), 760)
-        self.translation_panel.setFixedWidth(width)
-        self.translation_panel.adjustSize()
-        self.translation_panel.move((root.width() - width) // 2, root.height() - self.translation_panel.height() - 20)
-        self.translation_panel.raise_()
+    def _toggle_translation(self):
+        if self.translation_panel.isHidden():
+            self._translate_page()
+        else:
+            self._restore_translation()
 
-    def _show_translation(self, text: str, *, title: str = "流萤翻译") -> None:
-        self.translation_title.setText(title)
-        self.translation_text.setText(str(text or "翻译没有返回内容。"))
-        self.translation_panel.show()
-        self._position_translation_panel()
+    def _hide_selection(self):
+        self._selection_request += 1
+        self._browser_selection = {}
+        self.selection_panel.hide()
+        self._dismiss_shortcut.setEnabled(not self.translation_panel.isHidden())
+
+    def _dismiss_translation(self):
+        if not self.selection_panel.isHidden():
+            self._hide_selection()
+        else:
+            self._restore_translation()
+
+    def _restore_translation(self):
+        self._translation_request += 1
+        self._translation_retry = None
+        self.translation_panel.hide()
+        self._hide_selection()
+
+    def _begin_translation(self, title, status):
+        self._restore_translation()
+        self.translation_panel.setFixedWidth(max(284, min(500, self.width() * 2 // 5)))
+        self.translation_panel.begin(title, status)
+        self._dismiss_shortcut.setEnabled(True)
+        return self._translation_request
+
+    def _current_translation(self, rec, request):
+        return (isValid(self) and not self._shutting_down and not rec.closed
+                and request == self._translation_request and self.active_tab() is rec)
+
+    def _retry_translation(self):
+        if retry := self._translation_retry:
+            self.translation_panel.retry_button.hide()
+            retry()
+
 
     def _position_selection_panel(self, rec, rect: dict) -> None:
         if rec is None:
@@ -846,155 +863,141 @@ class FireflyBrowserWindow(QMainWindow):
         self.selection_panel.move(x, max(8, min(root.height() - self.selection_panel.height() - 8, y)))
         self.selection_panel.raise_()
 
+    @staticmethod
+    def _selection_js() -> str:
+        return """(() => {
+          const s = window.getSelection(), text = s?.toString().trim() || '';
+          if (!text || !s.rangeCount) return '{}';
+          const range = s.getRangeAt(0), r = range.getBoundingClientRect();
+          const el = range.startContainer.parentElement?.closest('p,li,td,section,article,div');
+          const body = el?.innerText || '', start = Math.max(0, body.indexOf(text) - 260);
+          return JSON.stringify({text,context:body.slice(start,start+text.length+520),title:document.title,
+              left:r.left,top:r.top,width:r.width,height:r.height});
+        })()"""
+
     def _browser_selection_changed(self, tab_id: str) -> None:
         rec = self._tabs.get(tab_id)
         if rec is None or rec.media or rec is not self.active_tab():
             return
-        script = """(() => { const s=window.getSelection(); const text=(s&&s.toString()||'').trim();
-        const r=s&&s.rangeCount?s.getRangeAt(0).getBoundingClientRect():{};
-        return JSON.stringify({text,context:(document.body?.innerText||'').slice(0,1200),title:document.title||'',left:r.left||0,top:r.top||0,width:r.width||0,height:r.height||0}); })()"""
-        rec.page.runJavaScript(script, lambda raw, r=rec: self._on_browser_selection(r, raw))
+        self._selection_request += 1
+        request = self._selection_request
+        rec.page.runJavaScript(self._selection_js(), lambda raw: self._on_browser_selection(rec, raw, request))
 
-    def _on_browser_selection(self, rec, raw) -> None:
+    def _on_browser_selection(self, rec, raw, request, *, translate=False) -> None:
+        if (not isValid(self) or self._shutting_down or rec.closed or rec is not self.active_tab()
+                or request != self._selection_request):
+            return
         try:
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        except (TypeError, ValueError):
-            data = {}
-        if not data.get("text"):
-            self.selection_panel.hide()
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not data.get("text"):
+            self._hide_selection()
+            if translate:
+                self._show_toast("请先在网页中选中一段文字。")
             return
         self._browser_selection = data
-        self.selection_result.hide()
-        self._position_selection_panel(rec, data)
+        if translate:
+            self._translate_selected_action("context")
+            return
         self.selection_panel.show()
+        self._dismiss_shortcut.setEnabled(True)
         self._position_selection_panel(rec, data)
 
     def _translate_selected_action(self, action: str) -> None:
         data = self._browser_selection
-        text = str(data.get("text", "")).strip()
-        if not text:
-            self._show_toast("请先在网页中选中一段文字。")
-            return
-        self.selection_result.setText("正在处理…")
-        self.selection_result.show()
-        self._position_selection_panel(self.active_tab(), data)
-        controller = getattr(self, "_browser_controller", None)
-        if controller is None or not controller.translate_text(text, self._browser_selection_callback,
-                context=str(data.get("context", "")), title=str(data.get("title", "")),
-                action="explain" if action in ("explain", "ask") else "translate"):
-            self.selection_result.setText("翻译模型未就绪。")
-
-    def _browser_selection_callback(self, result) -> None:
-        if not isinstance(result, dict) or not result.get("ok"):
-            self.selection_result.setText(result.get("error", "处理失败，请重试。") if isinstance(result, dict) else "处理失败，请重试。")
-        else:
-            self.selection_result.setText(result.get("text", ""))
-        self.selection_result.show()
         rec = self.active_tab()
-        if rec is not None:
-            self._position_selection_panel(rec, self._browser_selection)
-
-    @staticmethod
-    def _selection_js() -> str:
-        return """(() => { const s=window.getSelection(); const text=(s&&s.toString()||'').trim();
-        const body=(document.body&&document.body.innerText||'').slice(0,1200);
-        return JSON.stringify({text, context:body, title:document.title||''}); })()"""
-
-    def _translation_callback(self, payload, *, title="翻译"):
-        if not isinstance(payload, dict) or not payload.get("ok"):
-            self._show_toast(payload.get("error", "翻译失败，请重试。") if isinstance(payload, dict) else "翻译失败，请重试。")
+        text = str(data.get("text", "")).strip()
+        if not text or rec is None:
             return
-        self._show_translation(payload.get("text", ""), title=title)
+        if len(text) > 8000:
+            self._show_toast("选文超过 8000 字，请缩短选区或使用整页翻译。")
+            return
+        title = {"context": "上下文翻译", "explain": "语境解释"}.get(action, "选文翻译")
+        request = self._begin_translation(title, "正在处理选文…")
+        self._translate_batches(rec, request, [text], data.get("title", ""),
+                                context=data.get("context", "") if action != "translate" else "",
+                                action="explain" if action == "explain" else "translate")
 
     def _translate_selection(self) -> None:
         rec = self.active_tab()
         if rec is None or rec.media:
             self._show_toast("当前视频页暂不支持划词翻译，请在网页标签中使用。")
             return
-        rec.page.runJavaScript(self._selection_js(), lambda raw, r=rec: self._on_selection_for_translation(r, raw))
-
-    def _on_selection_for_translation(self, rec, raw) -> None:
-        try:
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        except (TypeError, ValueError):
-            data = {}
-        text = str(data.get("text", "")).strip()
-        if not text:
-            self._show_toast("请先在网页中选中一段文字。")
-            return
-        self._show_toast("正在翻译选中文本…")
-        controller = getattr(self, "_browser_controller", None)
-        if controller is None or not controller.translate_text(text, lambda result: self._translation_callback(result,
-                title="选中文本翻译"), context=str(data.get("context", "")), title=str(data.get("title", ""))):
-            self._show_toast("翻译模型未就绪。")
-
-    @staticmethod
-    def _page_blocks_js() -> str:
-        return """(() => { const tags='h1,h2,h3,h4,h5,p,li,blockquote,td,th,figcaption';
-        const rows=[]; for (const el of document.querySelectorAll(tags)) { if (el.closest('script,style,pre,code,textarea,input,button')) continue;
-        const text=(el.innerText||'').replace(/\\s+/g,' ').trim(); if (text.length<12 || text.length>1800) continue;
-        if (el.querySelector('h1,h2,h3,h4,h5,p,li,blockquote,td,th')) continue; el.dataset.ffTranslateId='ff-'+rows.length; rows.push({id:el.dataset.ffTranslateId,text}); if(rows.length>=20) break; }
-        return JSON.stringify({title:document.title||'',items:rows}); })()"""
+        self._selection_request += 1
+        request = self._selection_request
+        rec.page.runJavaScript(self._selection_js(),
+                               lambda raw: self._on_browser_selection(rec, raw, request, translate=True))
 
     def _translate_page(self) -> None:
         rec = self.active_tab()
         if rec is None or rec.media:
             self._show_toast("当前视频页暂不支持整页翻译，请在网页标签中使用。")
             return
-        self._show_toast("正在提取页面文字…")
-        rec.page.runJavaScript(self._page_blocks_js(), lambda raw, r=rec: self._on_page_for_translation(r, raw))
+        request = self._begin_translation("网页翻译", "正在提取正文…")
+        rec.page.runJavaScript(PAGE_BLOCKS_JS, lambda raw: self._on_page_for_translation(rec, request, raw))
 
-    def _on_page_for_translation(self, rec, raw) -> None:
+    def _on_page_for_translation(self, rec, request, raw) -> None:
+        if not self._current_translation(rec, request):
+            return
         try:
-            data = json.loads(raw) if isinstance(raw, str) else (raw or {})
-            items = data.get("items", [])
-        except (TypeError, ValueError):
-            items = []
-            data = {}
-        if not items:
-            self._show_toast("当前页面没有可翻译的正文。")
+            data = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not data.get("items"):
+            self.translation_panel.status.setText("没有找到可翻译的正文。可以选中网页文字后再翻译。")
+            self._translation_retry = self._translate_page
+            self.translation_panel.retry_button.show()
             return
-        self._page_translation_results[rec.tab_id] = []
-        self._show_toast("正在翻译当前页面…")
-        self._translate_page_batch(rec, items, str(data.get("title", "")), 0, 0)
+        batches = list(page_batches(data["items"]))
+        self.translation_panel.headings.update(data.get("headings", ()))
+        self._translate_batches(rec, request, batches, data.get("title", ""))
 
-    def _translate_page_batch(self, rec, items, title: str, start: int, translated_count: int) -> None:
-        if rec.closed:
-            return
-        batch = items[start:start + 4]
-        if not batch:
-            result = "\n\n".join(self._page_translation_results.pop(rec.tab_id, []))
-            self._show_translation(result or f"已翻译 {translated_count} 个段落。", title="整页翻译")
-            return
-        source = "\n\n".join(f"---FF-BLOCK-{i}---\n{row['text']}" for i, row in enumerate(batch, start))
-        controller = getattr(self, "_browser_controller", None)
-        if controller is None or not controller.translate_text(source, lambda result, r=rec, its=items, t=title, n=start,
-                count=translated_count: self._apply_page_translation(r, its, t, n, count, result), title=title):
-            self._show_toast("翻译模型未就绪。")
+    def _translate_batches(self, rec, request, batches, title, *, context="", action="translate"):
+        panel = self.translation_panel
+        page = isinstance(batches[0], list)
+        total = sum(map(len, batches)) if page else 1
+        index = completed = 0
 
-    def _apply_page_translation(self, rec, items, title: str, start: int, translated_count: int, result) -> None:
-        if not isinstance(result, dict) or not result.get("ok"):
-            self._translation_callback(result, title="整页翻译")
-            return
-        translated = str(result.get("text", "")).strip()
-        if translated:
-            self._page_translation_results.setdefault(rec.tab_id, []).append(translated)
-        self._translate_page_batch(rec, items, title, start + 4, translated_count + (1 if translated else 0))
+        def send():
+            if not self._current_translation(rec, request):
+                return
+            panel.status.setText(f"正在翻译 · {completed} / {total} 段" if page else "正在处理选文…")
+            controller = getattr(self, "_browser_controller", None)
+            if controller is None:
+                receive({"error": "翻译模型未就绪。"})
+                return
+            controller.translate_text(batches[index], receive, title=title, context=context, action=action)
 
-    def _restore_translation(self) -> None:
-        rec = self.active_tab()
-        if rec is None or rec.media:
-            return
-        self._page_translation_results.pop(rec.tab_id, None)
-        self.translation_panel.hide()
-        self._show_toast("已恢复原文。")
+        def receive(result):
+            nonlocal index, completed
+            if not self._current_translation(rec, request):
+                return
+            result = result if isinstance(result, dict) else {}
+            blocks = result.get("blocks") if page else [{"source": batches[index], "translation": result.get("text")}]
+            if not result.get("ok") or not blocks or not all(b.get("translation") for b in blocks):
+                panel.status.setText(result.get("error") or "没有收到完整译文，请重试。")
+                self._translation_retry = send
+                panel.retry_button.show()
+                return
+            panel.append_blocks(blocks)
+            completed += len(batches[index]) if page else 1
+            index += 1
+            if index < len(batches):
+                QTimer.singleShot(0, send)
+            else:
+                self._translation_retry = None
+                panel.status.setText(f"翻译完成 · 共 {total} 段" if page else "处理完成")
+
+        send()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self.toast.isVisible():
             self._position_toast()
-        if self.translation_panel.isVisible():
-            self._position_translation_panel()
+        if not self.translation_panel.isHidden():
+            self.translation_panel.setFixedWidth(max(284, min(500, self.width() * 2 // 5)))
+
 
     def _render_icons(self) -> None:
         p = self._palette
@@ -1007,6 +1010,9 @@ class FireflyBrowserWindow(QMainWindow):
         self._icons["pin"].addPixmap(_icon_pixmap("pin", p["accent"], 18), QIcon.Mode.Normal, QIcon.State.On)
         self._icons["close"] = QIcon(_icon_pixmap("close", p["muted"], 14))
         self._icons["close"].addPixmap(_icon_pixmap("close", p["fg"], 14), QIcon.Mode.Active)
+        self.close_selection.setIcon(self._icons["close"])
+        self.translation_panel.close_button.setIcon(self._icons["close"])
+        self.translation_panel.close_button.setIconSize(QSize(14, 14))
         self._icons["globe"] = QIcon(_icon_pixmap("globe", p["muted"], 16))
         self._icons["lock"] = QIcon(_icon_pixmap("lock", p["muted"], 16))
         self._icons["sparkle"] = QIcon(_icon_pixmap("sparkle", p["accent"], 16))
@@ -1059,7 +1065,7 @@ class FireflyBrowserWindow(QMainWindow):
             #mediaInstall:hover {{ background: {p['accent_hover']}; }}
             #mediaExternal:hover {{ background: {p['hover']}; }}
             #browserToolBtn, #browserNewTabBtn, #browserCloseBtn {{
-                background: transparent; padding: 0; border: none; border-radius: 15px;
+                background: transparent; color: {p['fg']}; padding: 0; border: none; border-radius: 15px;
             }}
             #browserNewTabBtn {{ border-radius: 14px; }}
             #browserCloseBtn, #browserOmnibox #browserToolBtn {{ border-radius: 10px; }}
@@ -1068,12 +1074,18 @@ class FireflyBrowserWindow(QMainWindow):
             }}
             #browserCloseBtn:hover {{ background: {p['border']}; }}
             #browserTranslationPanel {{
-                background: {p['surface']}; color: {p['fg']}; border: 1px solid {p['border']};
-                border-radius: 14px;
+                background: {p['surface']}; color: {p['fg']}; border-left: 1px solid {p['border']};
             }}
-            #browserTranslationTitle {{ color: {p['accent']}; font-weight: 600; }}
-            #browserTranslationText {{ color: {p['fg']}; }}
-            #browserTranslationPanel #browserToolBtn {{ color: {p['muted']}; }}
+            #browserTranslationTitle {{ color: {p['accent']}; font-size: 14px; font-weight: 600; }}
+            #browserTranslationText {{ color: {p['fg']}; background: {p['surface']}; border: none;
+                border-top: 1px solid {p['border']}; padding-top: 6px; font-family: "Microsoft YaHei UI"; }}
+            #browserTranslationStatus {{ color: {p['muted']}; padding: 4px; }}
+            #browserTranslationPanel QPushButton {{
+                background: transparent; border: none; color: {p['fg']}; padding: 5px 6px; border-radius: 6px;
+            }}
+            #browserTranslationPanel QPushButton:hover {{ background: {p['hover']}; }}
+            #browserTranslationPanel QPushButton:checked {{ background: {p['accent_bg']}; color: {p['accent']}; }}
+            #browserTranslationPanel QPushButton:disabled {{ color: {p['disabled']}; }}
             #browserSelectionPanel {{
                 background: {p['surface']}; color: {p['fg']}; border: 1px solid {p['border']};
                 border-radius: 12px; min-width: 300px; max-width: 560px;
@@ -1084,7 +1096,6 @@ class FireflyBrowserWindow(QMainWindow):
             }}
             #browserSelectionPanel QPushButton:hover {{ background: {p['hover']}; }}
             #browserSelectionPanel QPushButton[browserSelectionAction="translate"] {{ color: {p['accent']}; }}
-            #browserSelectionResult {{ border-top: 1px solid {p['border']}; padding-top: 6px; }}
             #browserToolBtn:checked, #browserToolBtn:pressed, #browserNewTabBtn:pressed,
             #browserCloseBtn:pressed {{ background: {p['accent_bg']}; }}
             QToolButton::menu-indicator {{ image: none; width: 0px; }}
@@ -1225,6 +1236,7 @@ class FireflyBrowserWindow(QMainWindow):
         storage_root: Path | None = None,
         badge: str = "",
         media: bool = False,
+        opener_tab_id: str = "",
     ) -> BrowserTabRecord:
         if media and (owner == "ai" or profile_key):
             if reason := self.media_engine.runtime.unavailable():
@@ -1245,7 +1257,7 @@ class FireflyBrowserWindow(QMainWindow):
                 storage_root, badge = self.media_account(url)
             view = page = MediaView(self.media_engine, tab_id, self.stack, storage_root, automated=owner == "ai")
             view.navigationChanged.connect(self._sync_nav_buttons)
-            view.popup.connect(lambda target: self.create_tab(url=target, owner=owner, media=True,
+            view.popup.connect(lambda target: self.create_tab(url=target, owner=owner, media=True, opener_tab_id=tab_id,
                                                              activate=owner == "user"))
             view.shortcut.connect(lambda key: self._media_shortcut(tab_id, key))
         else:
@@ -1256,6 +1268,7 @@ class FireflyBrowserWindow(QMainWindow):
 
         record = BrowserTabRecord(
             tab_id=tab_id,
+            opener_tab_id=opener_tab_id,
             owner="ai" if owner == "ai" else "user",
             view=view,
             page=page,
@@ -1469,6 +1482,8 @@ class FireflyBrowserWindow(QMainWindow):
         if rec is None:
             return
         url_str = qurl.toString()
+        if self.active_tab() is rec and rec.url and rec.url.partition("#")[0] != url_str.partition("#")[0]:
+            self._restore_translation()
         rec.url = "" if url_str == _START_PAGE_URL else url_str
         if self.active_tab() is rec:
             if not self.url_edit.hasFocus() or not self.url_edit.isModified():
@@ -1483,8 +1498,7 @@ class FireflyBrowserWindow(QMainWindow):
         if rec is None:
             return
         if self.active_tab() is rec:
-            self.selection_panel.hide()
-            self._browser_selection = {}
+            self._restore_translation()
         rec.loading = True
         self._progress[tab_id] = 2
         if self.active_tab() is rec:
@@ -1515,8 +1529,7 @@ class FireflyBrowserWindow(QMainWindow):
     def _on_current_tab_changed(self, _index: int) -> None:
         if self._shutting_down:
             return
-        self.selection_panel.hide()
-        self._browser_selection = {}
+        self._restore_translation()
         rec = self.active_tab()
         if rec is not None:
             self.wake_tab(rec)
@@ -1661,6 +1674,7 @@ class FireflyBrowserWindow(QMainWindow):
         if self._shutting_down:
             event.accept()
             return
+        self._restore_translation()
         self.hide()
         for rec in list(self._tabs.values()):
             if rec.media and rec.owner == "user":

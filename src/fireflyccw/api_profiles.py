@@ -168,6 +168,14 @@ class ApiProfiles:
         }
         if isinstance(supports_vision, bool):
             result["supports_vision"] = supports_vision
+        outputs = model.get("output_modalities")
+        if isinstance(outputs, (list, tuple)) and outputs:
+            known = [kind for kind in ("text", "image", "audio", "video") if kind in outputs]
+            if known:
+                result["output_modalities"] = known
+        source_name = model.get("image_source")
+        if isinstance(source_name, str) and source_name.strip() and len(source_name) <= 64:
+            result["image_source"] = source_name.strip()
         return result
 
     @classmethod
@@ -192,6 +200,8 @@ class ApiProfiles:
         merged = {}
         for item in incoming:
             previous = old.get(item["id"])
+            outputs = item.get("output_modalities") or (previous or {}).get("output_modalities")
+            image_source = item.get("image_source")
             incoming_vision = item.get("supports_vision")
             if previous and previous.get("context_source") == "manual":
                 item = {
@@ -211,6 +221,10 @@ class ApiProfiles:
                 and not isinstance(incoming_vision, bool)
             ):
                 item = {**item, "supports_vision": previous["supports_vision"]}
+            if outputs:
+                item["output_modalities"] = outputs
+            if image_source:
+                item["image_source"] = image_source
             merged[item["id"]] = item
         return sorted(merged.values(), key=lambda item: item["id"].lower())
 

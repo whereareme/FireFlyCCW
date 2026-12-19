@@ -355,15 +355,14 @@ class ReadingUIContractTests(unittest.TestCase):
     def test_mode_bar_panel_tabs_and_initial_sidebar_contract(self):
         tag, attrs, parents = self.ids["reading-mode-bar"]
         self.assertEqual(tag, "div")
-        self.assertEqual(attrs["role"], "radiogroup")
-        self.assertEqual(attrs["aria-label"], "文献阅读模式")
+        self.assertEqual(self.ids["writing-track-switch"][1]["role"], "radiogroup")
+        self.assertEqual(self.ids["writing-track-switch"][1]["aria-label"], "写作方向")
         self.assertIn("hidden", attrs)
         self.assertIn("composer-area", [a.get("class") for _, a in parents])
         self.assertIn("composer", [a.get("id") for _, a in parents])
-        self.assertIn("writing-mode-trigger", self.ids)
-        self.assertIn("writing-mode-popover", self.ids)
-        modes = [a for tag, a, parents in self.page.elements if "data-reading-mode" in a]
-        self.assertEqual([a["data-reading-mode"] for a in modes], ["", "map", "deconstruct", "critique", "figure", "polish"])
+        self.assertNotIn("writing-mode-popover", self.ids)
+        modes = [a for tag, a, parents in self.page.elements if "data-writing-track" in a]
+        self.assertEqual([a["data-writing-track"] for a in modes], ["academic", "novel"])
         for index, attrs in enumerate(modes):
             self.assertEqual(attrs["type"], "button")
             self.assertEqual(attrs["role"], "radio")
@@ -540,28 +539,15 @@ for (const text of ["张三", "2026", "TGRS", "方法工程", "已审读", "痛�
   assert.ok(papers()[0].textContent.includes(text), text);
 assert.equal(papers()[1].textContent.includes("审读要点"), false);
 for (const text of ["概览甲", "问题版图", "高频术语表", "术语释义", "演进脉络", "旧方法",
-                    "实验行规", "RMSE", "前沿水位", "前沿甲", "精读路线图", "路线甲", attack])
+                    "实验规范", "RMSE", "研究进展", "前沿甲", "阅读顺序", "路线甲", attack])
   assert.ok(maps()[0].textContent.includes(text), text);
 assert.ok(papers()[0].querySelectorAll("details").every(el => !el.open));
 assert.equal($("writing-reading-badge").textContent, "5");
 assert.equal($("writing-pane-badge").hidden, true);
-for (const [mode, hint] of [["map", "知识体系与实验行规"], ["deconstruct", "指定项目 PDF"],
-                            ["critique", "方法工程/机理实证"], ["figure", "逐图核对坐标轴"],
-                            ["polish", "保护数据、术语、引文"], ["", "说说主题、文稿类型和要求"]]) {
-  document.querySelector(`[data-reading-mode="${mode}"]`).click();
-  assert.equal(modes.at(-1), mode);
-  assert.equal(state.reading_mode, mode);
-  assert.ok($("input").placeholder.includes(hint));
-  const selected = document.querySelectorAll("[data-reading-mode]").filter(el => el.attributes["aria-checked"] === "true");
-  assert.equal(selected.length, 1);
-  assert.equal(selected[0].dataset.readingMode, mode);
-  assert.equal(selected[0].classList.contains("active"), true);
-}
-document.querySelector('[data-reading-mode=""]').dispatchEvent({type: "keydown", key: "ArrowLeft", preventDefault() {}});
-assert.equal(modes.at(-1), "polish");
-assert.equal(focused.dataset.readingMode, "polish");
+assert.ok($("input").placeholder.includes("修改文稿"));
+assert.equal(document.querySelectorAll("[data-reading-mode]").length, 0);
 state.reading_mode = "map"; sandbox.renderReadingMode();
-assert.equal(document.querySelector('[data-reading-mode="map"]').attributes["aria-checked"], "true");
+assert.ok($("input").placeholder.includes("修改文稿"));
 const panels = ["workspace-explorer", "writing-reading-panel", "writing-memory-panel"];
 const toggles = ["explorer-toggle", "writing-reading-toggle", "writing-memory-toggle"];
 function only(index) {
@@ -602,7 +588,7 @@ for (const type of ["method", "mechanism", "hybrid", "survey"]) {
 }
 choose("all"); assert.equal(papers().length, 4);
 findButton(papers()[0], "继续审读").click();
-assert.equal(modes.at(-1), "critique");
+assert.equal(modes.length, 0);
 assert.equal(focused, $("input"));
 assert.ok($("input").value.includes("local:0.pdf"));
 assert.ok($("input").value.includes(attack));
@@ -628,7 +614,7 @@ assert.deepEqual(calls.at(-1), ["map-delete", 7]);
 reply({...data, state: {...data.state, domain_maps: []}});
 assert.equal(maps().length, 0);
 assert.equal($("writing-reading-map-list").textContent.includes("领域甲"), false);
-assert.ok(findButton($("writing-reading-map-list"), "开始建图"));
+assert.ok(findButton($("writing-reading-map-list"), "梳理领域"));
 document.querySelector('[data-reading-tab="maps"]').dispatchEvent({type: "keydown", key: "Home", preventDefault() {}});
 assert.equal($("writing-reading-papers").hidden, false);
 papers()[0].querySelector(".reading-delete").click();
@@ -636,9 +622,9 @@ assert.deepEqual(calls.at(-1), ["paper-delete", "local:0.pdf"]);
 reply({...data, state: {...data.state, paper_notes: notes.slice(1)}});
 assert.equal(papers().length, 3);
 choose("method"); assert.equal(papers().length, 0);
-assert.ok($("writing-reading-paper-list").textContent.includes("当前物种"));
-findButton($("writing-reading-paper-list"), "拆解单篇").click();
-assert.equal(modes.at(-1), "deconstruct");
+assert.ok($("writing-reading-paper-list").textContent.includes("当前类型"));
+findButton($("writing-reading-paper-list"), "精读论文").click();
+assert.ok($("input").value.includes("精读这篇论文"));
 assert.equal(focused, $("input"));
 assert.equal($("writing-reading-badge").textContent, "4");
 choose("all");
@@ -648,8 +634,11 @@ assert.equal($("writing-reading-badge").hidden, true);
 assert.equal($("writing-reading-badge").textContent, "");
 assert.equal($("writing-reading-paper-list").textContent.includes(attack), false);
 $("input").value = "保留草稿";
-findButton($("writing-reading-map-list"), "开始建图").click();
-assert.equal(modes.at(-1), "map"); assert.equal($("input").value, "保留草稿");
+findButton($("writing-reading-map-list"), "梳理领域").click();
+const prepared = $("input").value;
+assert.ok(prepared.startsWith("保留草稿") && prepared.includes("阅读顺序"));
+findButton($("writing-reading-map-list"), "梳理领域").click();
+assert.equal($("input").value, prepared);
 api.refresh(); const older = reads.shift();
 api.refresh(); reply(data);
 older(JSON.stringify({...data, state: null}));

@@ -290,6 +290,8 @@ def tool_step(call):
                   "share_status": "核对分享回执",
                   "share_reason": "单独补发分享理由",
                   "group_read": "读取抖音群消息", "group_send": "发送抖音群消息",
+                  "group_reply": "引用回复抖音群消息", "contact_read": "读取抖音私聊",
+                  "contact_send": "发送抖音私信", "contact_reply": "引用回复抖音私信",
                   "publish": "提交抖音作品" if args.get("submit") else "上传并填写视频作品",
                   "screenshot": "截取画面", "takeover": "等待接管"}.get(safe_detail(args.get("action")), "")
     elif name == "get_weather":
@@ -397,19 +399,21 @@ def tool_result(message, tool=""):
                 return "done", "已提交作品"
             if message.content.startswith("作品提交结果未确认"):
                 return "error", "作品提交未确认"
-            if message.content.startswith("已在目标群确认发出"):
+            if message.content.startswith(("已在目标群确认发出", "已在目标会话确认发出", "已在目标会话确认补发")):
                 return "done", message.content.rstrip("。")
-            if message.content.startswith(("群消息发送未确认", "群消息未发送")):
-                return "error", "群消息未确认"
-            if message.content.startswith("群消息已尝试发送"):
+            if message.content.startswith(("群消息发送未确认", "群消息未发送", "会话消息发送未确认", "会话消息未发送")):
+                return "error", "消息未确认"
+            if message.content.startswith(("群消息已尝试发送", "会话消息已尝试发送")):
                 return "skipped", "未重复发送"
             if message.content.startswith("已确认视频分享成功。"):
                 if message.content == "已确认视频分享成功。":
                     return "done", "视频已分享"
-                if "已在目标群确认发出分享理由" in message.content:
+                if "确认发出分享理由。" in message.content:
                     return "done", "视频与理由已发送"
                 return "error", "视频已分享，理由未确认"
             if message.content.startswith(("视频分享结果未确认", "页面提示视频分享失败")):
+                if "确认发出分享理由。" in message.content:
+                    return "done", "点评已发送，卡片编号未核实"
                 return "error", "视频分享未确认"
             if message.content.startswith("分享理由发送结果未确认"):
                 return "error", "理由发送未确认"
@@ -502,6 +506,7 @@ class ThinkingStream:
         self.parser = ThinkParser()
         self.has_tools = False
         self.completed_turns = set()
+        self._hold_video_reply = False
         self.todos: list[dict] = []
         self.rubric: dict | None = None
         self._namespace_labels: dict[str, str] = {}
@@ -646,6 +651,11 @@ class ThinkingStream:
                                 self.completed_turns.add(message.id)
                         immediate |= self._record_tool_calls(message, call_prefix=key)
                     elif isinstance(message, ToolMessage):
+                        if not is_subgraph and message.name == "browser_video":
+                            from fireflyccw.video_receipt import share_notice
+                            notice = share_notice(message.content)
+                            if notice is not None:
+                                self._hold_video_reply = bool(notice)
                         step_key = self._step_key(message.tool_call_id, namespace)
                         if step_key not in self.steps and not namespace:
                             step_key = message.tool_call_id
@@ -665,10 +675,11 @@ class ThinkingStream:
                 step.update(status="error", result="请求中断" if failed else "未收到工具结果")
 
     def snapshot(self):
+        wait_for_receipt = self._hold_video_reply and self.turn_id not in self.completed_turns
         return {
             "reasoning": _bounded_reasoning(self.reasoning_before + self.reasoning),
             "steps": [dict(step) for step in self.steps.values()],
-            "content": "" if is_tool_markup(self.content, streaming=True) else self.content,
+            "content": "" if wait_for_receipt or is_tool_markup(self.content, streaming=True) else self.content,
             "duration_ms": round((time.monotonic() - self.started) * 1000),
             "todos": list(self.todos),
             **({"rubric": dict(self.rubric)} if self.rubric is not None else {}),

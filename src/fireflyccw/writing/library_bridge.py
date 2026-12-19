@@ -17,7 +17,7 @@ from pathlib import Path, PureWindowsPath
 from types import FunctionType
 from uuid import uuid4
 
-from PySide6.QtCore import Q_ARG, QMetaObject, QObject, QThread, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import Q_ARG, QIODevice, QMetaObject, QObject, QSaveFile, QThread, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from shiboken6 import isValid
 
@@ -43,7 +43,7 @@ from .library_connectors import (
     import_reference_file, local_source_signature, lookup_reference_metadata, push_item_to_zotero_web_api,
     push_items_to_endnote, sync_source_into_store,
 )
-from .library_metadata import enrich_items, main_pdf
+from .library_metadata import enrich_items, is_placeholder_title, main_pdf
 from .library_store import (
     ITEM_FIELDS, LIBRARY_DIR_NAME, LiteratureLibraryStore, _public_config, list_enabled_local_sources, open_library_store,
 )
@@ -167,6 +167,7 @@ def _sibling(entry, attachment_id):
     return {
         "id": entry["id"], "filename": entry.get("filename") or Path(entry.get("file_path") or "").name,
         "mime_type": entry.get("mime_type") or "", "is_current": entry["id"] == attachment_id,
+        **({"translation_of": entry["translation_of"], "title": entry["title"]} if entry.get("translation_of") else {}),
         "is_pdf": kind == "pdf", "is_docx": kind == "docx", "is_readable": bool(kind),
     }
 
@@ -346,6 +347,17 @@ class _PdfPageQueue:
                 del self.pending[key]
             request.bridge._post_pdf_page_ready(payload)
 
+    def cancel_layout(self, bridge, attachment_id):
+        # The vector reader already has the page image. Let a scroll interrupt
+        # expensive PDFium line/figure extraction, never the fallback image path.
+        with self.lock:
+            for key, request in list(self.pending.items()):
+                if (request.bridge is bridge and request.attachment_id == attachment_id
+                        and not request.include_image and request.request_id.startswith("layout-")):
+                    self.pending.pop(key)
+                    request.cancel.set()
+                    self.cancelled.append((bridge, request.payload(ok=False, cancelled=True)))
+
     def stop(self, bridge, deadline):
         with self.lock:
             for key in list(self.pending):
@@ -446,7 +458,7 @@ class LibraryBridge(QObject):
 
     def __init__(self, owner, parent=None, *, file_picker=None, folder_picker=None,
                  open_path=None, reveal_path=None, metrics_file_picker=None, metrics_opener=None,
-                 endnote_launcher=None, card_file_picker=None):
+                 endnote_launcher=None, card_file_picker=None, attachment_file_picker=None):
         super().__init__(parent)
         self.owner = owner
         self._tasks_lock = threading.Lock()
@@ -456,10 +468,12 @@ class LibraryBridge(QObject):
         _PDF_PAGES.prepare()
         self._metrics_sync_active = False
         self._research_scans = set()
+        self._auto_enriched_ids = set()
         self._metrics_opener = metrics_opener
         self._endnote_launcher = endnote_launcher
         self.metrics_file_picker = metrics_file_picker
         self.file_picker = file_picker
+        self.attachment_file_picker = attachment_file_picker
         self.card_file_picker = card_file_picker
         self.folder_picker = folder_picker
         self.open_path = open_path or open_library_path
@@ -578,6 +592,8 @@ class LibraryBridge(QObject):
                                else "文献 AI 操作失败，请稍后重试。")
                     self._post_progress({**base, "status": "error", "error": message})
             finally:
+                if kind in ("translate_pdf_page", "batch_translate_pdf"):
+                    self.notify_updated("library")
                 with self._tasks_lock:
                     self._tasks.pop(task_id, None)
 
@@ -652,7 +668,7 @@ class LibraryBridge(QObject):
         def match(store):
             filters = _payload(filter_json)
             allowed = ("view", "collection_id", "source_id", "query", "year_from", "year_to",
-                       "quartile", "read_status", "attachment")
+                       "quartile", "read_status", "attachment", "item_type")
             return {"ids": store.matching_item_ids(**{k: filters[k] for k in allowed if k in filters})}
         return self._run(match)
 
@@ -664,12 +680,13 @@ class LibraryBridge(QObject):
             project = self.owner.store.get_project(project_id) if project_id else {}
             return {
                 "project_id": project_id, "project_name": project.get("name", project_id),
+                "translation_save_failures": store.sync_translation_attachments(),
                 **store.export_state(
                     view=filters.get("view", "all"), collection_id=filters.get("collection_id", ""),
                     source_id=filters.get("source_id", ""), query=filters.get("query", ""),
                     limit=int(filters.get("limit", 300)), offset=int(filters.get("offset", 0)),
                     **{key: filters[key] for key in ("year_from", "year_to", "quartile", "read_status",
-                                                      "attachment", "sort") if key in filters},
+                                                      "attachment", "item_type", "sort") if key in filters},
                 ),
             }
 
@@ -720,6 +737,24 @@ class LibraryBridge(QObject):
 
         return self._run(start, use_store=False)
 
+    @Slot(result=str)
+    def enrichIncompleteItems(self):
+        """Auto-identify placeholder-titled manuscripts/preprints that have a local PDF, once per session."""
+        def start(store):
+            candidates = []
+            for item in store.list_items(view="all", limit=500):
+                if item["id"] in self._auto_enriched_ids:
+                    continue
+                if main_pdf(item) and is_placeholder_title(item.get("title", ""), item):
+                    candidates.append(item["id"])
+            if not candidates:
+                return {"started": False, "count": 0}
+            self._auto_enriched_ids.update(candidates)
+            task = self._enrich_metadata(candidates, online=False)
+            return {**task, "started": True, "count": len(candidates)}
+
+        return self._run(start)
+
     @Slot(str, str, result=str)
     def translateItem(self, item_id: str, options_json: str = ""):
         def start(store):
@@ -732,10 +767,10 @@ class LibraryBridge(QObject):
             def translate(db, task_model, cancel, _progress):
                 summary = bool(options.get("generate_summary", False))
                 paper = item
-                if summary and not item.get("abstract"):
+                if (summary and not item.get("abstract")) or (is_placeholder_title(item.get("title", ""), item) and main_pdf(item)):
                     enrich_items(db, [item_id], cancel, _progress)
                     paper = db.get_item(item_id)
-                    if not paper or not paper.get("abstract"):
+                    if summary and (not paper or not paper.get("abstract")):
                         raise LibraryAiError("缺少原文摘要，未生成速览。请先补全元数据或手动填写摘要。")
                 updates = translate_item_metadata(
                     task_model, paper, translate_title=bool(options.get("translate_title", True))
@@ -884,6 +919,10 @@ class LibraryBridge(QObject):
 
         return self._run(page)
 
+    @Slot(str)
+    def cancelPdfLayout(self, attachment_id: str):
+        _PDF_PAGES.cancel_layout(self, attachment_id)
+
     @Slot(str, str, int, bool, result=str)
     def requestPdfPage(self, request_id: str, attachment_id: str, page_number: int, include_image: bool = False):
         root = self.owner.root
@@ -969,6 +1008,16 @@ class LibraryBridge(QObject):
 
         return self._run(start)
 
+    @Slot(str, str, int, result=str)
+    def saveTranslationAttachment(self, attachment_id: str, mode: str, page_count: int):
+        def save(store):
+            file = store.save_translation_attachment(attachment_id, mode, page_count)
+            if not file:
+                raise _LibraryError("找不到译文对应的原文附件。")
+            return {"attachment": file}
+
+        return self._run(save, mutation=True)
+
     def _start_docx_translation(self, store, att, first, last, force, *, batch):
         attachment_id = att["id"]
         pages = parse_docx_document(att["file_path"])["pages"]
@@ -997,16 +1046,21 @@ class LibraryBridge(QObject):
         usage = self._usage_callback(label)
 
         def translate(db, task_model, cancel, progress):
+            def partial(event):
+                if event["done"] < event["total"]:
+                    db.save_translation_draft(attachment_id, first, len(pages), event["blocks"])
+                progress(event)
+
             def request(number):
                 return translate_docx_page(
                     task_model, pages[number - 1], paper_title=title, glossary=glossary,
                     **docx_page_edges(pages, number), cancel_event=cancel, on_usage=usage,
-                    on_progress=None if batch else progress,
+                    on_progress=None if batch else partial,
                 )
 
             def save(number, result):
                 if not cancel.is_set():
-                    db.save_pdf_translation(attachment_id, number, model_label=label, **result)
+                    db.save_pdf_translation(attachment_id, number, model_label=label, page_count=len(pages), **result)
 
             if not batch:
                 result = request(first)
@@ -1575,7 +1629,7 @@ class LibraryBridge(QObject):
         return self._run(browse, use_store=False)
 
     def _sync_and_enrich(self, store, source_id):
-        # Only newly linked PDFs need background processing on automatic source polls.
+        # Enrich newly linked PDFs as well as existing items from this source with placeholder titles.
         watermark = store.db.execute("SELECT COALESCE(MAX(rowid),0) FROM attachments").fetchone()[0]
         counts = _sync_source(store, source_id)
         ids = [row[0] for row in store.db.execute(
@@ -1584,6 +1638,11 @@ class LibraryBridge(QObject):
                AND (mime_type='application/pdf' OR lower(file_path) LIKE '%.pdf')""",
             (watermark, source_id),
         )]
+        seen = set(ids)
+        for item in store.list_items(source_id=source_id, limit=500):
+            if item["id"] not in seen and main_pdf(item) and is_placeholder_title(item.get("title", ""), item):
+                ids.append(item["id"])
+                seen.add(item["id"])
         if ids:
             self._enrich_metadata(ids)
         return counts
@@ -1991,6 +2050,36 @@ class LibraryBridge(QObject):
             return {"revealed": True}
 
         return self._run(reveal)
+
+    @Slot(str, result=str)
+    def saveAttachmentAs(self, attachment_id: str):
+        def save(store):
+            entry = _attachment(store, attachment_id, local_only=True)
+            source = Path(entry["file_path"])
+            if not self.attachment_file_picker:
+                raise _LibraryError("无法打开附件保存窗口。")
+            ext = source.suffix[1:]
+            filters = "所有文件 (*)"
+            if ext.isalnum():
+                filters = f"{ext.upper()} 文件 (*.{ext});;{filters}"
+            chosen = self.attachment_file_picker(source.name, filters)
+            if not chosen:
+                return {"cancelled": True}
+            target = Path(chosen)
+            if target.exists() and target.samefile(source):
+                raise _LibraryError("请选择与原附件不同的文件名或位置。")
+            output = QSaveFile(str(target))
+            with source.open("rb") as original:
+                if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                    raise _LibraryError("无法写入目标文件，请检查保存位置。")
+                while chunk := original.read(1024 * 1024):
+                    if output.write(chunk) != len(chunk):
+                        raise _LibraryError("附件保存失败，请检查磁盘空间。")
+            if not output.commit():
+                raise _LibraryError("无法保存附件，请检查文件是否被占用。")
+            return {"path": str(target)}
+
+        return self._run(save)
 
     @Slot(str, result=str)
     def deleteAttachment(self, attachment_id: str):

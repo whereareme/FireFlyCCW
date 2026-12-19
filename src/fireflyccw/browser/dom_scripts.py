@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import count
 
 from .video_search import SEARCH_JS
 
@@ -54,6 +55,8 @@ _FEED_JS = _ICON_JS + _PLAYER_JS + r"""
     ':is(#login-panel-new,[id^="login-full-panel"],#douyin_login_landing_flat_container),'+
     ':is(#login-panel-new,[id^="login-full-panel"],#douyin_login_landing_flat_container) *'
   )].some(visible);
+  const detailInfo = detail && !modal && card?.matches('[data-e2e="video-detail"]')
+    ? card.querySelector('[data-e2e="detail-video-info"]') : null;
   const controls = new Map();
   const keys = new Map([
     ['video-player-digg', ['like', '点赞']],
@@ -87,6 +90,7 @@ _FEED_JS = _ICON_JS + _PLAYER_JS + r"""
   };
   if (card && /^\d+$/.test(videoId)) {
     for (const el of card.querySelectorAll('[data-e2e],button,[role="button"],[aria-label],[title],[data-icon]')) {
+      if (el.closest('[data-e2e="comment-list"],[data-e2e="comment-item"],[data-e2e="related-video"],[data-e2e="aweme-relate"]')) continue;
       let spec = keys.get(el.getAttribute('data-e2e'));
       if (!spec && !el.closest('[data-e2e="comment-list"],[data-e2e="comment-item"],[role="menu"],[role="listbox"]') &&
           /^(分享|分享视频|分享作品|转发|share|share video)$/i.test(iconLabel(el).trim())) {
@@ -115,6 +119,21 @@ _FEED_JS = _ICON_JS + _PLAYER_JS + r"""
         info.ref = 'v' + videoId + '-' + action + (action === 'collect' && pressed ? '-remove' : '');
       }
       controls.set(action, {el, info});
+    }
+    // The standalone page has a hidden feed toolbar. Its actual share trigger
+    // is below the title, inside a nested scroller, next to the share count.
+    if (detailInfo) {
+      const entries = [...detailInfo.querySelectorAll('[data-e2e="video-share-icon-container"]')]
+        .filter(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      if (entries.length === 1) {
+        const container = entries[0];
+        const el = container.querySelector('[data-popupid],button,[role="button"]') || container;
+        controlNodes.add(container);
+        const disabled = !!el.closest(':disabled,[aria-disabled="true"],.disabled');
+        const info = {label:'分享菜单', disabled, autoScroll:!hit(el)};
+        if (!disabled) info.ref = 'v' + videoId + '-share';
+        controls.set('share', {el, info, detail:true});
+      } else if (entries.length > 1) controls.set('share', null);
     }
   }
   const heart = controls.get('like')?.el;
@@ -282,11 +301,55 @@ def build_video_comment_js(video_id: str, text: str, stage: str) -> str:
     })()"""
 
 
+# Reserve disjoint numbers across tabs and navigations. A surviving element
+# keeps its number when a banner, menu or lazy-loaded row shifts its position.
+_REF_START = count(1, 150)
+_REF_JS = r"""
+  const refs = window[Symbol.for('firefly.browser.refs')] ??= new WeakMap();
+  const identity = el => JSON.stringify([
+    el.tagName, el.type, el.name, el.id, el.getAttribute('role'), el.getAttribute('href'), el.checked,
+    el.getAttribute('aria-checked'), el.getAttribute('aria-pressed'),
+    el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title'),
+    el.isContentEditable || el.matches('input,textarea,select') ? '' : el.textContent.trim().slice(0,160)
+  ]);
+  const disabled = el => el.matches(':disabled') || !!el.closest('[aria-disabled="true"],[inert]');
+"""
+
+_SCROLLER_JS = r"""
+  const doc = document.scrollingElement || document.documentElement;
+  const findScroller = () => {
+    const dialogs = [...document.querySelectorAll('dialog[open],[role="dialog"],[aria-modal="true"]')];
+    const dialog = dialogs.reverse().find(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    // A viewport-sized inner pane plus body margins can leave the document
+    // with only a few pixels of travel. Prefer the pane in that case.
+    const pageScrolls = !dialog && doc.scrollHeight > doc.clientHeight + 4 &&
+      getComputedStyle(doc).overflowY !== 'hidden' && document.body && getComputedStyle(document.body).overflowY !== 'hidden';
+    if (pageScrolls && doc.scrollHeight >= doc.clientHeight*2) return doc;
+    let best = doc, bestArea = pageScrolls ? innerWidth*innerHeight/2 : 0;
+    const root = dialog || document;
+    for (const el of [dialog,...root.querySelectorAll('main,article,section,div,ul,ol,[role="listbox"]')]) {
+      if (!el || el.scrollHeight <= el.clientHeight + 4 || !el.clientHeight) continue;
+      const st = getComputedStyle(el);
+      if (!/auto|scroll|overlay/.test(st.overflowY) || st.visibility === 'hidden') continue;
+      const r = el.getBoundingClientRect();
+      const left = Math.max(0,r.left), top = Math.max(0,r.top);
+      const width = Math.min(innerWidth,r.right)-left, height = Math.min(innerHeight,r.bottom)-top;
+      if (width <= 0 || height <= 0 || width*height <= bestArea) continue;
+      if (!el.contains(document.elementFromPoint(left+width/2,top+height/2))) continue;
+      best = el;
+      bestArea = width*height;
+    }
+    return best;
+  };
+"""
+
 SNAPSHOT_JS_TEMPLATE = r"""
 (() => {
   __FEED_JS__
   __COMMENTS_JS__
   __SEARCH_JS__
+  __REF_JS__
+  __SCROLLER_JS__
   const MAX_CHARS = __MAX_CHARS__;
   const MAX_ELEMENTS = __MAX_ELEMENTS__;
   const isVisible = (el) => {
@@ -325,7 +388,10 @@ SNAPSHOT_JS_TEMPLATE = r"""
     '[role="switch"]',
     '[role="textbox"]',
     '[role="searchbox"]',
+    '[role="combobox"]',
+    '[role="option"]',
     '[contenteditable="true"]',
+    '[contenteditable="plaintext-only"]',
     '[contenteditable=""]'
   ].join(',');
 
@@ -333,6 +399,9 @@ SNAPSHOT_JS_TEMPLATE = r"""
   const seen = new Set();
   const vh = window.innerHeight || 800;
   const vw = window.innerWidth || 1200;
+  const scroller = card ? doc : findScroller();
+  const bounds = scroller === doc ? {top:0,bottom:vh} : scroller.getBoundingClientRect();
+  const visibleTop = Math.max(0,bounds.top), visibleBottom = Math.min(vh,bounds.bottom);
 
   const targets = [...document.querySelectorAll(selector)];
   // Include icon-only hover surfaces when the site's named share control disappeared.
@@ -352,12 +421,14 @@ SNAPSHOT_JS_TEMPLATE = r"""
     }
     seen.add(el);
     const rect = el.getBoundingClientRect();
-    const inView = rect.bottom >= 0 && rect.top <= vh && rect.right >= 0 && rect.left <= vw;
+    const inView = rect.bottom > 0 && rect.top < vh && rect.right > 0 && rect.left < vw &&
+      (scroller === doc || !scroller.contains(el) || (rect.bottom > visibleTop && rect.top < visibleBottom));
     const tag = el.tagName.toLowerCase();
     const role = el.getAttribute('role') || '';
     const inputType = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
     const text = el.innerText || el.textContent || '';
-    const label = clean(iconLabel(el, text.trim()) ||
+    const fieldLabel = el.labels?.[0]?.innerText;
+    const label = clean(fieldLabel || iconLabel(el, tag === 'select' ? '' : text.trim()) ||
                         (tag === 'input' && inputType !== 'password' ? el.value : ''), 90);
     if (!label && tag === 'a' && !el.getAttribute('href')) continue;
     candidates.push({
@@ -373,7 +444,7 @@ SNAPSHOT_JS_TEMPLATE = r"""
       value: (tag === 'input' || tag === 'textarea' || tag === 'select')
         ? (inputType === 'password' ? (el.value ? '******' : '') : clean(el.value || '', 80))
         : '',
-      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+      disabled: disabled(el),
       checked: (inputType === 'checkbox' || inputType === 'radio') ? Boolean(el.checked) :
                states.get(el.getAttribute('aria-pressed'))
     });
@@ -387,7 +458,9 @@ SNAPSHOT_JS_TEMPLATE = r"""
   const elements = [];
   for (let i = 0; i < Math.min(candidates.length, MAX_ELEMENTS); i++) {
     const item = candidates[i];
-    const ref = 'e' + (i + 1);
+    const key = identity(item.el), old = refs.get(item.el);
+    const ref = old?.key === key ? old.ref : 'e' + (__REF_START__ + i);
+    refs.set(item.el, {key,ref});
     item.el.setAttribute('data-ff-ref', ref);
     const entry = {
       ref,
@@ -401,14 +474,51 @@ SNAPSHOT_JS_TEMPLATE = r"""
     if (item.href) entry.href = item.href;
     if (item.value) entry.value = item.value;
     if (item.disabled) entry.disabled = true;
+    if (item.el.readOnly) entry.readOnly = true;
+    if (item.el.isContentEditable) entry.editable = true;
+    if (item.tag === 'select') entry.options = [...item.el.options]
+      .filter(o => !o.matches(':disabled')).slice(0,15).map(o => clean(o.label,48));
     if (item.checked !== undefined) entry.checked = item.checked;
     elements.push(entry);
   }
 
   let bodyText = '';
-  const root = document.querySelector('main, article, [role="main"]') || document.body;
+  const atEnd = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight-4;
+  const root = scroller !== doc ? scroller : document.querySelector('main, article, [role="main"]') || document.body;
   if (root) {
-    bodyText = String(root.innerText || root.textContent || '');
+    bodyText = String(root.innerText || '');
+    // A long page otherwise returns the first MAX_CHARS again after every scroll.
+    if (scroller.scrollTop > 0 && bodyText) {
+      const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      // A single wrapped text node can span hundreds of lines. Locate the
+      // visible characters by their line bounds instead of copying its prefix.
+      const offsetAt = (node, y) => {
+        let lo = 0, hi = node.length;
+        while (lo < hi) {
+          const mid = Math.floor((lo+hi)/2);
+          range.setStart(node,mid);
+          range.setEnd(node,mid+1);
+          if (range.getBoundingClientRect().bottom <= y) lo = mid+1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      let excerpt = '';
+      while (walk.nextNode() && (atEnd || excerpt.length <= MAX_CHARS)) {
+        const node = walk.currentNode;
+        if (!node.data.trim() || node.parentElement.closest('script,style,noscript')) continue;
+        range.selectNodeContents(node);
+        const rect = range.getBoundingClientRect();
+        if (rect.width && rect.bottom > visibleTop && rect.top < visibleBottom &&
+            rect.right > 0 && rect.left < vw && getComputedStyle(node.parentElement).visibility !== 'hidden') {
+          const start = rect.top < visibleTop ? offsetAt(node,visibleTop) : 0;
+          const end = rect.bottom > visibleBottom ? offsetAt(node,visibleBottom) : node.length;
+          excerpt += node.data.slice(start,end).trim() + '\n';
+        }
+      }
+      if (excerpt) bodyText = excerpt;
+    }
   }
   const lines = bodyText
     .split(/\r?\n/)
@@ -417,7 +527,7 @@ SNAPSHOT_JS_TEMPLATE = r"""
   let text = lines.join('\n');
   let truncated = false;
   if (text.length > MAX_CHARS) {
-    text = text.slice(0, MAX_CHARS);
+    text = atEnd ? text.slice(-MAX_CHARS) : text.slice(0, MAX_CHARS);
     truncated = true;
   }
 
@@ -428,7 +538,8 @@ SNAPSHOT_JS_TEMPLATE = r"""
                  Math.max(0, Math.min(innerHeight, r.bottom) - Math.max(0, r.top));
     if (area > largest) {
       largest = area;
-      video = {seconds:v.currentTime, paused:v.paused, width:v.videoWidth, height:v.videoHeight,
+      video = {seconds:v.currentTime, duration:Number.isFinite(v.duration) ? v.duration : null,
+               paused:v.paused, ended:v.ended, width:v.videoWidth, height:v.videoHeight,
                readyState:v.readyState, error:v.error?.code || null};
     }
   }
@@ -461,13 +572,15 @@ SNAPSHOT_JS_TEMPLATE = r"""
     feed: card && !searchResults.length ? {
       video_id:videoId, liked,
       controls:Object.fromEntries([...controls].filter(([, c]) => c).map(([key, c]) => [key, c.info])),
-      caption:clean(card.querySelector('[data-e2e="video-desc"]')?.innerText || card.innerText, 360),
-      author:clean(card.querySelector('a[href*="/user/"]')?.innerText, 60)
+      caption:clean(detailInfo?.querySelector('h1')?.innerText ||
+                    card.querySelector('[data-e2e="video-desc"]')?.innerText || card.innerText, 360),
+      author:clean([...(detailInfo ? card.querySelectorAll('[data-e2e="user-info"] a') :
+                    card.querySelectorAll('a[href*="/user/"]'))].find(a => a.innerText?.trim())?.innerText, 60)
     } : undefined,
     url: location.href,
     title: document.title || '',
-    scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0),
-    scrollHeight: Math.round(document.documentElement.scrollHeight || (document.body ? document.body.scrollHeight : 0)),
+    scrollY: Math.round(scroller.scrollTop), scrollHeight: scroller.scrollHeight,
+    scrollViewportHeight: scroller.clientHeight,
     viewportHeight: Math.round(vh), viewportWidth: Math.round(vw),
     elementCount: candidates.length,
     elements,
@@ -483,6 +596,9 @@ def build_snapshot_js(*, max_chars: int = 8000, max_elements: int = 80) -> str:
     safe_elements = max(10, min(int(max_elements), 150))
     return (
         SNAPSHOT_JS_TEMPLATE
+        .replace("__REF_JS__", _REF_JS)
+        .replace("__REF_START__", str(next(_REF_START)))
+        .replace("__SCROLLER_JS__", _SCROLLER_JS)
         .replace("__FEED_JS__", _FEED_JS)
         .replace("__COMMENTS_JS__", _COMMENTS_JS)
         .replace("__SEARCH_JS__", SEARCH_JS)
@@ -491,18 +607,42 @@ def build_snapshot_js(*, max_chars: int = 8000, max_elements: int = 80) -> str:
     )
 
 
+_TARGET_JS = _REF_JS + r"""
+  const nodes = /^e\d+$/.test(ref) ? document.querySelectorAll('[data-ff-ref="'+ref+'"]') : [];
+  const el = nodes.length === 1 ? nodes[0] : null;
+  const valid = () => el && el.isConnected && refs.get(el)?.ref === ref && refs.get(el).key === identity(el);
+  const stale = {ok:false,error:'元素编号已失效或内容已改变，请刷新快照并按名称重新定位。'};
+  if (!valid()) return stale;
+  if (disabled(el)) return {ok:false,error:'目标控件已禁用，未操作。'};
+  const point = () => {
+    if (getComputedStyle(el).visibility !== 'visible' || el.closest('[hidden]')) return null;
+    for (let parent=el; parent; parent=parent.parentElement)
+      if (Number(getComputedStyle(parent).opacity) === 0) return null;
+    for (const rect of el.getClientRects()) {
+      const left = Math.max(0,rect.left), right = Math.min(innerWidth,rect.right);
+      const top = Math.max(0,rect.top), bottom = Math.min(innerHeight,rect.bottom);
+      if (right <= left || bottom <= top) continue;
+      const x = Math.floor((left+right)/2), y = Math.floor((top+bottom)/2);
+      if (el.contains(document.elementFromPoint(x,y))) return {x,y};
+    }
+    return null;
+  };
+  let target = point();
+  if (!target) {
+    el.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    target = point();
+  }
+  if (!target) return {ok:false,error:'元素不可见或被遮挡，未操作。请检查弹窗并刷新快照。'};
+  const tag = el.tagName.toLowerCase();
+"""
+
+
+def _target_script(ref: str) -> str:
+    return "(() => {const ref = " + json.dumps(str(ref or "").strip()) + ";" + _TARGET_JS
+
+
 def build_hover_ref_js(ref: str) -> str:
-    return "(() => {const ref = " + json.dumps(ref) + r""";
-      const nodes = /^e\d+$/.test(ref) ? document.querySelectorAll('[data-ff-ref="'+ref+'"]') : [];
-      if (nodes.length !== 1) return {ok:false,error:'请用最近快照中的唯一元素编号悬停。'};
-      const el = nodes[0];
-      el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
-      const r = el.getBoundingClientRect();
-      const x = Math.floor(r.left+r.width/2), y = Math.floor(r.top+r.height/2);
-      if (!r.width || !r.height || !el.contains(document.elementFromPoint(x,y)))
-        return {ok:false,error:'元素已移走或被遮挡，请刷新快照。'};
-      return {ok:true,point:{x,y}};
-    })()"""
+    return _target_script(ref) + "return {ok:true,point:target};})()"
 
 
 def build_click_ref_js(ref: str) -> str:
@@ -515,109 +655,82 @@ def build_click_ref_js(ref: str) -> str:
           }
           return {ok:false, error:'视频已切换或图标不可用，请刷新当前视频快照。'};
         })()"""
-    return f"""
-(() => {{
-  const ref = {ref_json};
-  const el = document.querySelector('[data-ff-ref="' + ref.replace(/"/g, '') + '"]');
-  if (!el) {{
-    return {{ ok: false, error: '未找到元素编号 ' + ref + '，请先调用 browser_snapshot 刷新页面元素。' }};
-  }}
-  if (location.hostname === 'www.douyin.com' && el.closest('[data-e2e="video-player-digg"]')) {{
-    return {{ ok: false, error: '请通过 browser_video 的 like 操作传入当前 video_id，以免误取消点赞。' }};
-  }}
-  try {{
-    el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
-  }} catch (_e) {{}}
-  try {{
-    el.focus({{ preventScroll: true }});
-  }} catch (_e) {{}}
-  const rect = el.getBoundingClientRect();
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
-  const mouseOpts = {{ bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy }};
-  el.dispatchEvent(new MouseEvent('mousedown', mouseOpts));
-  el.dispatchEvent(new MouseEvent('mouseup', mouseOpts));
-  el.click();
-  const label = String(
-    el.getAttribute('aria-label') || el.innerText || el.textContent || el.getAttribute('placeholder') || ''
-  ).replace(/\\s+/g, ' ').trim().slice(0, 80);
-  return {{
-    ok: true,
-    ref,
-    tag: el.tagName.toLowerCase(),
-    label,
-    href: el.tagName.toLowerCase() === 'a' ? String(el.href || '') : ''
-  }};
-}})();
-"""
+    return _target_script(ref) + r"""
+      if (location.hostname === 'www.douyin.com' && el.closest('[data-e2e="video-player-digg"]'))
+        return {ok:false,error:'请通过 browser_video 的 like 操作传入当前 video_id，以免误取消点赞。'};
+      const opts = {bubbles:true,cancelable:true,view:window,clientX:target.x,clientY:target.y};
+      const down = el.dispatchEvent(new MouseEvent('mousedown',{...opts,buttons:1}));
+      if (down && el.isConnected && el.focus) el.focus({preventScroll:true});
+      if (el.isConnected) el.dispatchEvent(new MouseEvent('mouseup',opts));
+      if (!valid() || disabled(el) || !point())
+        return {ok:true,ref,tag,changed:true};
+      if (typeof el.click === 'function') el.click();
+      else el.dispatchEvent(new MouseEvent('click',opts));
+      return {ok:true,ref,tag,href:tag === 'a' ? String(el.href || '') : ''};
+    })()"""
 
 
 def build_type_ref_js(ref: str, text: str, *, clear: bool = True, submit: bool = False) -> str:
-    ref_json = json.dumps(str(ref or "").strip())
-    text_json = json.dumps(str(text or ""))
-    clear_json = "true" if clear else "false"
-    submit_json = "true" if submit else "false"
-    return f"""
-(() => {{
-  const ref = {ref_json};
-  const value = {text_json};
-  const shouldClear = {clear_json};
-  const shouldSubmit = {submit_json};
-  const el = document.querySelector('[data-ff-ref="' + ref.replace(/"/g, '') + '"]');
-  if (!el) {{
-    return {{ ok: false, error: '未找到元素编号 ' + ref + '，请先调用 browser_snapshot 刷新页面元素。' }};
-  }}
-  try {{
-    el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
-  }} catch (_e) {{}}
-  el.focus();
-  const tag = el.tagName.toLowerCase();
-  if (tag === 'input' || tag === 'textarea') {{
-    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-    const nextVal = shouldClear ? value : (String(el.value || '') + value);
-    if (descriptor && descriptor.set) {{
-      descriptor.set.call(el, nextVal);
-    }} else {{
-      el.value = nextVal;
-    }}
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }} else if (tag === 'select') {{
-    el.value = value;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }} else if (el.isContentEditable) {{
-    if (shouldClear) {{
-      el.textContent = value;
-    }} else {{
-      el.textContent = String(el.textContent || '') + value;
-    }}
-    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: value, inputType: 'insertText' }}));
-  }} else {{
-    return {{ ok: false, error: '元素 ' + ref + ' (' + tag + ') 不支持文本输入。' }};
-  }}
-  if (shouldSubmit) {{
-    const keyOpts = {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }};
-    el.dispatchEvent(new KeyboardEvent('keydown', keyOpts));
-    el.dispatchEvent(new KeyboardEvent('keypress', keyOpts));
-    el.dispatchEvent(new KeyboardEvent('keyup', keyOpts));
-    if (el.form) {{
-      if (typeof el.form.requestSubmit === 'function') {{
-        try {{ el.form.requestSubmit(); }} catch (_e) {{ el.form.submit(); }}
-      }} else {{
-        try {{ el.form.submit(); }} catch (_e) {{}}
-      }}
-    }}
-  }}
-  return {{
-    ok: true,
-    ref,
-    tag,
-    submitted: shouldSubmit
-  }};
-}})();
-"""
+    return _target_script(ref) + f"""
+      const value = {json.dumps(str(text or ""))};
+      const shouldClear = {json.dumps(bool(clear))};
+      const shouldSubmit = {json.dumps(bool(submit))};
+    """ + r"""
+      if (el.readOnly) return {ok:false,error:'输入框只读，未填写。'};
+      const field = tag === 'textarea' || (tag === 'input' &&
+        !/^(button|submit|reset|image|checkbox|radio|file|hidden|range|color)$/.test(el.type));
+      if (!field && tag !== 'select' && !el.isContentEditable)
+        return {ok:false,error:'元素 '+ref+' ('+tag+') 不支持文本输入，请从最新快照选择输入框。'};
+      el.focus({preventScroll:true});
+      if (!valid() || disabled(el) || el.readOnly || document.activeElement !== el)
+        return {ok:false,error:'输入框已变化或未获得焦点，未填写。'};
+      let expected;
+      if (tag === 'select') {
+        const options = [...el.options].filter(o => !o.matches(':disabled'));
+        let matches = options.filter(o => o.value === value);
+        if (!matches.length) matches = options.filter(o => o.label.trim() === value.trim());
+        if (matches.length !== 1) return {ok:false,error:'未找到唯一可用的下拉选项，未修改。'};
+        el.selectedIndex = matches[0].index;
+        expected = matches[0].value;
+      } else if (field) {
+        const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        expected = shouldClear ? value : el.value + value;
+        if (el.maxLength >= 0 && expected.length > el.maxLength)
+          return {ok:false,error:'文字超过输入框长度限制，未填写。'};
+        Object.getOwnPropertyDescriptor(proto,'value').set.call(el,expected);
+      } else {
+        expected = shouldClear ? value : el.textContent + value;
+        el.textContent = expected;
+      }
+      const form = el.form;
+      let submitted = false;
+      const mark = () => { submitted = true; };
+      const opts = {key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true};
+      const key = type => el.dispatchEvent(new KeyboardEvent(type,opts));
+      form?.addEventListener('submit',mark,true);
+      try {
+        // Some forms submit from input/change, before an Enter key is needed.
+        el.dispatchEvent(new InputEvent('input',{bubbles:true,data:value,inputType:'insertText'}));
+        if (!submitted && !el.isContentEditable && valid())
+          el.dispatchEvent(new Event('change',{bubbles:true}));
+        if (submitted) return {ok:true,ref,tag,submitted,enter:false};
+        if (!valid() || disabled(el) || (el.isContentEditable ? el.textContent : el.value) !== expected)
+          return {ok:false,error:'填写后控件内容已变化，未继续按回车。请检查最新快照。'};
+        if (!shouldSubmit) return {ok:true,ref,tag,submitted:false};
+        if (document.activeElement !== el || el.form !== form)
+          return {ok:false,error:'已填写，焦点或表单已变化，未按回车。请检查页面结果。'};
+        const fallback = key('keydown') && !submitted && valid() && key('keypress');
+        if (!submitted && valid()) key('keyup');
+        if (form && fallback && !submitted && valid() && el.form === form &&
+            document.activeElement === el && el.value === expected && !disabled(el)) {
+          HTMLFormElement.prototype.requestSubmit.call(form);
+          if (!submitted) return {ok:false,error:'表单未通过页面校验，未提交。请检查必填项。'};
+        }
+      } finally {
+        form?.removeEventListener('submit',mark,true);
+      }
+      return {ok:true,ref,tag,submitted,enter:true};
+    })()"""
 
 
 def build_scroll_js(direction: str = "down", amount: int = 600) -> str:
@@ -625,49 +738,18 @@ def build_scroll_js(direction: str = "down", amount: int = 600) -> str:
     if norm_dir not in {"down", "up", "top", "bottom"}:
         norm_dir = "down"
     safe_amount = max(100, min(int(amount), 4000))
-    return f"""
-(() => {{
-  const dir = {json.dumps(norm_dir)};
-  const amount = {safe_amount};
-  const findScroller = () => {{
-    const doc = document.scrollingElement || document.documentElement || document.body;
-    if (doc && doc.scrollHeight > doc.clientHeight + 20) return doc;
-    let best = doc;
-    let bestArea = 0;
-    for (const el of document.querySelectorAll('main, article, section, div')) {{
-      const st = window.getComputedStyle(el);
-      if (!st || !/auto|scroll|overlay/.test(st.overflowY)) continue;
-      if (el.scrollHeight <= el.clientHeight + 20) continue;
-      const area = el.clientWidth * el.clientHeight;
-      if (area > bestArea) {{
-        bestArea = area;
-        best = el;
-      }}
-    }}
-    return best;
-  }};
-  const scroller = findScroller();
-  const before = scroller ? scroller.scrollTop : window.scrollY;
-  if (scroller === document.scrollingElement || scroller === document.documentElement || scroller === document.body) {{
-    if (dir === 'top') window.scrollTo(0, 0);
-    else if (dir === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight);
-    else if (dir === 'up') window.scrollBy(0, -amount);
-    else window.scrollBy(0, amount);
-  }} else if (scroller) {{
-    if (dir === 'top') scroller.scrollTop = 0;
-    else if (dir === 'bottom') scroller.scrollTop = scroller.scrollHeight;
-    else if (dir === 'up') scroller.scrollTop = Math.max(0, scroller.scrollTop - amount);
-    else scroller.scrollTop = scroller.scrollTop + amount;
-  }}
-  const after = scroller ? scroller.scrollTop : window.scrollY;
-  const maxScroll = scroller ? Math.max(0, scroller.scrollHeight - scroller.clientHeight) : 0;
-  return {{
-    ok: true,
-    direction: dir,
-    before: Math.round(before),
-    after: Math.round(after),
-    maxScroll: Math.round(maxScroll),
-    atBottom: after >= maxScroll - 4
-  }};
-}})();
-"""
+    return "(() => {" + _SCROLLER_JS + f"""
+      const dir = {json.dumps(norm_dir)};
+      const amount = {safe_amount};
+    """ + r"""
+      const scroller = findScroller();
+      const before = scroller.scrollTop;
+      const maxScroll = Math.max(0,scroller.scrollHeight-scroller.clientHeight);
+      const top = dir === 'top' ? 0 : dir === 'bottom' ? maxScroll : before + (dir === 'up' ? -amount : amount);
+      scroller.scrollTo({top,behavior:'instant'});
+      const after = scroller.scrollTop;
+      if (scroller !== doc && (after <= 0 || after >= maxScroll-4))
+        scroller.scrollIntoView({block:after <= 0 ? 'start' : 'end',inline:'nearest',behavior:'instant'});
+      return {ok:true,direction:dir,before:Math.round(before),after:Math.round(after),
+              maxScroll:Math.round(maxScroll),atBottom:after >= maxScroll-4};
+    })()"""

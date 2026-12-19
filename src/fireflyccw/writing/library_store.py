@@ -26,6 +26,8 @@ from fireflyccw.writing.journal_metrics import (
 from fireflyccw.writing.literature_settings import _path_lock, validate_key
 from fireflyccw.writing.word_reader import is_docx_path
 from fireflyccw.writing.library_attachments import attachment_kind, order_attachments
+from fireflyccw.writing.library_metadata import is_placeholder_title
+from fireflyccw.writing.translation_attachment import translation_html
 
 
 LIBRARY_DIR_NAME = "literature_library"
@@ -118,10 +120,14 @@ def _json_objects(value: list[dict] | None) -> str:
 
 
 def _write_json_atomic(path: Path, data: dict) -> None:
+    _write_text_atomic(path, json_text(data))
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.stem}-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json_text(data))
+            stream.write(content)
         os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -229,6 +235,18 @@ class LiteratureLibraryStore:
                 CREATE TABLE IF NOT EXISTS primary_attachments (
                     item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
                     attachment_id TEXT NOT NULL UNIQUE REFERENCES attachments(id) ON DELETE CASCADE
+                );
+                CREATE TABLE IF NOT EXISTS translation_attachments (
+                    original_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,
+                    attachment_id TEXT UNIQUE REFERENCES attachments(id) ON DELETE SET NULL,
+                    mode TEXT NOT NULL DEFAULT 'bilingual',
+                    page_count INTEGER NOT NULL DEFAULT 0,
+                    pending INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE IF NOT EXISTS translation_drafts (
+                    original_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+                    page_number INTEGER NOT NULL, blocks_json TEXT NOT NULL,
+                    PRIMARY KEY(original_id, page_number)
                 );
                 CREATE TABLE IF NOT EXISTS sync_fields (
                     item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
@@ -970,9 +988,28 @@ class LiteratureLibraryStore:
                 current[key] != original[key] for key in ("title", "doi", "attachments")
             ):
                 return []
-            changes = {key: value for key, value in values.items() if value and not current.get(key)}
+            placeholder_title = is_placeholder_title(current.get("title", ""), current)
+            changes = {}
+            for key, value in values.items():
+                if not value:
+                    continue
+                if key == "title":
+                    if placeholder_title and not is_placeholder_title(str(value), current):
+                        changes[key] = value
+                elif key == "item_type":
+                    if (current.get("item_type") in ("", "journalArticle")
+                            and value in ("manuscript", "preprint")
+                            and (current.get("metadata_sources") or {}).get("item_type") != "手动"):
+                        changes[key] = value
+                elif not current.get(key):
+                    changes[key] = value
             if changes:
                 fields = dict(changes)
+                if "title" in fields and current.get("title_zh"):
+                    old_zh = current["title_zh"].strip()
+                    if old_zh == current["title"].strip() or is_placeholder_title(old_zh, current):
+                        fields["title_zh"] = ""
+                        fields["title_zh_source"] = ""
                 if "authors" in fields and current.get("first_author"):
                     fields["first_author"] = current["first_author"]
                 self._save_item(fields, current)
@@ -1001,14 +1038,25 @@ class LiteratureLibraryStore:
             item = decode_row(row)
             for field in ("title", "title_zh"):
                 item[field] = clean_scientific_markup(item[field])
-            item.update(is_read=bool(item["is_read"]), trashed=bool(item["trashed"]), attachments=[], collection_ids=[])
+            item.update(
+                is_read=bool(item["is_read"]), trashed=bool(item["trashed"]),
+                attachments=[], collection_ids=[],
+                annotation_count=0, has_reading_card=False, glossary_count=0,
+            )
             items[item["id"]] = item
         ids = list(items)
         for start in range(0, len(ids), 500):
             batch = ids[start:start + 500]
-            where = f"WHERE item_id IN ({','.join('?' for _ in batch)}) ORDER BY rowid"
-            for row in self.db.execute("SELECT * FROM attachments " + where, batch):
-                items[row["item_id"]]["attachments"].append(dict(row))
+            placeholders = ",".join("?" for _ in batch)
+            where = f"WHERE item_id IN ({placeholders}) ORDER BY rowid"
+            for row in self.db.execute(
+                """SELECT a.*, (SELECT original_id FROM translation_attachments WHERE attachment_id=a.id)
+                   AS translation_of FROM attachments a """ + where, batch,
+            ):
+                file = dict(row)
+                if not file["translation_of"]:
+                    del file["translation_of"]
+                items[row["item_id"]]["attachments"].append(file)
             preferred = dict(self.db.execute("SELECT item_id,attachment_id FROM primary_attachments " + where, batch))
             for key in batch:
                 items[key]["primary_attachment_id"] = order_attachments(
@@ -1016,6 +1064,24 @@ class LiteratureLibraryStore:
                 )
             for row in self.db.execute("SELECT * FROM item_collections " + where, batch):
                 items[row["item_id"]]["collection_ids"].append(row["collection_id"])
+            for item_id, total in self.db.execute(
+                f"SELECT item_id, COUNT(*) FROM pdf_annotations WHERE item_id IN ({placeholders}) GROUP BY item_id",
+                batch,
+            ):
+                if item_id in items:
+                    items[item_id]["annotation_count"] = int(total)
+            for item_id, sections_json in self.db.execute(
+                f"SELECT item_id, sections_json FROM reading_cards WHERE item_id IN ({placeholders})",
+                batch,
+            ):
+                if item_id in items and sections_json and sections_json.strip() not in ("{}", "[]"):
+                    items[item_id]["has_reading_card"] = True
+            for item_id, total in self.db.execute(
+                f"SELECT item_id, COUNT(*) FROM pdf_glossary WHERE item_id IN ({placeholders}) GROUP BY item_id",
+                batch,
+            ):
+                if item_id in items:
+                    items[item_id]["glossary_count"] = int(total)
         return list(items.values())
 
     def get_item(self, item_id: str) -> dict | None:
@@ -1033,7 +1099,7 @@ class LiteratureLibraryStore:
 
     def _item_page(self, *, view: str = "all", collection_id: str = "", source_id: str = "",
                    query: str = "", journal: str = "", quartile: str = "", project_id: str = "",
-                   year_from=None, year_to=None, read_status="", attachment="", sort="",
+                   year_from=None, year_to=None, read_status="", attachment="", item_type="", sort="",
                    limit: int = 200, offset: int = 0, count=False, ids_only=False):
         if view not in VIEWS:
             raise ValueError("文献视图必须为 all、recent、read、unread、unfiled 或 trash。")
@@ -1058,6 +1124,12 @@ class LiteratureLibraryStore:
         if read_status in ("read", "unread"):
             clauses.append("i.is_read=?")
             params.append(read_status == "read")
+        if item_type:
+            if item_type == "in_review":
+                clauses.append("i.item_type IN ('manuscript','preprint')")
+            else:
+                clauses.append("i.item_type=?")
+                params.append(item_type)
         if attachment in ("any", "none", "pdf"):
             check = "NOT EXISTS" if attachment == "none" else "EXISTS"
             pdf = " AND (a.mime_type='application/pdf' OR a.filename LIKE '%.pdf')" if attachment == "pdf" else ""
@@ -1531,8 +1603,127 @@ class LiteratureLibraryStore:
         row = self.db.execute(sql + " ORDER BY updated_at DESC,rowid DESC LIMIT 1", params).fetchone()
         return decode_row(row) if row else None
 
+    def sync_translation_attachments(self) -> int:
+        """Backfill older libraries and retry failed writes. Respect explicit attachment deletions."""
+        rows = self.db.execute("""
+            SELECT DISTINCT p.attachment_id FROM pdf_translations p
+            JOIN attachments a ON a.id=p.attachment_id
+            LEFT JOIN translation_attachments t ON t.original_id=p.attachment_id
+            WHERE t.original_id IS NULL
+            UNION SELECT original_id FROM translation_attachments WHERE pending=1
+        """).fetchall()
+        failed = 0
+        for (original_id,) in rows:
+            try:
+                self.save_translation_attachment(original_id, pending_only=True)
+            except (OSError, ValueError):
+                failed += 1
+        return failed
+
+    def save_translation_attachment(self, original_id: str, mode: str = "", page_count: int = 0,
+                                    *, pending_only: bool = False) -> dict | None:
+        if mode not in ("", "bilingual", "translated") or page_count < 0:
+            raise ValueError("无效的译文阅读模式或页数。")
+        # Serialize snapshot and replace across independent page workers for this library.
+        with transaction(self.db):
+            original = self.get_attachment(original_id)
+            if not original or not attachment_kind(original):
+                return None
+            link = self.db.execute(
+                "SELECT * FROM translation_attachments WHERE original_id=?", (original_id,),
+            ).fetchone()
+            if pending_only and link and not link["pending"]:
+                return None
+            mode = mode or (link["mode"] if link else "bilingual")
+            page_count = page_count or (link["page_count"] if link else 0)
+            item_id = original["item_id"]
+            folder = self._managed_dir(item_id)
+            folder.mkdir(exist_ok=True)
+            existing = self.get_attachment(link["attachment_id"]) if link and link["attachment_id"] else None
+            if existing:
+                path = Path(existing["file_path"])
+                if (existing["link_mode"] != "managed" or existing["item_id"] != item_id
+                        or path.parent != folder or path.suffix != ".html"):
+                    raise ValueError("译文附件路径无效。")
+                if (not link["pending"] and link["mode"] == mode and link["page_count"] == page_count
+                        and path.is_file()):
+                    return existing
+                file_id = existing["id"]
+            else:
+                file_id = uuid4().hex
+                stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", PureWindowsPath(original["filename"]).stem)
+                path = folder / f"译文-{stem[:60]}-{file_id[:8]}.html"
+                if path.exists():
+                    raise FileExistsError(path)
+
+            # Legacy libraries can have multiple layout versions of the same page.
+            pages = {}
+            for row in self.db.execute(
+                """SELECT page_number,source_text,translated_text,blocks_json FROM pdf_translations
+                   WHERE attachment_id=? ORDER BY page_number,updated_at DESC,rowid DESC""", (original_id,),
+            ):
+                if row["page_number"] not in pages:
+                    pages[row["page_number"]] = decode_row(row)
+            completed = len(pages)
+            for row in self.db.execute(
+                "SELECT page_number,blocks_json FROM translation_drafts WHERE original_id=?", (original_id,),
+            ):
+                pages.setdefault(row["page_number"], {**decode_row(row), "partial": True})
+            pages = dict(sorted(pages.items()))
+            total = f"/{page_count}" if page_count else ""
+            progress = f"已译 {completed}{total} 页"
+            if len(pages) > completed:
+                progress += f" · 另有 {len(pages) - completed} 页部分译文"
+            paper_title = self.db.execute(
+                "SELECT COALESCE(NULLIF(title_zh,''),title) FROM items WHERE id=?", (item_id,),
+            ).fetchone()[0]
+            content = translation_html(clean_scientific_markup(paper_title), original["filename"], pages, mode, progress)
+            _write_text_atomic(path, content)
+            title = f"译文 · {progress} · {PureWindowsPath(original['filename']).stem}"
+            file = self._write_attachment(
+                item_id, str(path), title=title, mime_type="text/html", link_mode="managed",
+                source_id=None, external_key="", attachment_id=file_id,
+            )
+            self.db.execute(
+                """INSERT INTO translation_attachments(original_id,attachment_id,mode,page_count,pending)
+                   VALUES (?,?,?,?,0) ON CONFLICT(original_id) DO UPDATE SET
+                   attachment_id=excluded.attachment_id,mode=excluded.mode,page_count=excluded.page_count,pending=0""",
+                (original_id, file_id, mode, page_count),
+            )
+            return file
+
+    def _queue_translation_attachment(self, original_id, page_count):
+        self.db.execute(
+            """INSERT INTO translation_attachments(original_id,page_count)
+               SELECT id,? FROM attachments WHERE id=?
+               ON CONFLICT(original_id) DO UPDATE SET pending=1,
+               page_count=CASE WHEN excluded.page_count>0 THEN excluded.page_count ELSE page_count END""",
+            (page_count, original_id),
+        )
+
+    def _flush_translation_attachment(self, original_id):
+        # Keep the page cache even if an external application locks the exported file.
+        try:
+            self.save_translation_attachment(original_id, pending_only=True)
+        except OSError:
+            pass  # Retried and reported by sync_translation_attachments on library refresh.
+
+    def save_translation_draft(self, original_id, page_number, page_count, blocks):
+        """Keep partial blocks out of the completed-page cache used to skip pages on resume."""
+        with transaction(self.db):
+            if not self.get_attachment(original_id) or self.get_pdf_translation(original_id, page_number):
+                return
+            self.db.execute(
+                """INSERT INTO translation_drafts(original_id,page_number,blocks_json) VALUES (?,?,?)
+                   ON CONFLICT(original_id,page_number) DO UPDATE SET blocks_json=excluded.blocks_json""",
+                (original_id, page_number, _json_objects(blocks)),
+            )
+            self._queue_translation_attachment(original_id, page_count)
+        self._flush_translation_attachment(original_id)
+
     def save_pdf_translation(self, attachment_id: str, page_number: int, *, source_hash: str, source_text: str,
-                             translated_text: str, blocks: list[dict] | None = None, model_label: str = "") -> dict:
+                             translated_text: str, blocks: list[dict] | None = None, model_label: str = "",
+                             page_count: int = 0) -> dict:
         attachment_id = _required(attachment_id, "attachment_id")
         source_hash = _required(source_hash, "source_hash")
         if type(page_number) is not int or page_number < 0:
@@ -1551,7 +1742,12 @@ class LiteratureLibraryStore:
                 "DELETE FROM pdf_translations WHERE attachment_id=? AND page_number=? AND source_hash!=?",
                 (attachment_id, page_number, source_hash),
             )
-            return self.get_pdf_translation(attachment_id, page_number, source_hash=source_hash)
+            saved = self.get_pdf_translation(attachment_id, page_number, source_hash=source_hash)
+            self.db.execute("DELETE FROM translation_drafts WHERE original_id=? AND page_number=?",
+                            (attachment_id, page_number))
+            self._queue_translation_attachment(attachment_id, page_count)
+        self._flush_translation_attachment(attachment_id)
+        return saved
 
     def list_translated_pages(self, attachment_id: str) -> list[int]:
         return [row[0] for row in self.db.execute(
@@ -1647,6 +1843,12 @@ class LiteratureLibraryStore:
             for field, origin in old.get("metadata_sources", {}).items():
                 if origin == "手动" or not data.get(field):
                     data.pop(field, None)
+                elif field == "title" and not is_placeholder_title(old.get("title", ""), old) and is_placeholder_title(str(data.get("title", ""))):
+                    data.pop("title", None)
+                elif field == "item_type" and old.get("item_type") in ("manuscript", "preprint") and data.get("item_type") in ("", "journalArticle") and not data.get("volume") and not data.get("pages"):
+                    data.pop("item_type", None)
+            if not is_placeholder_title(old.get("title", ""), old) and is_placeholder_title(str(data.get("title", ""))):
+                data.pop("title", None)
             if old["title_zh"] and old["title_zh_source"] in ("ai", "manual"):
                 data.pop("title_zh", None)
             for field in ("abstract_zh", "ai_summary"):

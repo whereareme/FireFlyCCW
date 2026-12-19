@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from .chat_network import REFERENCE_NOTICE, ChatMemoryNetwork
 from .code_ledger import open_code_ledger
@@ -92,6 +92,19 @@ def latest_user_message(messages):
         if isinstance(message, HumanMessage)
         and message.additional_kwargs.get("lc_source") != "summarization"
     ), None)
+
+
+def performance_feedback(messages, query):
+    """A short delivery note after a recitation takes precedence over old concerns."""
+    if not re.fullmatch(r"(?:太|有点|还是|感觉)?(?:没力气|没劲|没气势|太平淡|不够有力|再有力点|大声点|再来一遍)[呀啊了。！!～~]*", query.strip()):
+        return ""
+    if len(messages) < 3:
+        return ""
+    prompt, reply = messages[-3:-1]
+    if (isinstance(prompt, HumanMessage) and isinstance(reply, AIMessage) and not reply.tool_calls
+            and re.search(r"台词|念一下|念一遍|念出|朗读|喊一|喊出|大声说|跟我说|说一遍|说一句|复读", message_text(prompt))):
+        return "对方在点评刚才那句的表现。按他的要求重新说原句，加强语气，别附加解释或转去询问身体状况。"
+    return ""
 
 
 def append_system_context(request, text):
@@ -250,6 +263,8 @@ class ChatMemoryMiddleware(AgentMiddleware):
             if user is None:
                 return request
             query = message_text(user)
+            if feedback := performance_feedback(request.messages, query):
+                return append_system_context(request, feedback)
             key = (user.id, query)
             path = Path(self.data_root) / "memory" / "chat_network.sqlite"
             intent = classify_chat_intent(query, len(request.messages))

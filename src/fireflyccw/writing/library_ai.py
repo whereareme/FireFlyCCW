@@ -511,9 +511,20 @@ def _paragraph_chunks(paragraphs):
         yield chunk
 
 
-def _translate_chunk(model, chunk, on_usage):
-    text = _translate(model, '逐段完整翻译以下论文正文和小标题。保留每个原始 index，不合并、不拆分。'
-                      '只返回严格 JSON：{"blocks":[{"index":0,"translation":"中文译文"}]}', chunk, on_usage)
+def translate_web_paragraphs(model, paragraphs: list[str], title: str = "") -> list[dict]:
+    """Use the aligned paragraph translator without adding markers to web text."""
+    chunk = [{"index": i, "source": text} for i, text in enumerate(paragraphs)]
+    return _translate_chunk(model, chunk, None, web_title=title)
+
+
+def _translate_chunk(model, chunk, on_usage, *, web_title=None):
+    instruction = "逐段完整翻译以下论文正文和小标题。"
+    data = chunk
+    if web_title is not None:
+        instruction = "逐段完整翻译网页正文和标题，参考页面标题统一术语。保留专名、数字、单位和引用，不翻译网址、邮箱或标识符。"
+        data = {"page_title": web_title[:500], "blocks": chunk}
+    text = _translate(model, instruction + '保留每个原始 index，不合并、不拆分。'
+                      '只返回严格 JSON：{"blocks":[{"index":0,"translation":"中文译文"}]}', data, on_usage)
     rows = _parse_json_object(text).get("blocks")
     translations = {}
     if isinstance(rows, list):
@@ -548,7 +559,7 @@ def _cached_pdf_translation(store, attachment_id, info):
 def _save_pdf_translation(store, attachment_id, info, raw_text, result):
     try:
         store.save_pdf_translation(attachment_id, info["page_number"], source_hash=info["source_hash"],
-                                   source_text=raw_text, **result)
+                                   source_text=raw_text, page_count=info.get("page_count", 0), **result)
     except Exception:
         raise LibraryAiError("无法保存 PDF 页译文，请检查附件是否仍在文献库中。") from None
     return {**info, "cached": False, **result}
@@ -785,6 +796,7 @@ def translate_docx_page(model, page_data: dict, *, paper_title: str = "", prev_t
                 if (result := _docx_translation(b, by_id.get(b["id"], {})))}
 
     chunks = list(_docx_chunks(page_data["blocks"]))
+    sources = {block["id"]: block["text"] for block in page_data["blocks"] if "text" in block}
     translated = {}
     for index, chunk in enumerate(chunks, 1):
         results = request(chunk)
@@ -795,6 +807,7 @@ def translate_docx_page(model, page_data: dict, *, paper_title: str = "", prev_t
             if key not in results:
                 raise LibraryAiError("模型未返回完整的 Word 译文，请重试。")
             result = results[key]
+            result["source"] = sources[key]
             if key in translated:
                 separator = "\n" if block["kind"] == "table" else " "
                 result["translation"] = translated[key]["translation"] + separator + result["translation"]
@@ -1046,19 +1059,22 @@ def translate_pdf_layout_blocks(model, store, attachment: dict, layout_page: dic
     parts = {}
     with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
         futures = {pool.submit(translate_group, i): i for i in range(len(chunks))}
-        for future in as_completed(futures):
+        for completed, future in enumerate(as_completed(futures), 1):
             for block_id, translation in future.result():
                 # A long paragraph can span requests that finish in any order.
                 group = parts.setdefault(block_id, {})
                 group[futures[future]] = translation
                 by_id[block_id]["translation"] = " ".join(group[i] for i in sorted(group))
             # A single request already produces the complete page in the done event.
-            if on_partial is not None and len(chunks) > 1:
+            if len(chunks) > 1:
                 partial_blocks = [dict(block) for block in output_blocks if block["translation"]]
-                try:
-                    on_partial(partial_blocks)
-                except Exception:
-                    pass
+                if completed < len(chunks):
+                    store.save_translation_draft(attachment_id, page_number, page_count, partial_blocks)
+                if on_partial is not None:
+                    try:
+                        on_partial(partial_blocks)
+                    except Exception:
+                        pass
 
     translated_text = _layout_text(output_blocks)
     result = {"blocks": output_blocks, "translated_text": translated_text, "model_label": model_label}

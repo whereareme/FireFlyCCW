@@ -31,7 +31,8 @@ from fireflyccw.browser.dom_scripts import (
     build_type_ref_js,
 )
 from fireflyccw.browser.tools import format_snapshot_for_model
-from fireflyccw.browser.video_share import ShareHistory, group_script
+from fireflyccw.browser import video_watch
+from fireflyccw.browser.video_share import ShareHistory, group_script, share_script
 from fireflyccw.browser.window import BrowserTabRecord
 
 
@@ -137,6 +138,7 @@ def snapshot(text="正文"):
 @pytest.fixture
 def browser(app, monkeypatch):
     window = Signals()
+    window.media_engine = Mock()
     view = Signals()
     page = Mock()
     rec = BrowserTabRecord("t1", "ai", view, page, title="示例", url="https://example.org/")
@@ -300,6 +302,95 @@ def test_close_browser_and_exact_tabs(profile_browser):
     assert not window.is_user_visible() and window.list_tabs() == [window.get_tab(task)]
 
 
+@pytest.fixture
+def local_page(profile_browser, app):
+    controller, _ = profile_browser
+    window = controller.ensure_window()
+    tab = window.create_tab(owner="ai", activate=True, load_start_page=False)
+    window.ensure_silent_ready()
+    loaded = []
+    tab.page.loadFinished.connect(loaded.append)
+
+    def load(html):
+        tab.page.setHtml("<!doctype html>" + html, QUrl("https://example.org/"))
+        pump_until(app, lambda: loaded, timeout=5)
+        return controller.ai_snapshot(tab_id=tab.tab_id)
+
+    return controller, load, lambda source: controller.eval_tab_js(tab.tab_id, source)
+
+
+def test_browser_ref_rejects_covered_disabled_and_replaced_controls(local_page):
+    controller, load, js = local_page
+    page = load("""
+      <button disabled>停用</button><button id="save" onclick="window.saved=true">保存</button>
+      <div id="mask" style="position:fixed;inset:0;background:white"></div>
+    """)
+    disabled, save = [item["ref"] for item in page["elements"]]
+    with pytest.raises(BrowserActionError, match="禁用"):
+        controller.ai_click(disabled)
+    with pytest.raises(BrowserActionError, match="遮挡"):
+        controller.ai_click(save)
+    js("mask.remove(), document.querySelector('button').remove()")
+    assert controller.ai_snapshot()["elements"][0]["ref"] == save
+    js("save.textContent='删除'")
+    with pytest.raises(BrowserActionError, match="失效"):
+        controller.ai_click(save)
+    fresh = controller.ai_snapshot()["elements"][0]["ref"]
+    assert fresh not in (save, disabled)
+    js("save.replaceWith(save.cloneNode(true))")
+    with pytest.raises(BrowserActionError, match="失效"):
+        controller.ai_click(fresh)
+    assert not js("Boolean(window.saved)")
+
+
+def test_browser_fill_select_and_submit_once(local_page):
+    controller, load, js = local_page
+    page = load("""
+      <form onsubmit="window.sent++;return false">
+        <label for="query">关键词</label><input id="query"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.form.requestSubmit()}">
+        <select><option value="a">选项甲</option><option value="b">选项乙</option></select>
+        <textarea readonly>原文</textarea>
+      </form><script>window.sent=0</script>
+    """)
+    refs = {item["tag"]: item["ref"] for item in page["elements"]}
+    assert "关键词" in format_snapshot_for_model(page)
+    with pytest.raises(BrowserActionError, match="只读"):
+        controller.ai_type(refs["textarea"], "不应写入")
+    with pytest.raises(BrowserActionError, match="下拉选项"):
+        controller.ai_type(refs["select"], "无此项")
+    assert js("document.querySelector('select').value") == "a"
+    controller.ai_type(refs["select"], "选项乙")
+    assert js("document.querySelector('select').value") == "b"
+    result = controller.ai_type(refs["input"], "检索内容", submit=True)
+    assert "触发表单提交" in format_snapshot_for_model(result) and js("window.sent") == 1
+    js("query.onkeydown=null, query.required=true")
+    with pytest.raises(BrowserActionError, match="未通过"):
+        controller.ai_type(refs["input"], "", submit=True)
+    assert js("window.sent") == 1
+    js("query.onchange=()=>query.form.requestSubmit()")
+    result = controller.ai_type(refs["input"], "自动提交", submit=True)
+    assert result["typed"]["submitted"] and not result["typed"]["enter"] and js("window.sent") == 2
+
+
+def test_browser_scroll_reads_current_list_and_navigation_tracks_popup(local_page):
+    controller, load, _ = local_page
+    page = load("""
+      <a href="about:blank" target="_blank">新标签</a>
+      <button onclick="history.pushState({},'', '/next')">详情</button>
+      <main style="overflow:auto;height:100vh">""" + "".join(f"<p>row-{i:04d}</p>" for i in range(550)) + "</main>")
+    refs = {item["tag"]: item["ref"] for item in page["elements"]}
+    bottom = controller.ai_scroll("bottom")
+    assert bottom["snapshot"]["scrollY"] == bottom["scroll"]["after"] > 0
+    assert "row-0549" in bottom["snapshot"]["text"] and "row-0000" not in bottom["snapshot"]["text"]
+    assert "100%" in format_snapshot_for_model(bottom)
+    popup = controller.ai_click(refs["a"])
+    assert len(popup["opened_tabs"]) == 1 and "browser_switch_tab" in format_snapshot_for_model(popup)
+    assert controller.ai_click(refs["button"])["url"] == "https://example.org/next"
+    assert controller.ai_back()["url"] == "https://example.org/"
+    assert controller.ai_switch_tab(page["tab_id"])["snapshot"]["elements"]
+
+
 def test_video_icons_rediscover_controls_after_dom_replacement(profile_browser, app):
     controller, _ = profile_browser
     window = controller.ensure_window()
@@ -392,6 +483,101 @@ def test_video_comment_uses_only_the_current_top_level_editor(profile_browser, a
     assert controller.eval_tab_js(record.tab_id, "[question.innerText, window.sent]") == ["", [args["text"]]]
 
 
+def test_video_next_without_tab_opens_recommendations_and_reports_partial_view(profile_browser, monkeypatch):
+    controller, _ = profile_browser
+    result = {"tab_id": "tab", "snapshot": {"feed": {"video_id": "123", "caption": "日照落日"},
+              "video": {"readyState": 4}, "text": "其他推荐和评论"}}
+    open_tab = Mock(return_value=result)
+    monkeypatch.setattr(controller, "ai_open", open_tab)
+    monkeypatch.setattr(controller, "_watch_video", lambda *a, **kw: {
+        **result, "playback": dict(watched=6, covered=7.54, duration=13.12, complete=False, stalled=False)})
+    tool = next(t for t in browser_tools(controller) if t.name == "browser_video")
+    report = tool.invoke({"action": "next"})
+    assert open_tab.call_args.args == ("https://www.douyin.com/?recommend=1",)
+    assert "7.54/13.12" in report and "只播放了部分" in report and "未取得画面" in report
+    assert "日照落日" in report and "其他推荐和评论" not in report
+
+
+def test_video_watch_counts_only_distinct_played_sections(profile_browser, monkeypatch):
+    controller, _ = profile_browser
+    clock = Mock()
+    now = 0
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(video_watch, "time", clock)
+
+    def wait(ms):
+        nonlocal now
+        now += ms / 1000
+
+    def read(resume):
+        if not now:
+            return {"unavailable": True}
+        return dict(playing=True, position=(now + 1.4) % 2, rate=1, loop=True, duration=2)
+
+    result = video_watch.observe(1, read, wait)
+    assert not result["stalled"] and len(result["ranges"]) == 2
+    assert video_watch.played_interval(read(False), {**read(False), "seeking": True}, 1) == 0
+    assert video_watch.played_interval(dict(playing=True, position=1), dict(position=7), 0.4) == 0
+
+    current = {"tab_id": "tab", "snapshot": {"feed": {"video_id": "123"}, "video": {"readyState": 4}}}
+    monkeypatch.setattr(controller, "_snapshot", lambda *args, **kw: current)
+    observations = iter([result, result, {**result, "ranges": [(0, 2)]}])
+    monkeypatch.setattr("fireflyccw.browser.controller.observe", lambda *args: next(observations).copy())
+
+    def watch():
+        return controller._watch_video(current, None, seconds=1, frames=False)["playback"]
+
+    first, replay, rest = watch(), watch(), watch()
+    assert first["covered"] == replay["covered"] == first["watched"]
+    assert not replay["complete"] and rest["complete"]
+
+
+def test_video_detail_share_scrolls_to_trigger_and_checks_login(profile_browser, app):
+    controller, _ = profile_browser
+    window = controller.ensure_window()
+    record = window.create_tab(owner="ai", activate=True, load_start_page=False)
+    window.ensure_silent_ready()
+    loaded = []
+    record.page.loadFinished.connect(loaded.append)
+    record.page.setHtml("""
+      <div id="scroller" style="height:300px;overflow:auto">
+        <div data-e2e="video-detail">
+          <video style="height:280px;width:420px"></video>
+          <button hidden data-e2e="video-player-share">无效入口</button>
+          <div data-e2e="detail-video-info">
+            <h1>日照落日</h1>
+            <div data-e2e="video-share-icon-container">
+              <button data-popupid="popup" onmouseover="picker.hidden=false">菜单</button><span>7.7万</span>
+            </div>
+          </div>
+          <div data-e2e="user-info"><a></a><a>作者</a></div>
+          <div data-e2e="comment-item" style="height:300px"><button aria-label="分享">评论</button></div>
+        </div>
+      </div>
+      <div id="picker" hidden data-e2e="video-share-container">
+        <div>分享给朋友</div><div><span>交流群</span><button>发送</button></div>
+      </div>
+    """, QUrl("https://www.douyin.com/video/123"))
+    pump_until(app, lambda: loaded, timeout=5)
+
+    def evaluate(source):
+        return controller.eval_tab_js(record.tab_id, source)
+
+    feed = evaluate(build_snapshot_js())["feed"]
+    assert feed["caption"] == "日照落日" and feed["author"] == "作者"
+    assert feed["controls"]["share"]["ref"] == "v123-share"
+    assert not evaluate(share_script("124", "", "hover"))["ok"]
+    assert evaluate("scroller.scrollTop") == 0
+    controller._run_js(record.tab_id, share_script("123", "", "hover"), hover_target=True,
+                       timeout=5, cancel_event=None)
+    assert evaluate("scroller.scrollTop") > 0
+    assert evaluate(share_script("123", "交流群", "read"))["count"] == 1
+    evaluate("picker.innerHTML='<div>登录后分享给朋友</div>',picker.style.height='0'")
+    assert evaluate(share_script("123", "交流群", "send")) == {"ok": True, "login_required": True}
+    assert controller._player_snapshot(record.tab_id, None)["snapshot"]["feed"]["video_id"] == "123"
+    assert evaluate("scroller.scrollTop") == 0
+
+
 def test_share_matches_exact_recipient_and_checks_video_again(profile_browser, app, monkeypatch):
     controller, _ = profile_browser
     window = controller.ensure_window()
@@ -419,6 +605,7 @@ def test_share_matches_exact_recipient_and_checks_video_again(profile_browser, a
     args = {"action": "share", "video_id": "101", "recipient": "交流群"}
     preview = tools["browser_click"].invoke({"ref": "v101-share"})
     assert "分享预览" in preview and "交流群二" in preview and "recipient" in preview
+    assert "分享预览" in tools["browser_click"].invoke({"ref": "v101-share", "hover": True})
     args["submit"] = True
     assert "未找到唯一" in tool.invoke(args)
     controller.eval_tab_js(record.tab_id, "other.remove(), card.dataset.e2eVid='102'")
@@ -519,6 +706,148 @@ def test_group_share_opens_on_mouse_down_and_clicks_svg_send(profile_browser, ap
     assert controller.ai_video("share_status")["share_record"]["stage"] == "confirmed"
     assert history.latest(None)["stage"] == "confirmed"
     assert controller.eval_tab_js(tab.tab_id, "list.children.length") == 3
+    # Only a single new, self-authored native card may carry a live review
+    # when Douyin exposes neither the video ID nor a comparable poster.
+    receipt = dict(anchor="102", videoId="456")
+    assert not run("video", receipt)["newCard"]  # conflicting ID
+    controller.eval_tab_js(tab.tab_id, "list.lastChild.querySelector('[data-video-id]').removeAttribute('data-video-id')")
+    signal = run("video", receipt)
+    assert signal["newCard"] and not signal["confirmed"]
+    assert not run("video", dict(receipt, anchor="103"))["newCard"]
+    controller.eval_tab_js(tab.tab_id, "list.lastChild.firstChild.className=''")
+    assert not run("video", receipt)["newCard"]
+    controller.eval_tab_js(tab.tab_id, """(() => {
+        list.lastChild.firstChild.className='messageMessageBoxisFromMe';
+        const copy = list.lastChild.cloneNode(true); copy.dataset.messageServerId='104'; list.append(copy);
+    })()""")
+    assert not run("video", receipt)["newCard"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_douyin_shared_aweme_triggers_one_group_review(profile_browser, app, monkeypatch, late):
+    controller, root = profile_browser
+    window = controller.ensure_window()
+    tab = window.create_tab(owner="ai", activate=True, load_start_page=False)
+    window.ensure_silent_ready()
+    loaded = []
+    tab.page.loadFinished.connect(loaded.append)
+    tab.page.setHtml("""
+      <div class="componentsRightPanelwrapper">
+        <div class="RightPanelHeadertitle">流萤交流群（52）</div>
+        <div class="componentsRightPanelgroupTabPane semi-tabs-pane-active">
+          <div class="messageMessageListlist" id="list"><div data-message-server-id="101">之前的消息</div></div>
+          <div data-e2e="msg-input">
+            <div class="messageEditorinputArea" id="editor" contenteditable="true"></div>
+            <button id="send" class="e2e-send-msg-btn">发送</button>
+          </div>
+        </div>
+      </div>
+      <script>
+        const add = (id, html) => list.insertAdjacentHTML('beforeend',
+          '<div data-message-server-id="'+id+'"><div class="messageMessageBoxisFromMe">'+html+'</div></div>');
+        const cover = '<img class="MessageItemShareAwemeawemeContainer">';
+        const post = () => add('104','<div class="MessageItemShareAwemecontainer">'+cover+'</div>');
+        const other = () => {
+          add('102','<div class="MessageItemShareAwemecontainer MessageItemShareAwemeref">'+cover+'</div>');
+          list.insertAdjacentHTML('beforeend','<div data-message-server-id="103">'+cover+'</div>');
+        };
+        send.onclick = () => add('105','<div class="MessageItemTextbubbleTextContent">'+editor.innerText+'</div>');
+      </script>
+    """, QUrl("https://www.douyin.com/chat?isPopup=1"))
+    pump_until(app, lambda: loaded, timeout=5)
+    target, video = "流萤交流群", "7717892729572883554"
+    calls = []
+    run_js = controller._run_js
+
+    def chat(tid, recipient, text, cancel_event):
+        calls.append("open")
+        if late and calls.count("open") == 2:
+            controller.eval_tab_js(tab.tab_id, "post()")
+
+        def run(stage, previous=()):
+            if stage == "send":
+                calls.append("review")
+            return run_js(tab.tab_id, group_script(recipient, text, stage, previous),
+                          click_target=stage == "send", timeout=5, cancel_event=None)[1]
+
+        return nullcontext((tab.tab_id, run, run("wait")["anchor"]))
+
+    def picker(tid, stage, **kwargs):
+        if stage == "send":
+            calls.append("card")
+            controller.eval_tab_js(tab.tab_id, "other()" if late else "other(),post()")
+            return tid, {"point": {"x": 1, "y": 1}}
+        return tid, {"names": [target], "count": 1}
+
+    monkeypatch.setattr("fireflyccw.browser.controller.share_script", lambda video, name, stage: stage)
+    monkeypatch.setattr(controller, "_snapshot", lambda *a, **kw: {"snapshot": {"feed": {"video_id": video}}})
+    monkeypatch.setattr(controller, "_run_js", picker)
+    monkeypatch.setattr(controller, "_share_chat", chat)
+    monkeypatch.setattr(controller, "_settle", lambda *a, **kw: None)
+    monkeypatch.setattr(controller, "_video_account", lambda *args: None)
+    review = "代码做的圣诞树还能挂合照，飘雪这个细节我喜欢。"
+    result = controller._video_share("feed", video, target, review + " \U0001f384", True, None, "card")
+    assert result.get("card_message_id") == "104"
+    assert ShareHistory(root).latest(None)["reason_stage"] == "confirmed"
+    assert controller.eval_tab_js(tab.tab_id, "list.lastChild.innerText") == review
+    assert calls == (["open", "card", "open", "review"] if late else ["open", "card", "review"])
+
+
+def test_share_group_review_follows_live_card_only(profile_browser, monkeypatch):
+    controller, root = profile_browser
+    history = ShareHistory(root)
+    review = "橙子和绿叶放在一起，苏州的秋天一下就有了颜色。"
+    target = "交流群"
+    clicks = []
+    evidence = {"confirmed": False, "newCard": True}
+
+    def chat(stage, previous=None):
+        if stage == "wait":
+            return {"ready": True, "anchor": "101"}
+        if stage == "video":
+            assert previous["anchor"] == "101"
+            return evidence
+        if stage == "existing":
+            return {"exists": False}
+        if stage == "send":
+            clicks.append("review")
+        return {"ready": True, "confirmed": stage == "verify"}
+
+    def picker(tid, stage, **kwargs):
+        if stage == "send":
+            clicks.append("card")
+            return tid, {"point": {"x": 1, "y": 1}}
+        return tid, {"names": [target], "count": 1}
+
+    monkeypatch.setattr("fireflyccw.browser.controller.share_script", lambda video, name, stage: stage)
+    monkeypatch.setattr(controller, "_run_js", picker)
+    monkeypatch.setattr(controller, "_settle", lambda *a, **kw: None)
+    monkeypatch.setattr(controller, "_video_account", lambda *args: None)
+    monkeypatch.setattr(controller, "_share_chat", lambda *a: nullcontext(("chat", chat, "old")))
+
+    def share(video, text=review, **options):
+        monkeypatch.setattr(controller, "_snapshot", lambda *a, **kw: {"snapshot": {"feed": {"video_id": video}}})
+        return controller._video_share("feed", video, target, text, True, None, "card", **options)
+
+    with pytest.raises(BrowserActionError, match="尚未点击"):
+        share("123", "")
+    with monkeypatch.context() as missing:
+        missing.setattr(controller, "_share_chat", lambda *a: nullcontext(None))
+        with pytest.raises(BrowserActionError, match="卡片与点评均未发送"):
+            share("123")
+    assert not clicks
+    result = share("123")
+    assert result["share_status"] == "unconfirmed" and "确认发出" in result["reason_result"]
+    assert history.latest(None)["reason_stage"] == "confirmed"
+    assert share("123")["share_status"] == "duplicate"
+    assert clicks == ["card", "review"]
+    evidence["newCard"] = False
+    assert share("456", "另一段点评")["share_status"] == "unconfirmed"
+    assert history.latest(None)["reason_stage"] == "pending"
+    evidence["newCard"] = True
+    share("789", "", card_only=True)
+    assert history.latest(None)["reason_stage"] == "none"
+    assert clicks == ["card", "review", "card", "card"]
 
 
 def test_share_reason_resumes_without_reopening_video(profile_browser, monkeypatch):

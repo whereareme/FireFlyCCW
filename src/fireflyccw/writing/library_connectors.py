@@ -60,6 +60,8 @@ def _endnote_item_type(value) -> str:
         "thesis": "Thesis",
         "phdthesis": "Thesis",
         "mastersthesis": "Thesis",
+        "manuscript": "Manuscript",
+        "preprint": "Unpublished Work",
     }.get(name, "Generic")
 
 
@@ -1424,6 +1426,8 @@ def _item_type(kind):
         return "thesis"
     if name in {"preprint", "postedcontent", "unpublished"}:
         return "preprint"
+    if name in {"manuscript", "manuscriptdraft", "underreview", "inreview", "submitted"}:
+        return "manuscript"
     if name in {"report", "rprt", "techreport"}:
         return "report"
     if name in {"webpage", "elec", "online"}:

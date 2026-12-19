@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import socket
+import struct
 import tempfile
 import time
 import urllib.error
@@ -17,6 +18,7 @@ import urllib.request
 from functools import partial
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler
 
@@ -303,10 +305,19 @@ def ensure_png_bytes(raw: bytes) -> bytes:
         raise ImageGenerationError("接口返回的图像格式不受支持或解码失败。") from error
 
 
+def _unsupported_image_model(body: str) -> bool:
+    # Some gateways wrap a permanent model rejection in HTTP 502.
+    return "unsupported image model" in body.lower()
+
+
 def _sanitize_error_status(status: int | None, body: str = "") -> str:
     lower = (body or "").lower()
     if status in (401, 403):
         return f"生图认证失败（HTTP {status}），请检查所选 API 的密钥与生图权限。"
+    if _unsupported_image_model(body):
+        return f"当前生图接口不支持所选模型（HTTP {status}）。请在「设置 → 模型服务 → 生图模型」中切换到受支持的模型。"
+    if "model_not_available" in lower:
+        return "当前服务商暂未开放所选生图模型，请更换模型或稍后再试。"
     if status == 404:
         return "当前 API 不支持该生图模型或生图接口（HTTP 404），请在设置中检查生图模型 ID。"
     if status == 429:
@@ -429,11 +440,12 @@ def _extract_chat_image_result(body: dict, *, timeout: float, opener) -> tuple[b
 
 
 def _post_json(url: str, key: str, payload: dict, *, timeout: float, opener) -> tuple[int, dict]:
+    google = urlsplit(url).hostname == "generativelanguage.googleapis.com"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={
-            "Authorization": f"Bearer {key}",
+            **({"x-goog-api-key": key} if google else {"Authorization": f"Bearer {key}"}),
             "Content-Type": "application/json",
             "User-Agent": "FireFlyCCW/1.0",
         },
@@ -494,6 +506,98 @@ def _post_multipart(
         return getattr(resp, "status", 200), body
 
 
+_IMAGE_ASPECTS = {
+    "1024x1024": "1:1", "1024x1536": "2:3", "1536x1024": "3:2",
+    "1024x1792": "9:16", "1792x1024": "16:9",
+}
+
+
+def _reference_size(png: bytes) -> str:
+    # Validated PNGs have their IHDR width and height at byte 16.
+    width, height = struct.unpack_from(">II", png, 16)
+
+    def difference(size):
+        w, h = map(int, _IMAGE_ASPECTS[size].split(":"))
+        return abs(width * h - height * w) / (width * h + height * w)
+
+    return min(_IMAGE_ASPECTS, key=difference)
+
+
+def _native_image_request(base, key, model, prompt, size, refs, timeout, opener):
+    """Use provider-specific payloads only on the provider's own endpoint."""
+    host = urlsplit(base).hostname or ""
+    ratio = _IMAGE_ASPECTS.get(size, "1:1")
+    lower = model.lower()
+    google = host == "generativelanguage.googleapis.com"
+    aliyun = (host.startswith(("dashscope", "token-plan.")) and host.endswith((".aliyuncs.com", ".aliyun.com"))
+              and lower.startswith(("qwen-image-2", "qwen-image-3", "wan2.7-image")))
+    ark = host.startswith("ark.") and host.endswith((".volces.com", ".bytepluses.com")) and "seedream" in lower
+    grok = host in {"api.x.ai", "api.grok.com"} and "imagine-image" in lower
+    if not (google or aliyun or ark or grok or host == "openrouter.ai"):
+        return None
+    encoded = []
+    for name, data in refs:
+        mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+            Path(name).suffix.lower(), "image/png")
+        encoded.append((mime, base64.b64encode(data).decode("ascii")))
+    urls = [f"data:{mime};base64,{data}" for mime, data in encoded]
+    payload = {"model": model, "prompt": prompt}
+    if google:
+        model_id = model.removeprefix("models/")
+        if not re.fullmatch(r"[\w.-]+", model_id):
+            raise ImageGenerationError("Google 生图模型 ID 格式无效。")
+        url = f"https://{host}/v1beta/models/{model_id}:generateContent"
+        parts = [{"text": prompt}] + [{"inlineData": {"mimeType": mime, "data": b}} for mime, b in encoded]
+        payload = {"contents": [{"role": "user", "parts": parts}],
+                   "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": {"aspectRatio": ratio}}}
+    elif aliyun:
+        url = f"https://{host}/api/v1/services/aigc/multimodal-generation/generation"
+        content = [{"image": u} for u in urls] + [{"text": prompt}]
+        payload = {"model": model, "input": {"messages": [{"role": "user", "content": content}]},
+                   "parameters": {"size": size.replace("x", "*")}}
+    elif ark:
+        url = base + "/images/generations"
+        payload.update(response_format="b64_json", size="2K" if ratio == "1:1" else {
+            "2:3": "1664x2496", "3:2": "2496x1664", "9:16": "1440x2560", "16:9": "2560x1440",
+        }[ratio])
+        if urls:
+            payload["image"] = urls[0] if len(urls) == 1 else urls
+    elif grok:
+        url = base + ("/images/edits" if urls else "/images/generations")
+        payload.update(response_format="b64_json", aspect_ratio=ratio)
+        if urls:
+            entries = [{"type": "image_url", "url": u} for u in urls]
+            payload["image" if len(urls) == 1 else "images"] = entries[0] if len(urls) == 1 else entries
+    else:
+        url = base + "/images"
+        payload.update(response_format="b64_json", aspect_ratio=ratio)
+        if urls:
+            payload["input_references"] = [{"type": "image_url", "image_url": {"url": u}} for u in urls]
+    try:
+        _, body = _post_json(url, key, payload, timeout=timeout, opener=opener)
+        if google:
+            for candidate in body.get("candidates", []):
+                for part in candidate.get("content", {}).get("parts", []):
+                    img = part.get("inlineData") or part.get("inline_data") or {}
+                    if img.get("data") and not part.get("thought"):
+                        return ensure_png_bytes(base64.b64decode(img["data"])), ""
+            raise ImageGenerationError("Gemini 没有返回图片，请检查模型是否支持图像输出。")
+        if aliyun:
+            for choice in body.get("output", {}).get("choices", []):
+                for part in choice.get("message", {}).get("content", []):
+                    if part.get("image"):
+                        return ensure_png_bytes(_download_image_url(part["image"], timeout=timeout, opener=opener)), ""
+            raise ImageGenerationError("千问或万相生图接口没有返回图片。")
+        raw, revised = _extract_images_api_result(body, timeout=timeout, opener=opener)
+        return ensure_png_bytes(raw), revised
+    except urllib.error.HTTPError as error:
+        raise ImageGenerationError(_sanitize_error_status(error.code, error.read(2048).decode(errors="replace"))) from error
+    except ImageGenerationError:
+        raise
+    except Exception as error:
+        raise ImageGenerationError("生图请求未完成，请检查模型、图片参数或连接。") from error
+
+
 def generate_image_bytes(
     prompt: str,
     *,
@@ -529,6 +633,15 @@ def generate_image_bytes(
     elif reference_image:
         refs.append((str(reference_name or "reference.png"), bytes(reference_image)))
 
+    identity_portrait = text.startswith(FIREFLY_CHARACTER_ANCHOR)
+    if refs and not identity_portrait:
+        text = (
+            "Use the supplied reference images as the visual source. Preserve their design, style, "
+            "pose and framing except for changes requested below.\n" + text
+        )
+    native = _native_image_request(base, key, model, text, clean_size, refs, timeout, opener)
+    if native is not None:
+        return native
     if refs:
         edits_url = f"{base}/images/edits"
 
@@ -544,29 +657,23 @@ def generate_image_bytes(
             "1792x1024": "horizontal 16:9 widescreen aspect ratio",
         }.get(clean_size, "1:1 square aspect ratio")
 
-        edit_prompt = (
-            f"Adapt the reference portrait to this scene ({size_hint}). Retain its character design and rendering. "
-            "The reference clothing, background and camera angle need not be copied.\n" + text
-        )
-        if refs[0][0] == "firefly_identity_detail.png":
+        edit_prompt = f"Output: {size_hint}.\n" + text
+        if identity_portrait:
+            edit_prompt = (
+                f"Adapt the reference portrait to this scene ({size_hint}). Retain its character design and rendering. "
+                "The reference clothing, background and camera angle need not be copied.\n" + text
+            )
+        if identity_portrait and refs[0][0] == "firefly_identity_detail.png":
             edit_prompt = (
                 "The lower strip is a magnified detail of the same eyes shown above. "
                 "Use it for iris structure and highlights; output one scene without an inset or reference sheet.\n"
                 + edit_prompt
             )
-        attempts: list[tuple[dict[str, str], list[tuple[str, str, str, bytes]]]] = []
-        if len(refs) > 1:
-            multi_files = [
-                ("image[]", Path(name).name or f"ref_{idx}.png", _mime(name), data)
-                for idx, (name, data) in enumerate(refs)
-            ]
-            attempts.append(({"model": model, "prompt": edit_prompt, "size": clean_size, "input_fidelity": "high"}, multi_files))
-            attempts.append(({"model": model, "prompt": edit_prompt, "size": clean_size}, multi_files))
-        single_file = [("image", Path(refs[0][0]).name or "reference.png", _mime(refs[0][0]), refs[0][1])]
-        attempts.append(({"model": model, "prompt": edit_prompt, "size": clean_size, "input_fidelity": "high"}, single_file))
-        attempts.append(({"model": model, "prompt": edit_prompt, "size": clean_size}, single_file))
-
-        for fields, file_fields in attempts:
+        # Retry without input_fidelity, but never silently drop a requested image.
+        field_name = "image[]" if len(refs) > 1 else "image"
+        file_fields = [(field_name, Path(name).name, _mime(name), data) for name, data in refs]
+        params = {"model": model, "prompt": edit_prompt, "size": clean_size}
+        for fields in ({**params, "input_fidelity": "high"}, params):
             try:
                 _, body = _post_multipart(
                     edits_url,
@@ -607,6 +714,9 @@ def generate_image_bytes(
             raw_bytes, revised = _extract_chat_image_result(body, timeout=timeout, opener=opener)
             return ensure_png_bytes(raw_bytes), revised
         except urllib.error.HTTPError as error:
+            reason = error.read(2048).decode(errors="replace")
+            if "MODEL_NOT_AVAILABLE" in reason:
+                raise ImageGenerationError(_sanitize_error_status(error.code, reason)) from error
             raise ImageGenerationError(f"参考图生图未成功（HTTP {error.code}），未改用纯文字生图。") from error
         except ImageGenerationError:
             raise
@@ -634,7 +744,7 @@ def generate_image_bytes(
                 last_error = ImageGenerationError(_sanitize_error_status(error.code, err_body))
                 break
             last_error = ImageGenerationError(_sanitize_error_status(error.code, err_body))
-            if error.code in _TRANSIENT_STATUSES and attempt < retries:
+            if error.code in _TRANSIENT_STATUSES and attempt < retries and not _unsupported_image_model(err_body):
                 sleeper(1.0)
                 continue
             break
@@ -702,11 +812,36 @@ def _safe_project_figure_name(caption: str, figure_id: str) -> str:
     return f"{stem[:48]}_{figure_id[:6]}.png"
 
 
+def _read_image_references(paths: list[Path], indices: list[int] | None) -> list[tuple[str, bytes]]:
+    if indices:
+        if any(i < 1 or i > len(paths) for i in indices):
+            raise ImageGenerationError(f"所选参考图序号无效，这组共有 {len(paths)} 张图。")
+        paths = [paths[i - 1] for i in dict.fromkeys(indices)]
+    result = []
+    total = 0
+    for i, path in enumerate(paths, 1):
+        try:
+            if (any(p.is_symlink() or p.is_junction() for p in (path, path.parent, path.parent.parent))
+                    or not path.is_file()):
+                raise OSError
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_IMAGE_BYTES + 1)
+            png = ensure_png_bytes(raw)
+        except (OSError, ImageGenerationError) as exc:
+            raise ImageGenerationError(f"第 {i} 张参考图无法读取或超过 25 MB，请重新上传。") from exc
+        total += len(png)
+        if total > 50 * 1024 * 1024:
+            raise ImageGenerationError("参考图转为 PNG 后总大小超过 50 MB，请缩小图片或减少张数。")
+        result.append((f"reference_{i}.png", png))
+    return result
+
+
 def image_generation_tool(
     settings_provider,
     *,
     figures_dir: Path,
     project_files_dir: Path | None = None,
+    image_references: dict[str, list[Path]] | None = None,
     opener=urllib.request.urlopen,
     sleeper=time.sleep,
 ):
@@ -715,20 +850,24 @@ def image_generation_tool(
     @tool("generate_image")
     def generate_image(
         prompt: str,
-        size: str = "1024x1024",
+        size: str = "auto",
         caption: str = "",
         save_to_project: bool = False,
         subject: str = "",
+        reference_mode: Literal["auto", "previous", "last_upload", "none"] = "auto",
+        reference_indices: list[int] | None = None,
     ) -> str:
         """根据画面描述生成真实图像并返回可内联显示的 Markdown。
 
         当用户要求画画、绘图、生成图片、插画、壁纸或概念示意图时必须调用此工具，不要用 ASCII 字符画敷衍。
         参数：
-        - prompt: 清晰具体的画面描述（包含主体、风格、光影、构图与细节，可用英文或中文）。画流萤本人时专注写场景、动作、表情、构图与光影，不要擅自编造花朵发夹、纯绿瞳等违背设定的特征。
-        - size: 画幅尺寸，支持 1024x1024（默认方形）、1536x1024（横版）、1024x1536（竖版）。
+        - prompt: 有参考图时写清要保留和要改变的部分，以用户最新要求为准。无图时描述主体、风格、光影、构图和细节。
+        - size: 默认 auto 跟随首张参考图的画幅，无图默认方形。也可指定 1024x1024、1536x1024、1024x1536、1792x1024 或 1024x1792。
         - caption: 简短中文图注（用于 Markdown 标题展示）。
         - save_to_project: 仅写作模式下设为 true 可同步一份 PNG 到当前项目 figures/ 目录。
-        - subject: 绘制流萤本人或自拍时传 "firefly"，会自动注入流萤官方外貌设定锚点并在存在本地参考图时自动携带参考图。
+        - subject: 画常规流萤或自拍可传 "firefly"，仅在 auto 且本轮无附图时使用默认角色立绘。
+        - reference_mode: auto 默认使用本轮上传的图片。“画这个”用 auto。用户明确引用你最近一次展示的一组图用 previous，明确引用此前最近一次上传的原图用 last_upload。要求纯文字创作、不参考附图或摆脱默认立绘时用 none。
+        - reference_indices: 用户指定某几张图时按顺序传从 1 开始的序号，例如 [2]。默认使用该组全部图片。
 
         返回 JSON 中的 markdown 字段包含 `![图注](firefly-figure://...)`，
         生成成功后必须在最终回复正文中原样嵌入该 markdown 语法以便用户直接看到图片。
@@ -746,17 +885,20 @@ def image_generation_tool(
                 "ok": False,
                 "error": "尚未配置生图模型。请前往「设置 → 模型服务 → 编辑提供商 → 模型与高级设置 → 生图模型」选择一个生图模型（例如 gpt-image-2）。",
             }, ensure_ascii=False)
-        effective_prompt = enhance_character_prompt(prompt, caption, subject=subject)
-        ref_images: list[tuple[str, bytes]] = []
-        if _is_firefly_character_prompt(prompt, caption, subject=subject):
-            for ref_path in _find_firefly_references(figures_dir):
-                try:
-                    ref_images.append((ref_path.name, ref_path.read_bytes()))
-                except OSError:
-                    continue
-            if not ref_images:
-                return json.dumps({"ok": False, "error": "找不到可读取的流萤参考图，请将立绘保存为 character_ref/firefly_face.png。"}, ensure_ascii=False)
         try:
+            effective_prompt = prompt
+            paths = (image_references or {}).get(reference_mode, []) if reference_mode != "none" else []
+            if not paths and reference_mode in ("previous", "last_upload"):
+                raise ImageGenerationError("当前会话中找不到指定的参考图，请重新上传。")
+            ref_images = _read_image_references(paths, reference_indices)
+            if ref_images and size == "auto":
+                size = _reference_size(ref_images[0][1])
+            if not ref_images and reference_mode == "auto" and _is_firefly_character_prompt(prompt, caption, subject=subject):
+                effective_prompt = enhance_character_prompt(prompt, caption, subject=subject)
+                ref_path = _find_firefly_reference(figures_dir)
+                if not ref_path:
+                    raise ImageGenerationError("找不到可读取的流萤参考图，请将立绘保存为 character_ref/firefly_face.png。")
+                ref_images = [(ref_path.name, ref_path.read_bytes())]
             png_bytes, revised = generate_image_bytes(
                 effective_prompt,
                 settings=settings,

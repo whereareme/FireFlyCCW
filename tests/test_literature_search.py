@@ -87,6 +87,7 @@ class LiteratureSettingsTests(unittest.TestCase):
             "openalex": {"has_key": False, "key_source": "none"},
             "semantic_scholar": {"has_key": False, "key_source": "none"},
             "crossref": {"mailto": "", "mailto_source": "none"},
+            "easyscholar": {"has_key": False, "key_source": "none", "auto_lookup": True},
         })
 
     def test_env_fallback_and_source_only_before_file_exists(self):
@@ -228,7 +229,9 @@ class LiteratureProviderTests(unittest.TestCase):
         self.assertEqual(reconstruct_abstract({"bad": "text", "valid": [1, -1, "2"]}), "valid")
 
     def test_openalex_schema_filters_sort_limit_and_key(self):
-        self.urlopen.return_value = response({"results": [oa()]})
+        work = oa()
+        work["primary_location"]["source"]["issn_l"] = "0018-9286"
+        self.urlopen.return_value = response({"results": [work]})
         paper = search_openalex("control", api_key=SECRET, year_from=2020, year_to=2025, limit=30, sort="cited_by")[0]
         request, params = self.params()
         self.assertEqual(params["per-page"], ["25"])
@@ -240,10 +243,50 @@ class LiteratureProviderTests(unittest.TestCase):
         self.assertEqual(request.get_header("User-agent"), "FireFlyCCW/0.1 (academic literature search)")
         self.assertEqual(paper, {
             "title": TITLE, "authors": ["Alice Smith", "Bob Jones"], "year": 2024, "venue": "IEEE TAC",
-            "volume": "69", "issue": "2", "pages": "100-110", "work_type": "journal", "doi": DOI,
+            "volume": "69", "issue": "2", "pages": "100-110", "work_type": "journal", "doi": DOI, "issn": "0018-9286",
             "arxiv_id": "", "cited_by": 42, "url": "https://openalex.org/W1", "pdf_url": "https://example.org/oa.pdf",
             "abstract": "We study control", "tldr": "", "source": "openalex",
         })
+
+    def test_journal_scope_filters_and_balances_without_relaxing_to_other_sources(self):
+        def work(number, issn):
+            return oa(doi=f"10.1234/{number}", title=f"Paper {number}",
+                      primary_location={"source": {"display_name": "Venue", "issn": [issn]}})
+
+        self.urlopen.return_value = response({"results": [
+            work(1, "0016-7061"), work(2, "0016-7061"), work(3, "9999-0000"), work(4, "0341-8162"),
+        ]})
+        query = '(thermokarst OR "thaw slump") AND carbon'
+        with patch("fireflyccw.writing.journal_metrics_db.lookup_local_journal", return_value=None):
+            result = execute_literature_search(query, config=config(), limit=2, year_from=2019,
+                                               journals=["0016-7061", "0341-8162"], title_abstract=True)
+        self.assertEqual([p["doi"] for p in result["results"]], ["10.1234/1", "10.1234/4"])
+        self.assertEqual(self.params()[1]["filter"], [
+            f"title_and_abstract.search:{query},primary_location.source.issn:0016-7061|0341-8162,from_publication_date:2019-01-01"])
+        self.urlopen.assert_called_once()
+        self.urlopen.reset_mock()
+        self.urlopen.return_value = response({"results": []})
+        with patch("fireflyccw.writing.journal_metrics_db.lookup_local_journal", return_value=None):
+            empty = execute_literature_search(query, config=config(), journals=["Unknown Journal"])
+        self.assertIn("未能确定期刊", empty["message"])
+        self.assertFalse(empty["results"])
+        self.urlopen.assert_called_once()
+        self.assertIn("/sources?", self.params()[0].full_url)
+
+    def test_combined_search_merges_dois_and_survives_rate_limits(self):
+        second = {"data": [
+            {"title": TITLE, "externalIds": {"DOI": DOI.lower()}, "abstract": "Additional abstract"},
+            {"title": "Another paper", "externalIds": {"DOI": "10.1234/another"}},
+        ]}
+        self.urlopen.side_effect = [response({"results": [oa(abstract_inverted_index={})]}), response(second)]
+        result = execute_literature_search("control", config=config(source="combined"))
+        self.assertEqual([p["doi"] for p in result["results"]], [DOI, "10.1234/another"])
+        self.assertEqual(result["results"][0]["abstract"], "Additional abstract")
+        self.urlopen.side_effect = [response({"results": [oa()]}), HTTPError("s2", 429, SECRET, {}, None)]
+        result = execute_literature_search("control", config=config(), source="combined")
+        self.assertTrue(result["ok"])
+        self.assertIn("限流", result["message"])
+        self.assertNotIn(SECRET, str(result))
 
     def test_openalex_types_keyless_date_and_pdf_fallback(self):
         for typ, expected in (("article", "journal"), ("review", "journal"),
@@ -518,10 +561,11 @@ class LiteratureProviderTests(unittest.TestCase):
         self.urlopen.return_value = response({"message": cr()})
         self.assertTrue(tools[1].invoke({"doi": DOI}).startswith(BOUNDARY))
         self.urlopen.return_value = response({"results": [
-            oa(title=f"Paper {i}", abstract_inverted_index={"x"*700: [0]}) for i in range(10)
+            oa(title=f"Paper {i}", doi=f"10.1234/paper{i}", abstract_inverted_index={"x"*700: [0]}) for i in range(10)
         ]})
         text = literature_tools(config())[0].invoke({"query": "control", "limit": 10})
         self.assertLessEqual(len(text), MAX_LITERATURE_OUTPUT)
+        self.assertEqual(text.count("[DOI]("), 10)
         self.assertTrue(text.startswith(BOUNDARY))
         self.assertTrue(text.endswith("（输出已截断，请缩小检索范围或逐条核验。）"))
         self.urlopen.side_effect = RuntimeError(SECRET)
@@ -686,6 +730,46 @@ class LiteratureBridgeTests(unittest.TestCase):
 
 
 class LiteratureIntegrationTests(unittest.TestCase):
+    def test_writing_completes_only_retrieved_dois_before_saving_reply(self):
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from fireflyccw.runtime import open_agent
+        from fireflyccw.smoke import OfflineModel
+        from fireflyccw.writing.literature import _paper
+
+        class SearchModel(OfflineModel):
+            def _generate(self, messages, **kwargs):
+                if isinstance(messages[-1], HumanMessage) and messages[-1].content == "search":
+                    reply = AIMessage(content="", tool_calls=[{
+                        "name": "search_literature", "args": {"query": "soil"}, "id": "search",
+                    }])
+                elif isinstance(messages[-1], HumanMessage):
+                    reply = AIMessage(content=DOI)
+                else:
+                    reply = AIMessage(content=(
+                        f"- DOI: {DOI}（综述）\n"
+                        "- [DOI](https://doi.org/10.1234/b)（IF 7.9，农林科学1区 Top）\n"
+                        "- 10.1234/preprint\n- 10.1234/b-extra"
+                    ))
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+
+        examples = [(DOI.lower(), "journal"), ("10.1234/b", "journal"), ("10.1234/preprint", "preprint")]
+        papers = [_paper(doi=doi, work_type=kind, impact_factor="7.9", jcr_quartile="SCI Q1",
+                         cas_partition="中科院 农林科学1区 Top") for doi, kind in examples]
+        with TemporaryDirectory() as root, patch(
+            "fireflyccw.writing.literature.execute_literature_search",
+            return_value={"ok": True, "message": "", "results": papers},
+        ), open_agent("writing", project="test", model=SearchModel(), data_root=Path(root),
+                      memory_enabled=False) as (agent, cfg):
+            agent.invoke({"messages": [HumanMessage(content="search")]}, cfg)
+            answer = agent.get_state(cfg).values["messages"][-1].content
+            badge = "（IF 7.9，SCI Q1，中科院 农林科学1区 Top）"
+            self.assertEqual(answer, f"- DOI: {DOI}{badge}（综述）\n"
+                             f"- [DOI](https://doi.org/10.1234/b){badge}\n"
+                             "- 10.1234/preprint\n- 10.1234/b-extra")
+            followup = agent.invoke({"messages": [HumanMessage(content="echo")]}, cfg)
+            self.assertEqual(followup["messages"][-1].content, DOI)
+
     def test_runtime_writing_binds_tools_and_prompt(self):
         from fireflyccw.runtime import PROMPTS, open_agent
         from fireflyccw.smoke import OfflineModel
@@ -707,7 +791,7 @@ class LiteratureIntegrationTests(unittest.TestCase):
     def test_window_settings_forwarding(self):
         source = (ROOT / "src/fireflyccw/conversation/window.py").read_text(encoding="utf-8")
         self.assertIn("self.bridge.literature_settings = self.settings.literature_settings", source)
-        self.assertEqual(source.count("literature_settings=self.literature_settings,"), 3)
+        self.assertEqual(source.count("literature_settings=self.literature_settings,"), 1)
 
     def test_ui_ids_controls_guide_order_hooks_and_css(self):
         class Elements(HTMLParser):
@@ -743,15 +827,16 @@ class LiteratureIntegrationTests(unittest.TestCase):
             )
         self.assertEqual(parser.ids["literature-status"][0][1]["aria-live"], "polite")
         writing = html.split('<section id="writing-settings"')[1].split("</section>")[0]
+        self.assertIn('<option value="combined">联合检索', writing)
         self.assertNotIn("writing-guide", writing)
         self.assertIn("均为选填，不填也可免 Key 使用", writing)
         script = (base / "app.js").read_text(encoding="utf-8")
         for hook in ("settingsState.literature", "settingsBridge.saveLiterature(",
                      'settingsBridge.request("literature_test",', 'result.operation === "literature_test"',
                      "resetLiteratureKeys()", "literatureClearKeys", "renderLiteratureSettings()",
-                     'literatureStatus("");', ".value.trim()", '#writing-settings input',
-                     '["models", "search", "usage", "writing"].includes(section)'):
+                     'literatureStatus("");', ".value.trim()", '#writing-settings input'):
             self.assertIn(hook, script)
+        self.assertRegex(script, r'preferences-status"\)\.hidden = \[[^\]]*"writing"[^\]]*\]\.includes\(section\)')
         css = (base / "style.css").read_text(encoding="utf-8")
         for selector in ('#writing-settings input[role="switch"]', "#writing-settings :disabled",
                          "#literature-status"):

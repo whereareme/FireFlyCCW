@@ -243,6 +243,7 @@ uv run --locked fireflyccw chat --message '你好，介绍一下自己。'
 - 双击形象或右键“打开对话”显示三模式对话窗口。
 - 鼠标在模型窗口内移动时跟随视线，离开后回正。
 - 右键选择默认、开心、思考、难过、生气、猫耳或墨镜，也可放大、缩小及退出。
+- 右键形象，点击「服装」右侧的当前服装名，展开二级菜单，选择筑梦萤火、冬日晴雪、居家睡衣、双旦星愿、锦绣新春、茶会女仆、春日手信或流萤末光。切换时当前动作继续播放，下次启动会自动穿上上次选择的服装。
 - 窗口置顶、背景透明；位置和大小在正常退出时保存。
 - 模型、运行库及贴图均在新项目内，不依赖旧项目目录或远程 CDN。
 
@@ -298,7 +299,7 @@ uv run --locked python -m fireflyccw.cli desktop --check --screenshot .fireflycw
 - `chat/<session>/`：该聊天会话的 checkpoint 和工具文件；
 - `writing/<project>/`：该论文项目的 checkpoint、工具文件和写作账本；项目内会话以不同 thread ID 区分。
 - `code/<project>/`：该代码项目的 checkpoint、工具文件和编程记忆；可绑定指定 workspace。
-- `desktop.ini`：Live2D 桌面窗口的位置和大小。
+- `desktop.ini` 保存 Live2D 桌面窗口的位置、大小和服装选择。
 - `conversations.sqlite`：桌面对话列表和显示消息；对应 Agent 执行历史仍保存在各自 checkpoint 中，记忆账本另行保存。
 - `attachments/<conversation_id>/`：会话附件原文件；待发与已发送的消息关联记录在 `conversations.sqlite` 中。
 

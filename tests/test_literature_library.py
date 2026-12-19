@@ -2389,6 +2389,11 @@ class LibraryAiTests(QtLibraryTest):
         self.assertFields(stopped, cancelled=True, translated=1, failed=0, cached=0, total=2, translated_pages=[1])
         self.assertEqual(events, [dict(done=1, page_number=1, total=2, cached=0, translated=1, failed=0)])
         self.assertEqual(self.store.list_translated_pages(att["id"]), [1])
+        original, copy = self.store.list_attachments(att["item_id"])
+        self.assertFields(copy, translation_of=original["id"], link_mode="managed", mime_type="text/html")
+        path = Path(copy["file_path"])
+        self.assertIn(LAYOUT_ZH["paragraph"], path.read_text(encoding="utf-8"))
+        self.assertIn("已译 1/2 页", copy["title"])
         self.model.invoke.assert_called_once()
         events.clear()
         resumed = library_ai.batch_translate_pdf_pages(*args, on_progress=events.append)
@@ -2398,6 +2403,10 @@ class LibraryAiTests(QtLibraryTest):
             dict(done=2, page_number=2, total=2, cached=1, translated=1, failed=0),
         ])
         self.assertEqual(self.model.invoke.call_count, 2)
+        _, updated = self.store.list_attachments(att["item_id"])
+        self.assertFields(updated, id=copy["id"], file_path=str(path))
+        self.assertIn("已译 2/2 页", updated["title"])
+        self.assertIn('id="p2"', path.read_text(encoding="utf-8"))
 
     def test_vision_message_and_text_only_model_error(self):
         att = add_layout_pdf(self.store)
@@ -3480,6 +3489,74 @@ class LibraryBridgeAndToolsTests(QtLibraryTest):
         self.assertIn("热融滑塌", row["excerpt"])
         self.assertIn("关注演化阶段", row["reading_notes"])
 
+    def test_followup_after_long_pdf_turn_includes_steering_and_retries_only_text(self):
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from fireflyccw.runtime import open_agent
+
+        calls = []
+
+        class ExplainModel(OfflineModel):
+            def _generate(self, messages, **kwargs):
+                calls.append(messages)
+                text = "<think>...</think>" if len(calls) == 1 else "两处解释"
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
+
+        model = ExplainModel()
+        with open_agent("writing", data_root=self.root, project="alpha", session="terms",
+                        memory_enabled=False, model=model) as (agent, config):
+            agent.update_state(config, {"messages": [
+                HumanMessage(content="总结整批文献"),
+                AIMessage(content="继续逐页读取", tool_calls=[
+                    {"id": str(i), "name": "read_library_pdf", "args": {}} for i in range(4)
+                ]),
+                *(ToolMessage(tool_call_id=str(i), name="read_library_pdf", content="原始页内容" * 4000)
+                  for i in range(4)),
+                AIMessage(content="摘要\n" + "背景。" * 3000 + "\n在滑塌底板采样\n用 Bootstrap 估计区间"),
+                HumanMessage(content="前一个问题"), AIMessage(content=""),
+            ]})
+        worker = window.RequestWorker({"id": "terms", "mode": "writing", "project_id": "alpha"},
+                                      "Bootstrap 是啥", model, self.root, None,
+                                      message_id=8, attachments=[], context_window=32000)
+        worker.steer(9, "滑塌底板是哪个位置", [])
+        self.assertEqual(worker._request(None), ("两处解释", ""))
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(model.bound_tools)
+        for messages in calls:
+            self.assertEqual(len(messages), 2)
+            for text in ("在滑塌底板采样", "用 Bootstrap 估计区间", "Bootstrap 是啥", "滑塌底板是哪个位置"):
+                self.assertIn(text, messages[-1].text)
+            self.assertNotIn("总结整批文献", messages[-1].text)
+            self.assertNotIn("原始页内容", messages[-1].text)
+
+        lookup = window.RequestWorker(worker.conversation, "查原文核对 Bootstrap 是什么，标注页码", model,
+                                      self.root, None, message_id=10, attachments=[], context_window=500000)
+        self.assertEqual(lookup._request(None), ("两处解释", ""))
+        self.assertIn("read_library_pdf", model.bound_tools)
+        self.assertIn("标注页码", calls[-1][-1].text)
+        self.assertFalse(any(isinstance(m, ToolMessage) or getattr(m, "tool_calls", None) for m in calls[-1]))
+
+    def test_empty_writing_answer_is_retryable_without_replaying_the_tool(self):
+        from langchain_core.messages import AIMessage, ToolMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        calls = []
+
+        class EmptyModel(OfflineModel):
+            def _generate(self, messages, **kwargs):
+                calls.append(messages)
+                tools = [] if len(calls) > 1 else [{"name": "query_reading_notes", "args": {}, "id": "a"}]
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=tools))])
+
+        worker = window.RequestWorker({"id": "empty", "mode": "writing", "project_id": "alpha"},
+                                      "查询项目笔记", EmptyModel(), self.root, None, message_id=1, attachments=[])
+        text, error = worker._request(None)
+        self.assertFalse(text)
+        self.assertIn("点击重试", error)
+        self.assertEqual(len(calls), 3)
+        self.assertIsInstance(calls[-1][-1], ToolMessage)
+        self.assertEqual(calls[-1][-1].id, calls[-2][-1].id)
+
     def test_writing_repeated_lookup_leaves_room_for_final_answer(self):
         from langchain_core.messages import AIMessage
         from langchain_core.outputs import ChatGeneration, ChatResult
@@ -3687,6 +3764,12 @@ class LibraryWebUITests(QtLibraryTest):
             fireflyMarkdown.render(root, {json.dumps(source)});
         }})()""")
 
+    def test_markdown_table_short_center_divider(self):
+        self.start_window()
+        self.render_metric_sample("| 序号 | 文献 |\n| :-: | :--- |\n| 1 | 作者 |")
+        self.assertEqual(self.values("#metric-sample th.md-align-center"), ["序号"])
+        self.assertEqual(self.values("#metric-sample tbody td"), ["1", "作者"])
+
     def test_markdown_metric_badges_and_code_exclusions(self):
         self.start_window()
         source = ("(IF: 3.7, SCI Q2)\n\n[IF 18.1 | SCI Q1 | 中科院 综合性期刊1区 Top]\n\n"
@@ -3729,6 +3812,7 @@ class LibraryWebUITests(QtLibraryTest):
         self.wait("document.querySelector('#library-rows .lib-paper')")
         pills = "#library-rows .lib-journal .lib-pills"
         self.assertEqual(self.values(pills + " span"), [])
+        self.click("#library-tools summary")
         self.click("#library-metrics-btn")
         self.wait("$('library-metrics-dialog').open && $('library-metrics-jcr').textContent === '2 种'")
         self.assertEqual(self.values("#library-metrics-summary dd")[:3], ["2 种", "1 种", "1 种"])
@@ -3810,6 +3894,27 @@ class LibraryWebUITests(QtLibraryTest):
         self.assertFields(LiteratureSettings(path, {}).effective_config()["easyscholar"],
                           secret_key=ES_KEY, auto_lookup=False)
 
+    def test_reply_link_context_menu_uses_system_browser(self):
+        self.start_link_window()
+        bridge = self.window.bridge
+        doi = "10.1016/j.geoderma.2023.116443"
+        url = "https://example.org/paper?id=1#results"
+        bridge.store.append(bridge.active["writing"], "assistant", f"DOI: {doi}\n\n[查看论文]({url})")
+        bridge.publish()
+        for href in (f"https://doi.org/{doi}", url):
+            selector = f'#messages .message.assistant a[href="{href}"]'
+            self.wait(f"document.querySelector('{selector}')?.getClientRects().length")
+            with patch.object(window.QDesktopServices, "openUrl", return_value=True) as desktop:
+                QTest.mouseClick(self.window.view.focusProxy(), Qt.MouseButton.RightButton,
+                                 pos=self.reader_point(selector))
+                self.wait("document.querySelector('.firefly-context-menu-item')")
+                self.assertEqual(self.values(".firefly-context-menu-item"), ["在外部浏览器打开"])
+                desktop.assert_not_called()
+                self.click(".firefly-context-menu-item")
+                self.wait("document.querySelector('.firefly-context-menu').hidden")
+                desktop.assert_called_once_with(QUrl(href))
+                self.assertEqual(self.opened, [])
+
     def test_three_mode_message_links_browser_failure_and_qt_fallback(self):
         self.start_link_window()
         bridge = self.window.bridge
@@ -3881,6 +3986,7 @@ class LibraryWebUITests(QtLibraryTest):
             self.click(f"#library-rows tr:nth-child({index}) .lib-select-check")
         self.wait("!$('library-selection-bar').hidden && $('library-selection-count').textContent === '已选 2 篇'")
         self.assertTrue(self.js("$('library-select-all').checked"))
+        self.click("#library-tools summary")
         self.click("#library-ai-model-btn")
         self.wait("$('library-ai-dialog').open && $('library-batch-settings').hidden")
         self.assertTrue(self.js("$('library-ai-form').elements.prefer_fast_model.checked && "
@@ -4032,6 +4138,7 @@ class LibraryWebUITests(QtLibraryTest):
             "story": {"observation": "先说明采样设计", "advice": "明确空间重复", "page": 1, "quote": PAGE_ONE}})
         self.click("#writing-library-toggle")
         self.click("#library-rows .lib-paper")
+        self.click("#library-tools summary")
         self.click("#library-research")
         submit()
         self.click("#research-actions .lib-primary")
@@ -4881,10 +4988,17 @@ class LibraryWebUITests(QtLibraryTest):
         self.assertEqual(self.values(".lib-pdf-pane:first-child .lib-pdf-trans-block"), [])
         with open_library_store(self.window.bridge.root) as store:
             self.assertIsNone(store.get_pdf_translation(self.attachment["id"], 1))
+            _, draft = store.list_attachments(self.attachment["item_id"])
+            self.assertIn("部分译文", draft["title"])
+            self.assertIn(LAYOUT_ZH["paragraph"], Path(draft["file_path"]).read_text(encoding="utf-8"))
         release.set()
         self.wait("""$('library-pdf-pages').textContent === '已译 1/2' && !$('library-pdf-translate').disabled &&
             $('library-pdf-translation-status').textContent === '' && document.querySelectorAll('.lib-pdf-trans-block').length === 7""")
         self.assertEqual([e["status"] for e in events], ["partial", "partial", "done"])
+        with open_library_store(self.window.bridge.root) as store:
+            _, updated = store.list_attachments(self.attachment["item_id"])
+            self.assertEqual(updated["id"], draft["id"])
+            self.assertNotIn("部分译文", updated["title"])
         self.assertEqual(self.values(selector, "[n.dataset.block, n.textContent]"),
                          [[b["id"], b["translation"]] for b in events[-1]["blocks"] if b["translatable"]])
         self.assertEqual(self.model.invoke.call_count, 2)
@@ -5084,6 +5198,18 @@ class LibraryWebUITests(QtLibraryTest):
         self.click('[data-pdf-mode="bilingual"]')
         self.wait("document.querySelectorAll('.lib-pdf-trans-block').length === 6")
         self.model.invoke.assert_called_once()
+        self.click("#library-pdf-back")
+        self.wait("document.querySelectorAll('#library-rows .lib-attachment').length === 2 && "
+                  "$('library-rows').textContent.includes('已译 1/2 页')")
+        self.click("#library-rows .lib-attachment:last-child .lib-read")
+        self.wait("!$('library-pdf-range').hidden && $('library-pdf-range').elements.first.value === '2' && "
+                  "$('library-pdf-page').value === '2' && !$('library-pdf-range').elements.force.checked")
+        self.model.invoke.assert_called_once()
+        self.click('#library-pdf-range [type="submit"]')
+        self.wait("$('library-pdf-pages').textContent.startsWith('已译 2/2') && "
+                  "$('library-rows').textContent.includes('已译 2/2 页')")
+        self.assertEqual(self.model.invoke.call_count, 2)
+        self.assertEqual(len(self.values("#library-rows .lib-attachment")), 2)
 
     def test_bilingual_preview_cross_gap_scroll_and_return_to_block(self):
         self.open_reader()
@@ -5518,6 +5644,18 @@ class LibraryWebUITests(QtLibraryTest):
         self.click("#library-rows .lib-title .lib-arrow")
         self.wait("document.querySelector('.lib-item + .lib-attachment .lib-file-name')?.textContent.includes('paper.pdf')")
         self.assertEqual(Path(self.js("document.querySelector('.lib-attachment .lib-file-name').title")), pdf)
+        target = self.root / "另存的论文.pdf"
+        original = pdf.read_bytes()
+        with patch.object(window.QFileDialog, "getSaveFileName", return_value=(str(target), "")) as picker:
+            QTest.mouseClick(self.window.view.focusProxy(), Qt.MouseButton.RightButton,
+                             pos=self.reader_point(".lib-attachment .lib-file-name"))
+            self.wait("document.querySelector('.firefly-context-menu-item')")
+            self.assertEqual(self.values(".firefly-context-menu-item"), ["另存为…"])
+            self.click(".firefly-context-menu-item")
+            self.wait("$('writing-library-status').textContent.includes('另存的论文.pdf')")
+            self.assertEqual(picker.call_args.args[2], "paper.pdf")
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(pdf.read_bytes(), original)
         self.click("#library-rows .lib-title .lib-arrow")
         self.wait("!document.querySelector('.lib-attachment')")
 

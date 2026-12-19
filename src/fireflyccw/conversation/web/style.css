@@ -672,7 +672,8 @@ body[data-app-mode="writing"] main::after { opacity: 1; }
   pointer-events: none;
   z-index: 0;
 }
-body.reviewing .ambient-stage-canvas { display: none; }
+body.reviewing .ambient-stage-canvas,
+body.static-welcome :is(.ambient-stage-canvas, .welcome-particles) { display: none; }
 .workspace-body, #review-workspace { position: relative; z-index: 1; }
 @media (prefers-reduced-motion: reduce) {
   .ambient-stage-canvas { display: none; }

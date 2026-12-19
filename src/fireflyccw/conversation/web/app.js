@@ -181,12 +181,12 @@ window.fireflyContextMenu = (() => {
     target.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
     target.querySelector("button")?.focus();
   };
-  const folderIcon = () => {
+  const menuIcon = drawing => {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
     const path = document.createElementNS(svg.namespaceURI, "path");
-    path.setAttribute("d", "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z");
+    path.setAttribute("d", drawing);
     svg.append(path);
     return svg;
   };
@@ -199,7 +199,18 @@ window.fireflyContextMenu = (() => {
   return {
     open,
     close,
-    revealItem: payload => ({label: "在文件管理器中打开", icon: folderIcon(), action: () => window.fireflyRevealFile(payload)}),
+    revealItem: payload => ({
+      label: "在文件管理器中打开",
+      icon: menuIcon("M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"),
+      action: () => window.fireflyRevealFile(payload),
+    }),
+    browserItem: url => ({
+      label: "在外部浏览器打开",
+      icon: menuIcon("M13 4h7v7m0-7-10 10m0-9H4v15h15v-6"),
+      action: () => invokeBridge(bridge.openInSystemBrowser.bind(bridge), [url], result => {
+        if (!result?.ok) revealNotice(result?.error || "无法在外部浏览器打开链接。");
+      }),
+    }),
   };
 })();
 let settingsState, settingsBusy = false;
@@ -359,6 +370,12 @@ document.addEventListener("contextmenu", () => {
 document.addEventListener("contextmenu", event => {
   if (event.defaultPrevented) return;
   const target = event.target;
+  const link = target.closest?.("a.md-link[href]:not([download])");
+  if (link && /^https?:\/\//i.test(link.href) && typeof bridge?.openInSystemBrowser === "function") {
+    event.preventDefault();
+    window.fireflyContextMenu.open(event.clientX, event.clientY, [window.fireflyContextMenu.browserItem(link.href)]);
+    return;
+  }
   const figure = target.closest?.(".md-figure-img") || target.closest?.(".md-figure")?.querySelector?.(".md-figure-img");
   const lightboxImage = target.closest?.(".figure-lightbox img");
   const attachment = target.closest?.(".attachment-card");
@@ -381,7 +398,7 @@ const messagesRoot = $("messages");
 messagesRoot?.addEventListener("contextmenu", event => {
   if (event.defaultPrevented) return;
   const code = event.target.closest?.(".message.assistant .md-inline-code");
-  if (!code || code.classList.contains("md-inline-code-diff")) return;
+  if (!code || code.closest("a[href]") || code.classList.contains("md-inline-code-diff")) return;
   const rawText = code.textContent.trim();
   if (!rawText) return;
   event.preventDefault();
@@ -1027,6 +1044,8 @@ function followupShortcut() {
 }
 function followupAction(text, invert = false) {
   if (!state?.current_accepts_followups || !isCurrentBusy(state)) return null;
+  if (state.mode === "writing" && state.running_writing_track && state.running_writing_track !== state.writing_track)
+    return {steer: false, title: "写作方向已切换，本条消息将在当前任务完成后发送"};
   const current = state?.mode === "code" && state.running_code_workflow;
   const changed = current && (current.mode !== state.code_mode || current.web_search !== state.code_web_search);
   if (changed || state.attachments?.length || (state.mode === "code" && /^\/(plan|review|test|fix)(?:\s|$)/.test(text.trim()))) {
@@ -1046,6 +1065,9 @@ function updateSendButton() {
   send.setAttribute("aria-label", send.title);
 }
 function resizeInput() {
+  // Pause the welcome canvases once per draft, including restored drafts.
+  document.body.classList.toggle("writing-draft", state?.mode === "writing" &&
+    document.querySelector("main").classList.contains("empty") && !!$("input").value);
   $("input").style.height = "auto";
   $("input").style.height = `${Math.min(180, $("input").scrollHeight)}px`;
   updateSendButton();
@@ -1567,135 +1589,37 @@ function messageBlock(item, mode, enter) {
   return block;
 }
 function renderReadingMode() {
-  const writing = state?.mode === "writing", mode = state?.reading_mode || "";
+  const writing = state?.mode === "writing";
+  const novel = state?.writing_track === "novel";
   $("reading-mode-bar").hidden = !writing;
-  if (!writing) setWritingModePopoverOpen(false);
-  document.querySelectorAll("[data-reading-mode]").forEach(button => {
-    const active = button.dataset.readingMode === mode;
+  for (const button of document.querySelectorAll("[data-writing-track]")) {
+    const active = button.dataset.writingTrack === (novel ? "novel" : "academic");
     button.setAttribute("aria-checked", String(active));
     button.classList.toggle("active", active);
     button.tabIndex = active ? 0 : -1;
-  });
-  const placeholders = {
-    "": "说说主题、文稿类型和要求，或上传资料开始撰写…",
-    map: "输入想入门的方向、上传综述或粘贴多篇文献，快速建立知识体系与实验行规…",
-    deconstruct: "指定项目 PDF 或粘贴论文，按“问题 → 切入点 → 方法机制 → 效果水位”拆解…",
-    critique: "指定核心对标论文，按方法工程/机理实证双视角查消融、代价账与创新切口…",
-    figure: "上传论文 PDF 或指定图号，逐图核对坐标轴、对照、误差棒、统计口径与正文主张…",
-    polish: "贴入论文段落或指定项目文档，按要求润色降重，保护数据、术语、引文与 LaTeX…",
-  };
-  $("input").placeholder = state?.mode === "code" ? window.FireflyCode.copy.placeholder : writing ? (placeholders[mode] || placeholders[""]) : "和流萤说点什么…";
-  renderWritingTrack();
-}
-
-function setWritingModePopoverOpen(open) {
-  const popover = $("writing-mode-popover");
-  const trigger = $("writing-mode-trigger");
-  if (!popover || !trigger) return;
-  const visible = Boolean(open) && state?.mode === "writing";
-  popover.hidden = !visible;
-  trigger.setAttribute("aria-expanded", String(visible));
-}
-
-function renderWritingTrack() {
-  const novel = state?.writing_track === "novel", mode = state?.novel_mode || "draft";
-  const readingMode = state?.reading_mode || "";
-  $("academic-mode-group").hidden = novel;
-  $("novel-mode-group").hidden = !novel;
-  for (const [selector, key, selected] of [
-    ["[data-writing-track]", "writingTrack", novel ? "novel" : "academic"],
-    ["[data-novel-mode]", "novelMode", mode],
-  ]) {
-    document.querySelectorAll(selector).forEach(button => {
-      const active = button.dataset[key] === selected;
-      button.setAttribute("aria-checked", String(active));
-      button.classList.toggle("active", active);
-      button.tabIndex = active ? 0 : -1;
-    });
   }
-  const academicNames = {"": "普通写作", map: "建图", deconstruct: "拆解", critique: "审读", figure: "图表分析", polish: "润色降重"};
-  const novelNames = {draft: "正文续写", outline: "大纲推演", bible: "设定档案", polish: "去AI味润色"};
-  if ($("writing-mode-track-label")) $("writing-mode-track-label").textContent = novel ? "小说" : "学术";
-  if ($("writing-mode-sub-label")) {
-    $("writing-mode-sub-label").textContent = novel
-      ? (novelNames[mode] || novelNames.draft)
-      : (academicNames[readingMode] || academicNames[""]);
-  }
-  if (state?.mode === "writing" && novel) {
-    const placeholders = {
-      draft: "描述下一段剧情、出场人物或直接输入“续写下一章”，流萤会自动核对设定与知情边界…",
-      outline: "说说想推演的卷纲、章纲或卡文节点，流萤会给出不同方向的冲突分支与伏笔建议…",
-      bible: "聊聊故事创意、人物性格与口癖、世界观规则或伏笔，流萤帮你沉淀进设定集…",
-      polish: "贴入草稿段落或指定项目章节，流萤帮你清除 AI 套话、增强镜头感与对话辨识度…",
-    };
-    $("input").placeholder = placeholders[mode] || placeholders.draft;
-  }
-}
-
-function bindWritingTracks() {
-  const trigger = $("writing-mode-trigger");
-  if (trigger) {
-    trigger.addEventListener("click", event => {
-      event.stopPropagation();
-      const popover = $("writing-mode-popover");
-      setWritingModePopoverOpen(popover ? popover.hidden : false);
-    });
-    document.addEventListener?.("click", event => {
-      const bar = $("reading-mode-bar");
-      if (bar && !bar.contains?.(event.target)) setWritingModePopoverOpen(false);
-    });
-    document.addEventListener?.("keydown", event => {
-      if (event.key === "Escape") setWritingModePopoverOpen(false);
-    });
-  }
-  for (const selector of ["[data-writing-track]", "[data-novel-mode]"]) {
-    const buttons = [...document.querySelectorAll(selector)];
-    buttons.forEach((button, index) => {
-      button.addEventListener("click", () => {
-        if (!state) return;
-        const mode = button.dataset.novelMode;
-        state.writing_track = mode ? "novel" : button.dataset.writingTrack;
-        if (mode) state.novel_mode = mode;
-        renderReadingMode();
-        window.FireflyReading?.context(state);
-        window.FireflyNovel?.context(state);
-        window.FireflyLibrary?.context?.(state);
-        if (mode) {
-          bridge?.setNovelMode(mode);
-          setWritingModePopoverOpen(false);
-        } else {
-          bridge?.setWritingTrack(state.writing_track);
-        }
-      });
-      button.addEventListener("keydown", event => {
-        let next;
-        if (["ArrowRight", "ArrowDown"].includes(event.key)) next = (index + 1) % buttons.length;
-        if (["ArrowLeft", "ArrowUp"].includes(event.key)) next = (index + buttons.length - 1) % buttons.length;
-        if (event.key === "Home") next = 0;
-        if (event.key === "End") next = buttons.length - 1;
-        if (next === undefined) return;
-        event.preventDefault();
-        buttons[next].click(); buttons[next].focus();
-      });
-    });
-  }
+  $("input").placeholder = state?.mode === "code" ? window.FireflyCode.copy.placeholder
+    : !writing ? "和流萤说点什么…"
+    : novel ? "说说故事想法，或贴入章节，让流萤推演情节、续写或润色…"
+    : "输入写作要求，或上传论文，让流萤读图表、核对论据或修改文稿…";
 }
 
 function bindReadingModes() {
-  bindWritingTracks();
-  const buttons = [...document.querySelectorAll("[data-reading-mode]")];
+  const buttons = [...document.querySelectorAll("[data-writing-track]")];
   buttons.forEach((button, index) => {
     button.addEventListener("click", () => {
-      const mode = button.dataset.readingMode;
-      if (state) state.reading_mode = mode;
+      if (state?.mode !== "writing") return;
+      state.writing_track = button.dataset.writingTrack;
       renderReadingMode();
-      bridge?.setReadingMode(mode);
-      setWritingModePopoverOpen(false);
+      window.FireflyReading?.context(state);
+      window.FireflyNovel?.context(state);
+      window.FireflyLibrary?.context?.(state);
+      bridge?.setWritingTrack(state.writing_track);
     });
     button.addEventListener("keydown", event => {
       let next;
-      if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % buttons.length;
-      if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index + buttons.length - 1) % buttons.length;
+      if (["ArrowRight", "ArrowDown"].includes(event.key)) next = (index + 1) % buttons.length;
+      if (["ArrowLeft", "ArrowUp"].includes(event.key)) next = (index + buttons.length - 1) % buttons.length;
       if (event.key === "Home") next = 0;
       if (event.key === "End") next = buttons.length - 1;
       if (next === undefined) return;
@@ -1705,6 +1629,17 @@ function bindReadingModes() {
     });
   });
 }
+
+// Sidebar shortcuts prepare an editable request for this turn only.
+window.insertWritingRequest = prompt => {
+  const input = $("input");
+  const draft = input.value || "";
+  if (!draft.trimEnd().endsWith(prompt)) {
+    input.value = draft.trim() ? draft + "\n\n" + prompt : prompt;
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+  }
+  input.focus();
+};
 
 function render(raw) {
   flushPendingStreamRender();
@@ -2198,6 +2133,7 @@ function applyPreferences(raw) {
   const theme = applyVisualPreferences(preferencesState);
   if ($("theme-select")) $("theme-select").value = theme;
   $("rendering-mode-select").value = preferencesState.rendering_mode || "auto";
+  document.body.classList.toggle("static-welcome", ["compatible", "d3d11_compatible"].includes(prefs.rendering_mode));
   if ($("theme-toggle")) {
     const label = theme === "dark" ? "切换浅色主题" : "切换深色主题";
     $("theme-toggle").title = label;
@@ -3776,7 +3712,7 @@ function openProviderModelPicker(mode, anchor) {
     profileId = profile.id;
     const selected = settingsState.selections?.[mode];
     showModelPicker({
-      anchor, title: `${modeLabel} · 选择模型`, models: profile.models,
+      anchor, title: `${modeLabel} · 选择模型`, models: profile.models, mode,
       profiles: settingsState.profiles, profileId,
       selected: selected?.profile_id === profileId ? selected.model : "",
       onProfile: id => { profileId = id; showProfile(); },
@@ -3996,7 +3932,8 @@ function requestSettings(operation, raw = settingsPayload(), purpose = null) {
   catalogPurpose = purpose;
   settingsOperation = operation;
   settingsLoading(true);
-  settingsStatus(operation === "models" ? "正在刷新模型列表（最长 15 秒，可取消）…" : "正在测试当前 API 的选定模型（最长 45 秒，可取消）…");
+  settingsStatus(operation === "models" ? "正在刷新模型列表（最长 15 秒，可取消）…" :
+    settingsModelMode === "image" ? "正在测试生图，最长等待 160 秒，可取消…" : "正在测试当前 API 的选定模型（最长 45 秒，可取消）…");
   settingsBridge.request(operation, raw);
 }
 function openSettingsModel(refresh = false) {
@@ -4004,6 +3941,7 @@ function openSettingsModel(refresh = false) {
   const selection = selectedModel();
   showModelPicker({
     anchor: $("api-model"),
+    mode: settingsModelMode,
     title: `${$("api-name").value || "新 API"} · 选择模型`,
     selected: selection?.profile_id === editingApi ? selection.model : "",
     models: settingsModels,
@@ -4040,7 +3978,7 @@ function openComposerModel() {
       const profile = value.profiles.find(p => p.id === profileId);
       const selected = value.selections?.[state.mode];
       showModelPicker({
-        anchor: $("model"), models: profile.models,
+        anchor: $("model"), models: profile.models, mode: state.mode,
         profiles: value.profiles, profileId,
         selected: selected?.profile_id === profileId ? selected.model : "",
         onProfile: id => { profileId = id; showProfile(); },

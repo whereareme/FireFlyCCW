@@ -536,7 +536,7 @@ const context = {{
 }};
 vm.runInNewContext(source, context);
 await new Promise(r => globalThis.setTimeout(r, 10));
-for (const action of ["ignite", "smile", "watch", "cute"]) {{
+for (const action of ["ignite", "smile", "watch", "cute", "cat"]) {{
   scheduled.length = 0;
   stoppedMotions.length = 0;
   resetParams.length = 0;
@@ -580,17 +580,19 @@ for (const action of ["ignite", "smile", "watch", "cute"]) {{
         })()
         dummy._mood_reset_timer.setSingleShot(True)
         try:
-            Live2DWindow._schedule_mood_reset(dummy, "watch")
-            self.assertTrue(dummy._mood_reset_timer.isActive())
-            dummy.current_mood = "watch"
-            menu.sync_mood("watch")
-            self.assertEqual(menu.status_label.text(), "一起看")
-            Live2DWindow._reset_temporary_mood(dummy)
-            self.assertEqual(dummy.current_mood, "idle")
-            self.assertEqual(menu.status_label.text(), "默认")
-            self.assertTrue(menu.mood_buttons["idle"].property("active"))
-            self.assertFalse(menu.mood_buttons["watch"].property("active"))
-            self.assertTrue(any('setMood?.("idle")' in code for code in js_calls))
+            for mood, label in (("watch", "一起看"), ("cat", "猫耳")):
+                js_calls.clear()
+                Live2DWindow._schedule_mood_reset(dummy, mood)
+                self.assertTrue(dummy._mood_reset_timer.isActive())
+                dummy.current_mood = mood
+                menu.sync_mood(mood)
+                self.assertEqual(menu.status_label.text(), label)
+                Live2DWindow._reset_temporary_mood(dummy)
+                self.assertEqual(dummy.current_mood, "idle")
+                self.assertEqual(menu.status_label.text(), "默认")
+                self.assertTrue(menu.mood_buttons["idle"].property("active"))
+                self.assertFalse(menu.mood_buttons[mood].property("active"))
+                self.assertTrue(any('setMood?.("idle")' in code for code in js_calls))
             Live2DWindow._schedule_mood_reset(dummy, "thinking")
             self.assertFalse(dummy._mood_reset_timer.isActive())
         finally:

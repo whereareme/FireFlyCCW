@@ -4,6 +4,7 @@ const state = window.fireAgentLive2DState = {
   ready: false, error: "", frames: 0, lastMood: "idle", expressionApplied: false,
   mouth: 0, lastFocus: null, lastTapHit: null, availableMoods: [], webgl: false,
   mirrored: false, contextLost: false, paused: false,
+  skin: "classic", availableSkins: ["classic"],
 };
 const moods = {
   idle: ["expression00.exp3", "表情组", "回正"],
@@ -27,7 +28,8 @@ state.lastTapHit = null;
 let model, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
 let defaultEyeBlink = null, activeExpression = null, moodSeq = 0, renderPaused = false, mirrored = false;
 let canvasEl = null, onContextLost = null, onContextRestored = null;
-const PERSISTENT_MOODS = new Set(["idle", "thinking", "cat", "sunglasses"]);
+const outfits = new Map();
+const PERSISTENT_MOODS = new Set(["idle", "thinking", "sunglasses"]);
 const FULL_MOTION_MOODS = new Set(["ignite", "smile", "watch", "cute"]);
 const CLOSED_EYE_MOODS = new Set(["sad", "angry", "disdain", "cry", "sweat"]);
 const LIP_SYNC_EPSILON = 0.001;
@@ -141,6 +143,9 @@ window.fireAgentLive2D = {
     if (model?.internalModel && defaultEyeBlink !== null) {
       model.internalModel.eyeBlink = defaultEyeBlink;
     }
+    outfits.get(state.skin)?.enable(false);
+    for (const outfit of outfits.values()) outfit.dispose();
+    outfits.clear();
     model?.destroy?.();
     app?.destroy?.();
     resetTimer = idleTimer = resizeObserver = model = app = config = null;
@@ -305,6 +310,16 @@ window.fireAgentLive2D = {
     }
     return true;
   },
+  setSkin(name) {
+    if (disposed || !state.ready || (name !== "classic" && !outfits.has(name))) return false;
+    if (name !== state.skin) {
+      outfits.get(state.skin)?.enable(false);
+      outfits.get(name)?.enable(true);
+      state.skin = name;
+      if (renderPaused && !state.contextLost) app.render();
+    }
+    return true;
+  },
   setMirrored(enabled) {
     mirrored = Boolean(enabled);
     state.mirrored = mirrored;
@@ -404,7 +419,7 @@ async function start() {
   // Drive model updates on app.ticker (autoUpdate: false) so PIXI.Ticker.shared cannot desync
   // or accumulate huge deltaTime spikes while paused/hidden.
   model = await PIXI.live2d.Live2DModel.from(config.modelUrl, { autoInteract: false, autoUpdate: false });
-  await preloadMenuAssets();
+  await Promise.all([preloadMenuAssets(), preloadOutfits()]);
   if (disposed) return;
   model.interactive = false;
   defaultEyeBlink = model?.internalModel?.eyeBlink ?? null;
@@ -438,6 +453,26 @@ async function start() {
   window.fireAgentLive2D.setMood("idle");
   document.querySelector("#status").textContent = "";
   startIdleTimer();
+}
+
+async function preloadOutfits() {
+  if (!window.createOutfit || config.modelDirectory !== "firefly") return;
+  await Promise.all(Object.entries(window.fireflyOutfits).map(async ([name, fit]) => {
+    const textures = [];
+    try {
+      textures.push(await PIXI.Texture.fromURL(`/${name}.png`));
+      if (fit.headTexture && !disposed) textures.push(await PIXI.Texture.fromURL(fit.headTexture));
+      if (disposed) {
+        for (const texture of textures) texture.destroy(true);
+        return;
+      }
+      outfits.set(name, window.createOutfit(model, textures, fit));
+      state.availableSkins.push(name);
+    } catch (error) {
+      for (const texture of textures) texture.destroy(true);
+      console.warn(`服装 ${name} 加载失败`, error);
+    }
+  }));
 }
 
 document.addEventListener?.("visibilitychange", () => {

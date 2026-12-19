@@ -674,7 +674,7 @@
     const trimmed = line.trim();
     if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
     const cells = splitTableRow(trimmed);
-    return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell.trim()));
+    return cells.length > 0 && cells.every(cell => /^:?-+:?$/.test(cell.trim()));
   }
 
   function splitTableRow(line) {

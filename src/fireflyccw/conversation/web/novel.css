@@ -1,6 +1,8 @@
 /* Both tracks keep the same compact composer and single collapsible sidebar. */
 #writing-track-switch {
   display: inline-flex;
+  height: 32px;
+  box-sizing: border-box;
   align-items: center;
   gap: 2px;
   padding: 2px;
@@ -10,7 +12,8 @@
   flex-shrink: 0;
 }
 #writing-track-switch button {
-  padding: 4px 10px;
+  height: 100%;
+  padding: 0 12px;
   border: 1px solid transparent;
   border-radius: 7px;
   color: var(--muted);
@@ -21,12 +24,12 @@
 #writing-track-switch button:hover { color: var(--ink); background: var(--surface-hover); }
 #writing-track-switch button.active {
   border-color: var(--accent-ring);
-  background: var(--surface);
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
   box-shadow: var(--shadow-card);
 }
-.mode-pill-group[hidden], .writing-novel-panel[hidden], .writing-novel-panel [hidden],
+.writing-novel-panel[hidden], .writing-novel-panel [hidden],
 .writing-rail-tabs > button[hidden] { display: none; }
 .writing-right-sidebar #writing-novel-close { display: none; }
 .writing-rail-tabs > button { flex: 1 1 0; min-width: 0; white-space: nowrap; }

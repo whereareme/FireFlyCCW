@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fireflyccw.thinking import TOOL_REPLY_FALLBACK, bounded_thinking, is_tool_markup
-from fireflyccw.storage_cache import clean_figures, read_cache_policy
+from fireflyccw.storage_cache import FIGURE_REF_RE, clean_figures, read_cache_policy
 
 
 MAX_ATTACHMENT_SIZE = 50 * 1024 * 1024
@@ -429,6 +429,33 @@ class ConversationStore:
             "SELECT id,conversation_id,name,stored_name,size,mime,created_at,message_id FROM attachments "
             "WHERE conversation_id=? ORDER BY created_at,id", (key,)
         )]
+
+    def image_references(self, key: str, message_id: int, current: list[dict]) -> dict[str, list[Path]]:
+        """Snapshot the selectable image groups before handing a turn to the worker."""
+        folder = self.attachments_root / key
+
+        def upload(name):
+            if not name or Path(name).name != name or ":" in name:
+                raise ValueError("图片附件路径无效。")
+            return folder / name
+
+        latest = self.db.execute(
+            "SELECT stored_name FROM attachments WHERE conversation_id=? AND mime LIKE 'image/%' "
+            "AND message_id=(SELECT MAX(m.id) FROM messages m JOIN attachments a ON a.message_id=m.id "
+            "WHERE m.conversation_id=? AND m.role='user' AND m.status='sent' AND m.id<? "
+            "AND a.mime LIKE 'image/%') ORDER BY created_at,id", (key, key, message_id),
+        )
+        row = self.db.execute(
+            "SELECT content FROM messages WHERE conversation_id=? AND role='assistant' AND id<? "
+            "AND content LIKE '%firefly-figure://%' ORDER BY id DESC LIMIT 1", (key, message_id),
+        ).fetchone()
+        figures = FIGURE_REF_RE.findall(row[0]) if row else []
+        return {
+            "auto": [upload(a["stored_name"]) for a in current
+                     if a["conversation_id"] == key and a["mime"].startswith("image/")],
+            "last_upload": [upload(a[0]) for a in latest],
+            "previous": [self.root / "figures" / name for name in figures],
+        }
 
     @staticmethod
     def _display_name(source: Path) -> str:

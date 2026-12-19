@@ -396,11 +396,32 @@ class NovelBridgeAndWorkerTests(IsolatedTest):
         QCoreApplication.processEvents()
         self.assertEqual(len(emitted), 2)
 
-    def test_track_and_novel_mode_setters_publish_and_preserve_reading_mode(self):
+    def test_old_task_does_not_lock_new_writing_requests(self):
+        self.owner.store.save_workflow(self.cid, {"track": "novel", "novel": "outline", "reading": "figure"})
+        self.owner.newConversation()
+        self.owner.selectConversation(self.cid)
+        workflow = self.owner._request_workflow()
+        self.assertEqual(workflow["writing_track"], "novel")
+        self.assertEqual((workflow["novel_mode"], workflow["reading_mode"]), ("", ""))
+        self.owner.newProjectConversation(self.pid)
+        self.assertEqual(self.owner.writing_track, "novel")
+        self.owner.newConversation()
+        self.assertEqual(self.owner.writing_track, "novel")
+        self.owner.switchMode("chat")
+        self.owner.newProjectConversation(self.pid)
+        self.assertEqual(self.owner.writing_track, "novel")
+        self.owner.setWritingTrack("academic")
+        self.assertEqual(json.loads(self.owner.store.get(self.owner.active["writing"])["workflow_json"]),
+                         {"track": "academic"})
+        self.owner.switchMode("chat")
+        self.owner.newProjectConversation(self.pid)
+        self.assertEqual(self.owner.writing_track, "academic")
+
+    def test_track_setters_publish_and_release_previous_task(self):
         published = []
         self.owner.changed.connect(published.append)
         self.assertEqual(self.owner.payload()["writing_track"], "academic")
-        self.assertEqual(self.owner.payload()["novel_mode"], "draft")
+        self.assertEqual(self.owner.payload()["novel_mode"], "")
         self.owner.setReadingMode("critique")
         for mode in NOVEL_MODES:
             self.owner.setNovelMode(mode)
@@ -408,7 +429,8 @@ class NovelBridgeAndWorkerTests(IsolatedTest):
             self.assertEqual(payload["novel_mode"], mode)
             self.assertEqual(payload["writing_track"], "novel")
         self.owner.setWritingTrack("academic")
-        self.assertEqual(self.owner.reading_mode, "critique")
+        self.assertEqual(self.owner.reading_mode, "")
+        self.assertEqual(self.owner.novel_mode, "")
         self.assertEqual(self.owner.payload()["writing_track"], "academic")
         before = len(published)
         for bad in ("", "invalid", "map"):
@@ -433,9 +455,11 @@ class NovelBridgeAndWorkerTests(IsolatedTest):
                     yield "updates", {"tools": {"messages": [
                         ToolMessage(content='{"ok":true}', tool_call_id=call_id),
                     ]}}
+                yield "updates", {"model": {"messages": [AIMessage(content="正文")]}}
 
         @contextmanager
         def agent(*args, **kwargs):
+            captured["track"] = kwargs["writing_track"]
             yield FakeAgent(), {}
 
         message_id = self.owner.store.submit(self.cid, message)
@@ -451,6 +475,8 @@ class NovelBridgeAndWorkerTests(IsolatedTest):
         self.assertEqual(error, "")
         self.assertEqual(self.owner.store.messages(self.cid)[-1]["content"], message)
         self.assertEqual(worker.message, message)
+        if worker.conversation["mode"] == "writing":
+            self.assertEqual(captured["track"], writing_track)
         return captured["content"], events
 
     def test_request_injection_all_modes_and_academic_switch_without_polluting_messages(self):
@@ -497,6 +523,11 @@ class NovelBridgeAndWorkerTests(IsolatedTest):
         worker.novelUpdated.emit("novel")
         QCoreApplication.processEvents()
         self.assertEqual(forwarded, ["novel"])
+        self.owner.setWritingTrack("academic")
+        self.assertEqual(self.owner.payload()["running_writing_track"], "novel")
+        self.assertTrue(self.owner.sendDuringRun(self.cid, "核对图表并修改结果段", True))
+        queued = self.owner._runs[self.cid].queued_followups
+        self.assertEqual(queued[0]["workflow"]["writing_track"], "academic")
 
 
 class NovelUIContractTests(unittest.TestCase):
@@ -527,8 +558,6 @@ class NovelUIContractTests(unittest.TestCase):
         self.assertLess(scripts.index("novel.js"), scripts.index("app.js"))
         for group, attribute, expected in [
             ("writing-track-switch", "data-writing-track", ["academic", "novel"]),
-            ("novel-mode-group", "data-novel-mode", ["draft", "outline", "bible", "polish"]),
-            ("academic-mode-group", "data-reading-mode", ["", "map", "deconstruct", "critique", "figure", "polish"]),
         ]:
             controls = [(a, parents) for _, a, parents in self.page.elements if attribute in a]
             self.assertEqual([a[attribute] for a, _ in controls], expected)
@@ -538,7 +567,8 @@ class NovelUIContractTests(unittest.TestCase):
                 self.assertEqual(attrs["role"], "radio")
                 self.assertEqual(attrs["aria-checked"], str(index == 0).lower())
                 self.assertEqual(attrs["tabindex"], "0" if index == 0 else "-1")
-        self.assertIn("hidden", self.ids["novel-mode-group"][1])
+        self.assertNotIn("novel-mode-group", self.ids)
+        self.assertNotIn("academic-mode-group", self.ids)
         for key in ("explorer-toggle", "writing-reading-toggle", "writing-novel-toggle",
                     "writing-memory-toggle", "review-open"):
             self.assertIn("writing-rail", [a.get("id") for _, a in self.ids[key][2]])
@@ -702,14 +732,12 @@ function only(index) {
 context(state); reply(data); only(-1);
 assert.equal($("writing-novel-toggle").hidden, true);
 assert.equal($("reading-mode-bar").hidden, false);
-assert.equal($("academic-mode-group").hidden, false);
-assert.ok($("input").placeholder.includes("方法工程/机理实证"));
+assert.ok($("input").placeholder.includes("修改文稿"));
 opens[1](); only(1); choose("novel"); reply(data); only(2);
 assert.equal(tracks.at(-1), "novel");
 assert.equal($("writing-reading-toggle").hidden, true);
 assert.equal($("writing-novel-toggle").hidden, false);
-assert.equal($("academic-mode-group").hidden, true);
-assert.equal($("novel-mode-group").hidden, false);
+assert.ok($("input").placeholder.includes("续写"));
 choose("academic"); only(1);
 assert.equal($("writing-reading-toggle").hidden, false);
 assert.equal($("writing-novel-toggle").hidden, true);
@@ -720,14 +748,11 @@ for (const from of [0, 1, 2, 3]) for (const to of [0, 1, 2, 3]) {
 }
 choose("academic"); opens[1](); pane.close(); choose("novel"); only(-1); pane.openLastTab(); reply(data); only(2);
 pane.close(); choose("academic"); pane.openLastTab(); only(1);
-for (const [mode, hint] of [["draft", "知情边界"], ["outline", "冲突分支"], ["bible", "世界观规则"], ["polish", "清除 AI 套话"]]) {
-  document.querySelector(`[data-novel-mode="${mode}"]`).click(); reply(data);
-  assert.equal(state.writing_track, "novel"); assert.equal(state.novel_mode, mode); assert.equal(modes.at(-1), mode);
-  assert.ok($("input").placeholder.includes(hint));
-  assert.equal(document.querySelectorAll("[data-novel-mode]").filter(el => el.attributes["aria-checked"] === "true").length, 1);
-}
-document.querySelector('[data-novel-mode="draft"]').dispatchEvent({type: "keydown", key: "ArrowLeft", preventDefault() {}});
-assert.equal(focused.dataset.novelMode, "polish");
+document.querySelector('[data-writing-track="academic"]').dispatchEvent({type: "keydown", key: "ArrowRight", preventDefault() {}});
+assert.equal(focused.dataset.writingTrack, "novel");
+assert.equal(state.writing_track, "novel");
+assert.ok($("input").placeholder.includes("续写"));
+assert.equal(document.querySelectorAll("[data-writing-track]").filter(el => el.attributes["aria-checked"] === "true").length, 1);
 document.querySelector('[data-writing-track="novel"]').dispatchEvent({type: "keydown", key: "Home", preventDefault() {}});
 assert.equal(state.writing_track, "academic"); assert.equal(state.reading_mode, "critique");
 choose("novel"); reply(data);
@@ -738,7 +763,7 @@ for (const text of ["主角", "沉默", "短句", "受伤", "不知道钥匙下�
 assert.ok(card("character").querySelector(".novel-knowledge"));
 assert.equal($("writing-novel-badge").textContent, "3");
 findButton(card("character"), "写TA戏份").click();
-assert.equal(modes.at(-1), "draft"); assert.equal(focused, $("input"));
+assert.equal(modes.length, 0); assert.equal(focused, $("input"));
 assert.ok($("input").value.includes("char_key: a")); assert.ok($("input").value.includes("不知道钥匙下落"));
 findButton(card("chapter"), "按纲续写").click();
 assert.ok($("input").value.includes("chapter_key: ch01")); assert.ok($("input").value.includes("钟楼响了"));
@@ -792,9 +817,9 @@ assert.equal($("writing-novel-badge").hidden, true); assert.equal($("writing-nov
 assert.equal($("writing-novel-bible-summary").textContent.includes(attack), false);
 $("input").value = "保留草稿";
 findButton($("writing-novel-character-list"), "建立故事总纲").click();
-assert.equal(modes.at(-1), "bible"); assert.equal($("input").value, "保留草稿");
+assert.ok($("input").value.startsWith("保留草稿") && $("input").value.includes("故事总纲"));
 findButton($("writing-novel-chapter-list"), "推演第一章大纲").click();
-assert.equal(modes.at(-1), "outline"); assert.equal(focused, $("input"));
+assert.ok($("input").value.includes("推演第一章")); assert.equal(focused, $("input"));
 api.refresh(); const older = reads.shift(); api.refresh(); reply(data); older(JSON.stringify(blank));
 assert.ok(card("character"));
 api.refresh(); const wrongProject = reads.shift();

@@ -30,8 +30,8 @@ from .security import BrowserSecurityError, validate_browser_url
 from .video import MediaView, VideoRuntime
 from .video_publish import UPLOAD_URL, VIDEO_SUFFIXES, creator_script
 from .video_search import build_open_result_js, build_search_js
-from .video_share import ShareHistory, group_script, share_script
-from .video_watch import observe, playback_script
+from .video_share import ShareHistory, group_script, plain_review, share_script
+from .video_watch import FOCUS_DETAIL_JS, merge_ranges, observe, playback_script
 from .window import BrowserTabRecord, FireflyBrowserWindow, media_url
 
 
@@ -80,6 +80,8 @@ class BrowserController(QObject):
         self._video_drafts = {}
         self._last_viewed = None
         self._recent_videos = deque(maxlen=32)
+        self._idle_videos = deque(maxlen=32)
+        self._viewed_ranges = {}
         self._ai_cancelled = False
         self._shutting_down = False
         self._lock = threading.RLock()
@@ -108,9 +110,10 @@ class BrowserController(QObject):
         except Exception:
             pass
 
-    def translate_text(self, text: str, callback, *, context: str = "", title: str = "", action: str = "translate") -> bool:
+    def translate_text(self, text: str | list[str], callback, *, context: str = "", title: str = "", action: str = "translate") -> bool:
         """Translate browser text using the same writing model configured by the app."""
-        text = str(text or "").strip()
+        if not isinstance(text, list):
+            text = str(text or "").strip()
         if not text:
             return False
         owner = self.parent()
@@ -124,16 +127,23 @@ class BrowserController(QObject):
         def work():
             try:
                 from types import SimpleNamespace
-                from fireflyccw.writing.library_ai import resolve_library_model, translate_text_selection
+                from fireflyccw.writing.library_ai import (
+                    resolve_library_model, translate_text_selection, translate_web_paragraphs,
+                )
                 model_owner = SimpleNamespace(api_profiles=profiles, model_factory=factory)
                 model, label = resolve_library_model(model_owner, fast_translate=True, max_tokens=2048)
-                result = translate_text_selection(model, text, action=action, context_text=context,
-                                                  paper_title=title)
-                payload = {"ok": True, "text": result, "model": label}
+                if isinstance(text, list):
+                    blocks = translate_web_paragraphs(model, text, title)
+                    payload = {"ok": True, "blocks": blocks, "model": label}
+                else:
+                    result = translate_text_selection(model, text, action=action, context_text=context,
+                                                      paper_title=title)
+                    payload = {"ok": True, "text": result, "model": label}
             except Exception as error:
                 payload = {"ok": False, "error": str(error) or "翻译失败。"}
-            self.translationFinished.emit((callback, payload))
             self._translation_jobs.discard(threading.current_thread())
+            if isValid(self) and not self._shutting_down:
+                self.translationFinished.emit((callback, payload))
         thread = threading.Thread(target=work, name="firefly-browser-translation", daemon=True)
         self._translation_jobs.add(thread)
         thread.start()
@@ -265,6 +275,10 @@ class BrowserController(QObject):
 
     def _release_idle_media(self):
         for tid in self._idle_media_tabs():
+            tab = self._window.get_tab(tid)
+            if tab and QUrl(tab.url).host() == "www.douyin.com":
+                self._idle_videos.extend((video, tab.media_storage)
+                                         for source, video in self._recent_videos if source == tid)
             if self._active_ai_tab_id == tid:
                 self._active_ai_tab_id = ""
             self._window.close_tab(tid)
@@ -323,6 +337,8 @@ class BrowserController(QObject):
 
     def clear_data(self) -> None:
         self._recent_videos.clear()
+        self._idle_videos.clear()
+        self._viewed_ranges.clear()
         self._last_viewed = None
         self._shares.path.unlink(missing_ok=True)
         if self._window is not None:
@@ -980,6 +996,16 @@ class BrowserController(QObject):
 
         self._call_main_async(start, timeout=timeout, cancel_event=cancel_event)
 
+    def _player_snapshot(self, tid, cancel_event):
+        opts = dict(timeout=10, cancel_event=cancel_event)
+        result = self._snapshot(tid, **opts)
+        if result.get("url", "").startswith("https://www.douyin.com/video/"):
+            _, focus = self._run_js(tid, FOCUS_DETAIL_JS, hover_target=True, **opts)
+            if focus.get("point"):
+                self._settle(tid, 500, **opts)
+                return self._snapshot(tid, **opts)
+        return result
+
     def _watch_video(self, result, cancel_event, *, seconds=0, frames=True):
         data = result["snapshot"]
         video_id = (data.get("feed") or {}).get("video_id")
@@ -1006,8 +1032,19 @@ class BrowserController(QObject):
         updated = self._snapshot(tid, **opts)
         if (updated["snapshot"].get("feed") or {}).get("video_id") != video_id:
             raise BrowserActionError("观看期间已换片，请刷新当前视频。")
-        self._last_viewed = (tid, video_id, bool(seconds))
-        self._recent_videos.append((tid, video_id))
+        key = (tid, video_id)
+        segments = merge_ranges([*self._viewed_ranges.get(key, ()), *playback.pop("ranges", ())])
+        if playback["watched"] > 0:
+            if not self._recent_videos or self._recent_videos[-1] != key:
+                self._recent_videos.append(key)
+            self._viewed_ranges[key] = segments[-128:]
+            if len(self._viewed_ranges) > 32:
+                self._viewed_ranges.pop(next(iter(self._viewed_ranges)))
+        self._last_viewed = (tid, video_id, bool(seconds and playback["watched"] and not playback["stalled"]))
+        if duration := playback.get("duration"):
+            covered = sum(end - start for start, end in segments)
+            playback["covered"] = round(min(covered, duration), 2)
+            playback["complete"] = covered >= duration - min(0.25, duration * 0.02)
         return {**updated, "playback": playback}
 
     def _wait_for_feed(self, tid, cancel_event, *, previous="", liked_id="", expected="", frames=True, opening=False):
@@ -1033,9 +1070,11 @@ class BrowserController(QObject):
         if liked_id:
             result["like_status"] = "unconfirmed"
         elif expected and current != expected:
-            raise BrowserActionError("未进入指定搜索视频，不能对其他视频互动。请刷新搜索结果。")
+            raise BrowserActionError(f"未进入指定视频 {expected}，不能对其他视频互动。")
         elif previous and (not current or current == previous):
             raise BrowserActionError("未确认播放器切换到另一条视频，不计入观看数量。")
+        elif current:
+            raise BrowserActionError(f"已定位视频 {current}，但播放器尚未就绪。用 watch 继续等待，暂不计入已观看。")
         return result
 
     def _video_account(self, tid, cancel_event):
@@ -1176,11 +1215,8 @@ class BrowserController(QObject):
         return {**result, "comment_status": "unconfirmed"}
 
     @contextmanager
-    def _share_chat(self, tid, recipient, text, cancel_event, *, required=False):
-        """Observe the same account's group before sending, without changing the feed."""
-        if not required and not text and "群" not in recipient:
-            yield None
-            return
+    def _share_tab(self, tid, cancel_event):
+        """Use a temporary tab on the player's account, retaining the feed."""
         opts = dict(timeout=10, cancel_event=cancel_event)
 
         def create():
@@ -1197,17 +1233,28 @@ class BrowserController(QObject):
 
         chat, restore = self._call_main(create, **opts)
 
-        def run(stage, previous=()):
-            return self._run_js(chat, group_script(recipient, text, stage, previous),
-                                click_target=stage in ("select", "results", "send"), **opts)[1]
-
         def cleanup():
             if self._window:
                 self._window.close_tab(chat)
                 if self._active_ai_tab_id == chat:
                     self._active_ai_tab_id = restore if self._window.get_tab(restore) else ""
 
-        def select_group():
+        try:
+            yield chat
+        finally:
+            self._call_main(cleanup, timeout=5, cancel_event=None, ai=False)
+
+    @contextmanager
+    def _share_chat(self, tid, recipient, text, cancel_event, *, required=False, group_only=False,
+                    contact_only=False, reply_to=""):
+        opts = dict(timeout=10, cancel_event=cancel_event)
+
+        def run(stage, previous=()):
+            script = group_script(recipient, text, stage, previous, allow_contact=not group_only,
+                                  contact_only=contact_only, reply_to=reply_to)
+            return self._run_js(chat, script, click_target=stage in ("select", "results", "reply", "send"), **opts)[1]
+
+        def select_chat():
             url = QUrl("https://www.douyin.com/chat?isPopup=1")
             self._settle(chat, 350, navigate=lambda view: view.setUrl(url), timeout=25, cancel_event=cancel_event)
             self._snapshot(chat, **opts)
@@ -1241,24 +1288,42 @@ class BrowserController(QObject):
                     self._settle(chat, 400, **opts)
                 raise BrowserActionError(f"「{recipient}」{state.get('pending', pending)}，未发送。")
 
-        try:
+        with self._share_tab(tid, cancel_event) as chat:
             if required:
-                group = select_group()
+                group = select_chat()
             else:
                 group = None
-                with suppress(BrowserActionError):
-                    group = select_group()
+                try:
+                    group = select_chat()
+                except _ActionRejected:
+                    raise
+                except BrowserActionError:
+                    self._check_cancelled(cancel_event)
             yield group
-        finally:
-            self._call_main(cleanup, timeout=5, cancel_event=None, ai=False)
 
-    def _send_group(self, group, cancel_event, attempts, key, *, before_send=None):
+    def _share_cover(self, tid, video_id, cancel_event):
+        if not video_id.isascii() or not video_id.isdecimal():
+            return ""
+        with self._share_tab(tid, cancel_event) as detail:
+            url = QUrl("https://www.douyin.com/video/" + video_id)
+            self._settle(detail, 500, navigate=lambda view: view.setUrl(url), timeout=25, cancel_event=cancel_event)
+            for delay in (0, 500, 1000):
+                if delay:
+                    self._settle(detail, delay, timeout=5, cancel_event=cancel_event)
+                with suppress(_ActionRejected):
+                    state = self._run_js(detail, share_script(video_id, "", "cover"), timeout=5,
+                                         cancel_event=cancel_event)[1]
+                    if state.get("cover"):
+                        return state["cover"]
+        return ""
+
+    def _send_group(self, group, cancel_event, attempts, key, *, before_send=None, receipt=None):
         chat, run, _ = group
         opts = dict(timeout=10, cancel_event=cancel_event)
         if key in attempts:
             return "duplicate"
         if not run("write").get("ready"):
-            raise BrowserActionError("群聊输入框未就绪，未发送。")
+            raise BrowserActionError("会话输入框未就绪，未发送。")
         self._settle(chat, 350, **opts)
         if before_send:
             before_send()
@@ -1268,7 +1333,7 @@ class BrowserController(QObject):
         try:
             sent = run("send")
             if not sent.get("ready"):
-                raise _ActionRejected("群聊输入框已变化，未发送。")
+                raise _ActionRejected("会话输入框已变化，未发送。")
         except _ActionRejected:
             attempts.pop(key, None)
             raise
@@ -1277,26 +1342,57 @@ class BrowserController(QObject):
         try:
             for delay in (350, 500, 850, 1200, 1800, 2500, 3000, 3500):
                 self._settle(chat, delay, **opts)
-                if run("verify", sent).get("confirmed"):
+                check = run("verify", sent)
+                if check.get("confirmed"):
+                    if receipt is not None:
+                        receipt["message_id"] = check.get("messageId", "")
                     return "confirmed"
         except BrowserActionError:
             self._check_cancelled(cancel_event)
         return "unconfirmed"
 
-    def _group_action(self, recipient, text, submit, cancel_event, frames):
-        if not recipient or (submit and not text):
-            raise BrowserActionError("需要完整群名，发送时还需要消息正文。")
-        with self._share_chat("", recipient, text, cancel_event, required=True) as group:
+    def _chat_action(self, action, recipient, text, ref, submit, cancel_event, frames):
+        scope, verb = action.split("_")
+        direct = scope == "contact"
+        if not recipient or (verb != "read" and (not text or not submit)):
+            raise BrowserActionError("需要完整会话名称，发送或回复还需正文和 submit=true。")
+        if (verb == "reply" and not ref) or (ref and (verb == "send" or not ref.isascii() or not ref.isdecimal())):
+            raise BrowserActionError("请先读取该会话，引用回复用 reply 操作并传入原消息的字符串编号 ref。")
+        reply_to = ref if verb == "reply" else ""
+        with self._share_chat("", recipient, "" if verb == "read" else text, cancel_event,
+                              group_only=not direct, contact_only=direct, reply_to=reply_to) as group:
+            if not group:
+                raise BrowserActionError(f"未能核对指定{'好友' if direct else '群聊'}「{recipient}」，请检查完整名称和类型。")
             chat, run, _ = group
             account = self._video_account(chat, cancel_event)
-            if submit:
-                key = (recipient, text, account)
-                status = self._send_group(group, cancel_event, self._group_attempts, key)
-                return {"group_status": status}
-            rows = run("read").get("rows", [])
-            if not rows:
-                self._settle(chat, 800, timeout=5, cancel_event=cancel_event)
-                rows = run("read").get("rows", [])
+            result = {"scope": scope, "recipient": recipient, "action": verb}
+            if ref or verb == "read":
+                # Reopen at the latest message, then fetch older pages up to the exact cursor.
+                stalled = 0
+                for attempt in range(20):
+                    data = run("read", {"before": ref})
+                    rows = data.get("rows", [])
+                    if (not ref and (rows or attempt)) or (ref and data.get("found") and (rows or reply_to)):
+                        break
+                    if attempt == 19 or stalled >= 3:
+                        if not data.get("found"):
+                            raise BrowserActionError("原消息不在当前加载的记录内，请重新读取会话。")
+                        break
+                    if ref:
+                        stalled = 0 if run("older").get("moved") else stalled + 1
+                    self._settle(chat, 350 if ref and not stalled else 800, timeout=5, cancel_event=cancel_event)
+            if verb != "read":
+                key = (scope, recipient, text, account, reply_to)
+                if key in self._group_attempts:
+                    return dict(result, group_status="duplicate")
+                if reply_to:
+                    run("locate")
+                    self._settle(chat, 400, timeout=5, cancel_event=cancel_event)
+                    if not run("reply").get("selected"):
+                        raise BrowserActionError("回复入口被遮挡，未发消息。")
+                    self._settle(chat, 400, timeout=5, cancel_event=cancel_event)
+                status = self._send_group(group, cancel_event, self._group_attempts, key, receipt=result)
+                return dict(result, group_status=status)
             images = []
             for row in reversed(rows):
                 rect = row.pop("rect", None)
@@ -1304,7 +1400,7 @@ class BrowserController(QObject):
                     with suppress(BrowserActionError):
                         raw = self.screenshot_tab_rect(chat, rect, cancel_event=cancel_event)
                         images.append((row["id"], base64.b64encode(raw).decode("ascii")))
-            return {"group_status": "read", "rows": rows, "images": images}
+            return dict(result, group_status="read", rows=rows, images=images)
 
     def _share_stage(self, label):
         with self._lock:
@@ -1322,13 +1418,20 @@ class BrowserController(QObject):
             key = (row["video_id"], row["recipient"], account, "card")
             with self._share_chat("", row["recipient"], row["reason"] if check_reason else "", cancel_event) as group:
                 if group and self._video_account(group[0], cancel_event) == account:
-                    receipt = dict(anchor=row["anchor"], videoId=row["video_id"], cover=row.get("cover", ""))
+                    receipt = dict(anchor=row["anchor"], videoId=row["video_id"], cover=row.get("cover", ""),
+                                   cardMessageId=row.get("card_message_id", ""))
+                    if check_card and receipt["cardMessageId"] and not receipt["cover"]:
+                        with suppress(BrowserActionError):
+                            receipt["cover"] = self._share_cover(group[0], row["video_id"], cancel_event)
+                        self._check_cancelled(cancel_event)
                     if check_card and group[1]("video", receipt).get("confirmed"):
-                        row = self._shares.save(key, "confirmed")
+                        row = self._shares.save(key, "confirmed", cover=receipt["cover"])
                     if check_reason and group[1]("verify", dict(anchor=row["anchor"], ids=[])).get("confirmed"):
                         row = self._shares.save(key, row["stage"], reason_stage="confirmed")
         record = {k: row[k] for k in ("video_id", "recipient", "mode", "stage", "updated")} if row else {}
         if row and row["mode"] == "card":
+            if row.get("card_message_id") and row["stage"] == "unconfirmed":
+                record["new_card"] = True
             record["reason_stage"] = row.get("reason_stage", "unknown")
             if row.get("reason") and row.get("reason_stage") == "pending":
                 record["reason"] = row["reason"]
@@ -1353,7 +1456,7 @@ class BrowserController(QObject):
 
     def _share_reason(self, video_id, recipient, text, user_received, cancel_event):
         if not video_id or not recipient:
-            raise BrowserActionError("请用 share_status 核对原视频编号和完整群名。")
+            raise BrowserActionError("请用 share_status 核对原视频编号和收件人全名。")
         account = self._call_main(lambda: self.ensure_window().media_account("https://www.douyin.com/")[0],
                                   timeout=5, cancel_event=cancel_event)
         row = self._shares.latest(account, video_id, recipient, "card")
@@ -1363,7 +1466,7 @@ class BrowserController(QObject):
             return {"share_status": "duplicate", "reason_only": True}
         if row["stage"] != "confirmed" and not user_received:
             raise BrowserActionError("尚未核实卡片送达。请先查询 share_status，或由用户确认已收到视频。")
-        text = text or row.get("reason", "")
+        text = plain_review(text or row.get("reason", ""))
         if not text:
             raise BrowserActionError("这条旧记录没有保存理由，请提供推荐理由正文。")
         key = (video_id, recipient, account, "card")
@@ -1377,7 +1480,7 @@ class BrowserController(QObject):
             status = self._send_reason(group, key, row["stage"], text, cancel_event)
             return {"share_status": status, "reason_only": True}
 
-    def _video_share(self, tid, video_id, recipient, text, submit, cancel_event, share_mode):
+    def _video_share(self, tid, video_id, recipient, text, submit, cancel_event, share_mode, card_only=False):
         if not video_id.isascii() or not video_id.isdecimal() or (submit and not recipient):
             raise BrowserActionError("请指定当前 video_id，发送时还需 recipient 完整名称。")
         opts = dict(timeout=10, cancel_event=cancel_event)
@@ -1413,7 +1516,14 @@ class BrowserController(QObject):
             return state
 
         def prepare_picker():
-            run("hover")
+            for delay in (0, 250, 450, 800, 1200):
+                if delay:
+                    self._settle(tid, delay, **opts)
+                state = run("hover")
+                if not state.get("pending"):
+                    break
+            else:
+                raise BrowserActionError(f"{state['pending']}，未点击分享。不要猜按钮编号或重复提交。")
             self._settle(tid, 450, **opts)
             if "names" not in run("read"):
                 run("open")
@@ -1421,7 +1531,7 @@ class BrowserController(QObject):
             if "names" not in state:
                 self._snapshot(tid, **opts)
                 raise BrowserActionError("未识别分享面板，请检查登录或弹窗，未发送。")
-            if state.get("query") and state.get("count") != 1:
+            if state.get("query") and state.get("query") != recipient:
                 run("search", "")
                 state = wait_for_rows()
             if recipient and state.get("searchable") and not state.get("count"):
@@ -1441,7 +1551,13 @@ class BrowserController(QObject):
             # switch formats to retry a send whose acknowledgement was lost.
             if share_mode != "card" or other["stage"] != "confirmed":
                 return {"share_status": "duplicate"}
+            card_only = True
+        if card_only and not link:
             text = ""
+        elif text:
+            text = plain_review(text)
+            if not text and submit:
+                raise BrowserActionError("点评需要有具体文字，尚未点击分享。")
         self._share_stage("核对分享视频和抖音账号")
         initial = self._snapshot(tid, **opts)
         if initial["snapshot"].get("verification"):
@@ -1469,7 +1585,7 @@ class BrowserController(QObject):
         if self._video_account(tid, cancel_event) != account:
             raise BrowserActionError("抖音账号已变化，未分享。")
         if submit:
-            self._shares.save(key, "locating", anchor="", cover="",
+            self._shares.save(key, "locating", anchor="", cover="", card_message_id="",
                               reason=text if not link else "", reason_stage="pending" if text and not link else "none")
             self._share_stage("查找分享对象")
         if submit and link:
@@ -1494,26 +1610,90 @@ class BrowserController(QObject):
         if state.get("shared"):
             self._shares.save(key, "already")
             return {"share_status": "duplicate"}
-        self._share_stage("核对群聊和分享面板")
-        with self._share_chat(tid, recipient, text, cancel_event) as group:
-            # The hover panel may close while we wait for the group to load.
+        self._share_stage("核对收件人和分享面板")
+        with ExitStack() as chats:
+            group = chats.enter_context(self._share_chat(tid, recipient, text, cancel_event))
+            if not group and (text or not card_only):
+                raise BrowserActionError(f"无法核对「{recipient}」的会话和点评输入框，卡片与点评均未发送。")
+            # Loading a conversation can dismiss the hover panel.
             if "names" not in run("read"):
                 prepare_picker()
+            is_group = True
+            if group and group[1]:
+                # Ignore messages that arrived while reopening the share picker.
+                latest = group[1]("wait")
+                if not latest.get("ready"):
+                    raise _ActionRejected("目标会话尚未就绪，未提交分享。")
+                is_group = latest.get("isGroup", is_group)
+                if text and latest.get("hasDraft"):
+                    raise _ActionRejected("目标会话输入框已有草稿，卡片与点评均未发送。")
+                group = (group[0], group[1], latest.get("anchor", ""))
+            if not text and not card_only and is_group:
+                raise BrowserActionError("尚未点击分享。请用同一视频编号和群名重新调用 share，text 写一句结合视频内容的群聊点评。只有用户明确只发卡片时才用 card_only=true。")
             self._share_stage("发送原生卡片并等待回执")
             result = self._submit_share(tid, key, run, group, cancel_event)
-            if result["share_status"] != "unconfirmed":
-                self._shares.save(key, result["share_status"])
-            if text and result["share_status"] == "confirmed":
-                if group:
-                    try:
-                        status = self._send_reason(group, key, "confirmed", text, cancel_event)
-                        result["reason_result"] = ("已在目标群确认发出分享理由。" if status == "confirmed"
-                                                   else "理由发送结果未确认，不要重发。")
-                    except BrowserActionError as exc:
-                        result["reason_result"] = f"理由未确认。{exc} 请查分享进度，勿重发卡片。"
-                else:
-                    result["reason_result"] = "未找到唯一群聊，理由尚未发送，可用 share_reason 单独补发。"
+            # Background chat tabs can miss the live event. Re-open only the
+            # conversation, keeping the original pre-click anchor and account.
+            receipt = result.pop("recheck", None)
+            if receipt:
+                self._share_stage("重新读取目标会话的卡片回执")
+                self._check_cancelled(cancel_event)
+                with suppress(BrowserActionError):
+                    fresh = chats.enter_context(self._share_chat(tid, recipient, text, cancel_event))
+                    if fresh and self._video_account(fresh[0], cancel_event) == account:
+                        for delay in (0, 500, 1000):
+                            if delay:
+                                self._settle(fresh[0], delay, **opts)
+                            evidence = fresh[1]("video", receipt)
+                            if evidence.get("confirmed") or evidence.get("newCard"):
+                                group = (fresh[0], fresh[1], receipt["anchor"])
+                                result = self._card_result(evidence)
+                                break
+                            if evidence.get("count"):
+                                break
+                self._check_cancelled(cancel_event)
+            if result.get("new_card") and result.get("card_message_id") and group and group[2]:
+                # Feed slides often have no poster. Read the exact video's detail
+                # before giving up on an otherwise identifiable outgoing card.
+                with suppress(BrowserActionError):
+                    cover = self._share_cover(group[0], video_id, cancel_event)
+                    if cover:
+                        evidence = group[1]("video", dict(anchor=group[2], videoId=video_id, cover=cover,
+                                                          cardMessageId=result["card_message_id"]))
+                        if evidence.get("confirmed"):
+                            result = self._card_result(evidence)
+            if result["share_status"] != "unconfirmed" or result.get("card_message_id"):
+                self._shares.save(key, result["share_status"], card_message_id=result.get("card_message_id"))
+            # The picker often closes before a toast is visible. A fresh card
+            # without a public ID is usable only here, never as proof of delivery.
+            if text and (result["share_status"] == "confirmed" or result.get("new_card")):
+                try:
+                    self._check_cancelled(cancel_event)
+                    if self._video_account(group[0], cancel_event) != account:
+                        raise BrowserActionError("抖音账号已变化，未发点评。")
+                    if group[1]("existing").get("exists"):
+                        if group[2] and group[1]("verify", dict(anchor=group[2], ids=[])).get("confirmed"):
+                            self._shares.save(key, result["share_status"], reason_stage="confirmed")
+                            status = "confirmed"
+                        else:
+                            status = "duplicate"
+                    else:
+                        status = self._send_reason(group, key, result["share_status"], text, cancel_event)
+                    result["reason_result"] = {
+                        "confirmed": "已在目标会话确认发出分享理由。",
+                        "duplicate": "发现相同点评，本次未重复发送。",
+                        "unconfirmed": "点评已尝试发送，回执未确认，不要重发。",
+                    }[status]
+                except BrowserActionError as exc:
+                    result["reason_result"] = f"点评未确认。{exc} 请查分享进度，勿重发卡片。"
             return result
+
+    @staticmethod
+    def _card_result(evidence):
+        if evidence.get("confirmed"):
+            return {"share_status": "confirmed", "card_message_id": evidence.get("cardMessageId", "")}
+        return {"share_status": "unconfirmed", "new_card": True,
+                "card_message_id": evidence.get("cardMessageId", "")}
 
     def _submit_share(self, tid, key, run, group, cancel_event):
         # Do not retry a click whose acknowledgement may have been lost.
@@ -1529,8 +1709,9 @@ class BrowserController(QObject):
         receipt = dict(anchor=anchor, videoId=key[0], cover=before.get("cover", ""))
         if anchor and receipt["cover"]:
             self._shares.save(key, "unconfirmed", anchor=anchor, cover=receipt["cover"])
+        evidence = {}
         try:
-            for delay in (200, 400, 600, 900, 1200, 1600, 2000):
+            for delay in (200, 400, 600, 900, 1200, 1600, 2000, 2600):
                 self._settle(tid, delay, timeout=10, cancel_event=cancel_event)
                 try:
                     state = run("read")
@@ -1546,12 +1727,22 @@ class BrowserController(QObject):
                     return {"share_status": "confirmed"}
                 if read_chat and anchor:
                     try:
-                        if read_chat("video", receipt).get("confirmed"):
-                            return {"share_status": "confirmed"}
+                        current = read_chat("video", receipt)
+                        if current.get("confirmed"):
+                            return self._card_result(current)
+                        if (current.get("newCard") and before.get("point") and current.get("cardMessageId")
+                                and current["cardMessageId"] == evidence.get("cardMessageId")):
+                            return self._card_result(current)
+                        evidence = current
                     except BrowserActionError:
                         read_chat = None  # The picker can still acknowledge the share.
         except BrowserActionError:
-            return {"share_status": "unconfirmed"}
+            self._check_cancelled(cancel_event)
+        if anchor and before.get("point"):
+            if evidence.get("newCard"):
+                return self._card_result(evidence)
+            if not evidence.get("count"):
+                return {"share_status": "unconfirmed", "recheck": receipt}
         return {"share_status": "unconfirmed"}
 
     def _publish_video(self, file, title, caption, ref, submit, show_window, cancel_event):
@@ -1640,7 +1831,7 @@ class BrowserController(QObject):
 
     def ai_video(self, action: str, *, url="", ref="", text="", submit=False, show_window=False, video_id="", recipient="",
                  file=None, title="",
-                 seconds=5, frames=True, share_mode="auto", user_received=False,
+                 seconds=5, frames=True, share_mode="auto", user_received=False, card_only=False,
                  allow_localhost=False, figures_dir=None, cancel_event=None):
         if action == "share_reason":
             if not submit:
@@ -1654,12 +1845,9 @@ class BrowserController(QObject):
             if reason := self.video_runtime.unavailable():
                 raise BrowserActionError(reason)
             return self._publish_video(file, title.strip(), text.strip(), ref, submit, show_window, cancel_event)
-        if action == "group_send" and not submit:
-            raise BrowserActionError("群聊发送需要 submit=true，未发送。")
-        if action in ("group_read", "group_send"):
-            with self._operation("操作抖音群聊", cancel_event):
-                return self._group_action(recipient.strip(), text.strip(), action == "group_send" and submit,
-                                          cancel_event, frames)
+        if action in ("group_read", "group_send", "group_reply", "contact_read", "contact_send", "contact_reply"):
+            with self._operation("操作抖音会话", cancel_event):
+                return self._chat_action(action, recipient.strip(), text.strip(), ref.strip(), submit, cancel_event, frames)
         if action == "open" and url and QUrl(url).host() == "www.douyin.com":
             path = QUrl(url).path().removeprefix("/root")
             if path.startswith("/search/") and "modal_id=" not in QUrl(url).query():
@@ -1673,6 +1861,10 @@ class BrowserController(QObject):
             data = result["snapshot"]
             tid = result["tab_id"]
             with self._operation("等待抖音推荐加载", cancel_event):
+                if url and QUrl(url).host() == "www.douyin.com":
+                    path = QUrl(url).path().strip("/").split("/")
+                    if len(path) == 2 and path[0] == "video" and path[1].isdecimal():
+                        return self._wait_for_feed(tid, cancel_event, expected=path[1], frames=frames, opening=True)
                 if data.get("feed") and (data.get("video") or {}).get("readyState", 0) >= 2:
                     return self._watch_video(result, cancel_event, frames=frames)
                 if url:
@@ -1692,6 +1884,12 @@ class BrowserController(QObject):
             if action in ("close", "like", "comments", "comment", "share", "watch", "open_result"):
                 window = self._window
                 rec = window and (window.get_tab(self._active_ai_tab_id) or window.active_tab())
+                # The user may answer a recipient question after the 60 s idle
+                # timeout. Never reuse the assistant's group listener as a player.
+                if (action == "share" and window and video_id.isascii() and video_id.isdecimal()
+                        and (not rec or not rec.media or rec.is_task or QUrl(rec.url).path().rstrip("/") == "/chat")
+                        and (video_id, window.media_account("https://www.douyin.com/")[0]) in self._idle_videos):
+                    return ""
                 if not rec or not rec.media or rec.is_task:
                     if action in ("watch", "open_result"):
                         raise BrowserActionError("请先切到对应的抖音视频标签页。")
@@ -1705,11 +1903,29 @@ class BrowserController(QObject):
                 return rec.tab_id
             window = self.ensure_window()
             for rec in (window.get_tab(self._active_ai_tab_id), window.active_tab(), *reversed(window.list_tabs())):
-                if rec is not None and rec.media and (not rec.profile_key or rec.owner == "user"):
+                if rec is not None and rec.media and not rec.is_task and (not rec.profile_key or rec.owner == "user"):
+                    if action in ("next", "previous"):
+                        url = QUrl(rec.url)
+                        if (url.host() != "www.douyin.com" or url.path().rstrip("/") == "/chat"
+                                or rec.media_storage != window.media_account(rec.url)[0]):
+                            continue
                     return rec.tab_id
+            if action == "next":
+                return ""
             raise BrowserActionError("请先打开视频标签页。")
 
         tid = self._call_main(select, timeout=5, cancel_event=cancel_event)
+        if not tid and action == "share":
+            result = self.ai_open(f"https://www.douyin.com/video/{video_id}", new_tab=True, media=True,
+                                  cancel_event=cancel_event, timeout=45)
+            tid = result["tab_id"]
+            with self._operation("恢复刚才选择的视频", cancel_event):
+                if (video_id, self._video_account(tid, cancel_event)) not in self._idle_videos:
+                    raise BrowserActionError("抖音账号已变化，未分享。")
+                self._wait_for_feed(tid, cancel_event, expected=video_id, frames=False, opening=True)
+        if not tid and action == "next":
+            return self.ai_video("open", show_window=show_window, frames=frames, cancel_event=cancel_event,
+                                 allow_localhost=allow_localhost)
         args = dict(tab_id=tid, cancel_event=cancel_event)
         if action == "close":
             return self.ai_close(**args)
@@ -1727,7 +1943,7 @@ class BrowserController(QObject):
             if action == "open_result":
                 return self._open_search_result(tid, ref, cancel_event, frames=frames)
             if action == "watch":
-                current = self._snapshot(tid, timeout=10, cancel_event=cancel_event)
+                current = self._player_snapshot(tid, cancel_event)
                 if video_id and (current["snapshot"].get("feed") or {}).get("video_id") != video_id:
                     raise BrowserActionError("当前视频已变化，请核对视频编号。")
                 return self._watch_video(current, cancel_event, seconds=max(1, seconds), frames=frames)
@@ -1740,7 +1956,7 @@ class BrowserController(QObject):
                 elif not (current["snapshot"].get("video") or {}).get("paused"):
                     self._watch_video(current, cancel_event, seconds=random.uniform(3, 5), frames=False)
             if action == "share":
-                return self._video_share(tid, video_id, recipient.strip(), text.strip(), submit, cancel_event, share_mode)
+                return self._video_share(tid, video_id, recipient.strip(), text.strip(), submit, cancel_event, share_mode, card_only)
             if action in ("comments", "comment"):
                 if action == "comment" and (not video_id or not text.strip()):
                     raise BrowserActionError("发表评论需要指定当前视频的 video_id 和评论正文 text。")
@@ -1760,7 +1976,7 @@ class BrowserController(QObject):
                 previous = ""
                 switch_ref = None
                 if action in ("next", "previous"):
-                    before = self._snapshot(tid, timeout=10, cancel_event=cancel_event)
+                    before = self._player_snapshot(tid, cancel_event)
                     feed = before["snapshot"].get("feed") or {}
                     previous = feed.get("video_id", "")
                     switch = feed.get("controls", {}).get(action)
@@ -1856,10 +2072,19 @@ class BrowserController(QObject):
             return self._snapshot(tid, timeout=timeout, cancel_event=cancel_event)
 
     def _interact(self, tab_id, js, key, delay_ms, *, timeout, cancel_event):
-        tid, detail = self._run_js(tab_id, js, timeout=timeout, cancel_event=cancel_event)
+        opts = dict(timeout=timeout, cancel_event=cancel_event)
+        track_tabs = key in ("clicked", "typed")
+        if track_tabs:
+            existing = self._call_main(lambda: {t.tab_id for t in self.ensure_window().list_tabs()}, **opts)
+        tid, detail = self._run_js(tab_id, js, **opts)
         if delay_ms:
-            self._settle(tid, delay_ms, timeout=timeout, cancel_event=cancel_event)
-        result = self._snapshot(tid, timeout=timeout, cancel_event=cancel_event)
+            self._settle(tid, delay_ms, **opts)
+        result = self._snapshot(tid, **opts)
+        if track_tabs:
+            def opened():
+                return [self._info(t) for t in self._window.list_tabs()
+                        if t.tab_id not in existing and t.opener_tab_id == tid and not t.is_task]
+            result["opened_tabs"] = self._call_main(opened, **opts)
         result[key] = detail
         return result
 
@@ -1874,7 +2099,7 @@ class BrowserController(QObject):
                 tab_id: str = "", cancel_event=None, timeout: float = 15.0) -> dict:
         with self._operation("填写网页", cancel_event):
             js = build_type_ref_js(ref, text, clear=clear, submit=submit)
-            return self._interact(tab_id, js, "typed", 600 if submit else 0, timeout=timeout, cancel_event=cancel_event)
+            return self._interact(tab_id, js, "typed", 600 if submit else 200, timeout=timeout, cancel_event=cancel_event)
 
     def ai_scroll(self, direction: str = "down", amount: int = 600, *, tab_id: str = "",
                   cancel_event=None, timeout: float = 15.0) -> dict:
@@ -1886,11 +2111,24 @@ class BrowserController(QObject):
         with self._operation("返回上一页", cancel_event):
             def back():
                 rec = self._target(tab_id)
-                rec.view.back()
-                return rec.tab_id
+                history = rec.view.history()
+                if not history.canGoBack():
+                    raise BrowserActionError("当前标签页没有上一页。若刚打开了新标签页，请切换回原标签页。")
+                if rec.media:
+                    rec.view.back()
+                    return rec.tab_id, None
+                # Toolbar back can skip pushState entries created by scripted clicks.
+                index = history.currentItemIndex()
+                history.goToItem(history.backItem())
+                return rec.tab_id, index
 
-            tid = self._call_main(back, timeout=timeout, cancel_event=cancel_event)
+            tid, index = self._call_main(back, timeout=timeout, cancel_event=cancel_event)
             self._settle(tid, 450, timeout=timeout, cancel_event=cancel_event)
+            if index is not None:
+                current = self._call_main(lambda: self._target(tid).view.history().currentItemIndex(),
+                                          timeout=timeout, cancel_event=cancel_event)
+                if current >= index:
+                    raise BrowserActionError("未确认已返回上一页，请读取当前快照核对。")
             return self._snapshot(tid, timeout=timeout, cancel_event=cancel_event)
 
     def ai_tabs(self, *, cancel_event=None, timeout: float = 10.0) -> dict:
@@ -1987,7 +2225,10 @@ class BrowserController(QObject):
             return self._info(rec)
 
         with self._operation("切换标签页", cancel_event):
-            return self._call_main(switch, timeout=timeout, cancel_event=cancel_event)
+            info = self._call_main(switch, timeout=timeout, cancel_event=cancel_event)
+            if not info["url"]:
+                return info
+            return self._snapshot(tab_id, timeout=timeout, cancel_event=cancel_event)
 
     def ai_screenshot(self, *, figures_dir: Path | None = None, tab_id: str = "",
                       cancel_event=None, timeout: float = 15.0) -> dict:

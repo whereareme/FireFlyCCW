@@ -56,7 +56,7 @@ description: 从主题和资料起草中文/英文论文、综述、开题报告
 - LaTeX 命令、公式与引用：[latex-preservation](references/latex-preservation.md)
 - 中文学术规范：[chinese-academic-standards](references/chinese-academic-standards.md)。
 - 引用标准：[citation-standards](references/citation-standards.md)。
-- 文献阅读与学术写作模式入口：[literature-reading](references/literature-reading.md)。文献或领域调研任务先按 `map` / `deconstruct` / `critique` / `figure` / `polish` 选择模式，再按需读取对应规范；`figure` 读取 [reading-mode-figure](references/reading-mode-figure.md)，`polish` 读取 [reading-mode-polish](references/reading-mode-polish.md)。
+- 文献阅读和学术写作参考 [literature-reading](references/literature-reading.md)。按本轮目标组合使用各项规范。核对图表后改写结果段时，先用 [reading-mode-figure](references/reading-mode-figure.md) 核对证据，再用 [reading-mode-polish](references/reading-mode-polish.md) 处理表达，直接交付用户要求的内容。
 
 长文分章节处理；先了解相关上下文，避免只改一句导致摘要、结果和结论不一致。
 学术项目初始化可按需选择模板；交稿前使用 `audit_academic_compliance` 做静态体检。
