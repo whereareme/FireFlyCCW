@@ -657,7 +657,7 @@ class PreferencesBridge(QObject):
             "custom_bg": custom_bg or "",
             "autostart_supported": autostart_supported,
             "launch_at_startup": launch_at_startup,
-            "app_version": updater.current_app_version(),
+            "app_version": updater.display_version(updater.current_app_version()),
             "update_feed_url": update_feed_url,
             "skipped_update_version": str(self.settings.value("skipped_update_version", "") or "").strip(),
             "auto_update_check": not bool(os.environ.get("PYTEST_CURRENT_TEST")),
@@ -950,7 +950,7 @@ class PreferencesBridge(QObject):
         if self.settings.status() != QSettings.Status.NoError:
             return self.result(False, "保存忽略版本失败。")
         self.changed.emit(self.snapshot())
-        return self.result(True, f"已忽略 v{cleaned} 更新提示。" if cleaned else "已恢复更新提示。")
+        return self.result(True, "已忽略本次更新提示。" if cleaned else "已恢复更新提示。")
 
     @Slot(str, result=str)
     def openUpdateRelease(self, url):

@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,28 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def read_project_version(repo_root: Path) -> str:
     data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     return str(data["project"]["version"]).strip()
+
+
+def release_revision(version: str, tag: str) -> int:
+    if tag == f"v{version}":
+        return 0
+    match = re.fullmatch(rf"v{re.escape(version)}\.([1-9][0-9]*)", tag)
+    if not match or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError(f"Expected v{version} or v{version}.<revision>, got {tag!r}")
+    return int(match[1])
+
+
+def next_hotfix_tag(version: str) -> str:
+    refs = subprocess.check_output(
+        ["git", "ls-remote", "--tags", "--refs", "origin", f"refs/tags/v{version}*"],
+        cwd=REPO_ROOT, text=True,
+    )
+    tags = [line.split("refs/tags/")[-1] for line in refs.splitlines()]
+    if f"v{version}" not in tags:
+        raise ValueError(f"Publish v{version} before creating a hotfix")
+    revisions = [release_revision(version, tag) for tag in tags
+                 if re.fullmatch(rf"v{re.escape(version)}\.[1-9][0-9]*", tag)]
+    return f"v{version}.{max(revisions, default=0) + 1}"
 
 
 def read_python_version(repo_root: Path) -> str:
@@ -230,17 +253,34 @@ def build_wheel_and_requirements(
     staging_root: Path,
     *,
     uv_exe: Path,
+    revision: int = 0,
 ) -> tuple[Path, Path]:
     wheels_dir = staging_root / "wheels"
     if wheels_dir.exists():
         shutil.rmtree(wheels_dir)
     wheels_dir.mkdir(parents=True, exist_ok=True)
 
-    run_checked([str(uv_exe), "build", "--wheel", "--out-dir", str(wheels_dir), "--no-sources"], cwd=repo_root)
+    command = [str(uv_exe), "build", "--wheel", "--out-dir", str(wheels_dir.resolve()), "--no-sources"]
+    if revision:
+        # Build against a private copy so the checkout and uv.lock retain the public version.
+        version = read_project_version(repo_root)
+        with tempfile.TemporaryDirectory(dir=staging_root) as temp:
+            source = Path(temp)
+            for name in ("README.md", "LICENSE", ".gitignore"):
+                shutil.copy2(repo_root / name, source / name)
+            shutil.copytree(repo_root / "src", source / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            project = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+            project = project.replace(f'version = "{version}"', f'version = "{version}.{revision}"', 1)
+            (source / "pyproject.toml").write_text(project, encoding="utf-8")
+            run_checked(command, cwd=source)
+    else:
+        run_checked(command, cwd=repo_root)
     wheels = sorted(wheels_dir.glob("fireflyccw-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected 1 built wheel in {wheels_dir}, found {len(wheels)}")
     wheel_path = wheels[0]
+    if revision and not wheel_path.name.startswith(f"fireflyccw-{version}.{revision}-"):
+        raise RuntimeError(f"Missing hotfix revision in {wheel_path.name}")
 
     run_checked(
         [
@@ -666,8 +706,14 @@ def write_release_manifest(
     tag: str | None = None,
 ) -> Path:
     tag = tag or f"v{version}"
+    revision = release_revision(version, tag)
+    if revision and not wheel.name.startswith(f"fireflyccw-{tag[1:]}-"):
+        raise ValueError("Hotfix wheel version does not match release tag")
     manifest = {
-        "version": version,
+        "version": tag[1:],
+        "display_version": version,
+        "revision": revision,
+        "update_type": "hotfix" if revision else "release",
         "tag": tag,
         "published_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "notes": notes.strip() or f"FireFlyCCW v{version} Windows release.",
@@ -692,6 +738,7 @@ def main() -> int:
     parser.add_argument("--require-installer", action="store_true", help="Fail if Inno Setup (ISCC.exe) is unavailable.")
     parser.add_argument("--notes-file", type=Path, help="Optional release notes file for latest.json.")
     parser.add_argument("--tag", help="Release tag name (defaults to v<version>).")
+    parser.add_argument("--next-hotfix", action="store_true", help="Print the next available hotfix tag and exit.")
     parser.add_argument(
         "--release-base-url",
         help="Base URL used for downloadable assets in latest.json.",
@@ -709,14 +756,18 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = args.source_root.resolve()
+    version = read_project_version(repo_root)
+    if args.next_hotfix:
+        print(next_hotfix_tag(version))
+        return 0
     output_dir = args.output_dir.resolve()
     staging_dir = args.staging_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
-    version = read_project_version(repo_root)
     python_version = read_python_version(repo_root)
     tag = args.tag or f"v{version}"
+    revision = release_revision(version, tag)
     release_base_url = args.release_base_url or (
         f"https://github.com/whereareme/FireFlyCCW/releases/download/{tag}"
     )
@@ -724,7 +775,9 @@ def main() -> int:
         raise FileNotFoundError(args.notes_file)
     uv_exe = find_uv_executable()
 
-    wheel_path, requirements_path = build_wheel_and_requirements(repo_root, staging_dir, uv_exe=uv_exe)
+    wheel_path, requirements_path = build_wheel_and_requirements(
+        repo_root, staging_dir, uv_exe=uv_exe, revision=revision,
+    )
 
     bundled_uv: Path | None = None
     bundled_python_dir: Path | None = None
@@ -743,7 +796,7 @@ def main() -> int:
         if requirements_path is not None and requirements_path.is_file()
         else "",
     ]
-    stamp_text = f"{version}-{hashlib.sha256(':'.join(stamp_parts).encode('ascii')).hexdigest()[:12]}"
+    stamp_text = f"{tag[1:]}-{hashlib.sha256(':'.join(stamp_parts).encode('ascii')).hexdigest()[:12]}"
 
     launcher_exe = compile_windows_launcher(
         repo_root=repo_root,

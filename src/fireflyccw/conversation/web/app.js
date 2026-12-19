@@ -2375,8 +2375,11 @@ function openUpdateNotesDialog(result) {
   const latest = result.latest_version ? `v${result.latest_version}` : "";
   const current = result.current_version ? `v${result.current_version}` : `v${preferencesState.app_version || "0.1.0"}`;
   const published = formatReleaseDate(result.published_at || result.manifest?.published_at || "");
-  $("update-dialog-title").textContent = latest ? `发现新版本 ${latest}` : "发现新版本";
-  $("update-dialog-badge").textContent = latest || "新版本";
+  const hotfix = result.update_type === "hotfix";
+  $("update-dialog-title").textContent = hotfix ? "发现修复补丁" : (latest ? `发现新版本 ${latest}` : "发现新版本");
+  $("update-dialog-badge").textContent = hotfix ? `补丁 #${result.latest_revision}` : (latest || "新版本");
+  $("update-dialog-apply").textContent = hotfix ? "立即修复" : "立即更新";
+  $("update-dialog-skip").textContent = hotfix ? "忽略此补丁" : "忽略此版本";
   const metaParts = [`当前版本 ${current}`];
   if (published) metaParts.push(`发布于 ${published}`);
   $("update-dialog-meta").textContent = metaParts.join(" · ");
@@ -2429,18 +2432,21 @@ function renderUpdateResult(result) {
   if (result.operation === "check" && result.ok) {
     updateManifest = result.manifest || null; updateReleaseUrl = result.release_url || "";
     updateCheckResult = result;
+    const hotfix = result.update_type === "hotfix";
+    $("hot-update").textContent = hotfix ? "立即修复" : "立即更新";
+    $("update-latest-label").textContent = hotfix ? "可用补丁" : "最新版本";
     $("update-available").hidden = !result.available;
-    $("update-latest-version").textContent = result.latest_version ? `v${result.latest_version}` : "";
+    $("update-latest-version").textContent = hotfix ? `#${result.latest_revision}` : (result.latest_version ? `v${result.latest_version}` : "");
     $("update-notes").textContent = result.notes || "暂无发布说明。";
     $("update-notes").hidden = !result.available;
     $("hot-update").hidden = !result.available || !result.can_hot_update;
     if ($("view-update-notes")) $("view-update-notes").hidden = !result.available;
     $("open-release-page").hidden = !result.available || !updateReleaseUrl;
     const hint = !result.can_hot_update && result.hot_update_reason;
-    updateStatusText(result.available ? (hint || "发现新版本") : "当前已是最新版本", result.available ? "available" : "ok");
+    updateStatusText(result.available ? (hint || (hotfix ? "发现修复补丁" : "发现新版本")) : "当前已是最新版本", result.available ? "available" : "ok");
     if (result.available) {
       const skipped = String(preferencesState.skipped_update_version || "").trim().replace(/^v/i, "");
-      const latest = String(result.latest_version || "").trim().replace(/^v/i, "");
+      const latest = String(result.update_id || result.latest_version || "").trim().replace(/^v/i, "");
       if (mode !== "auto" || !skipped || skipped !== latest) {
         openUpdateNotesDialog(result);
       }
@@ -2559,7 +2565,7 @@ if ($("update-notes-dialog")) {
     if (updateReleaseUrl) preferencesBridge.openUpdateRelease(updateReleaseUrl, preferenceResult);
   };
   if ($("update-dialog-skip")) $("update-dialog-skip").onclick = () => {
-    const version = updateCheckResult?.latest_version || "";
+    const version = updateCheckResult?.update_id || updateCheckResult?.latest_version || "";
     if (version && preferencesBridge?.skipUpdateVersion) {
       preferencesBridge.skipUpdateVersion(version, preferenceResult);
     }

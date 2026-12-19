@@ -41,6 +41,33 @@ class FakeResponse:
         return self._stream.read(size)
 
 
+def test_hotfix_upgrade_and_restart(monkeypatch):
+    manifest = {"version": "0.4.2", "revision": 2}
+    monkeypatch.setattr(updater, "resolve_update_manifest", lambda _: updater._normalize_manifest(manifest))
+    result = updater.check_for_updates(current="0.4.2.1")
+    assert result["available"] and result["update_type"] == "hotfix"
+    assert result["current_version"] == result["latest_version"] == "0.4.2"
+    assert result["update_id"] == "0.4.2.2"
+    monkeypatch.setattr(updater.importlib.metadata, "version", lambda _: result["update_id"])
+    assert not updater.check_for_updates()["available"]
+    assert not updater.check_for_updates(current="0.4.2.3")["available"]
+    assert not updater.check_for_updates(current="0.4.3")["available"]
+    assert updater.check_for_updates(current="0.4.1")["update_type"] == "release"
+    manifest.update(version="0.4.3", revision=0)
+    assert updater.check_for_updates()["available"]
+    assert updater.check_for_updates()["latest_revision"] == 0
+    for bad in (True, -1, "2", 1.5, 3):
+        with pytest.raises(updater.UpdateError, match="修订号"):
+            updater._normalize_manifest({"version": "0.4.2.2", "revision": bad})
+
+
+def test_hotfix_fallback_and_mirrors(monkeypatch):
+    fallback = updater._normalize_manifest(updater._github_manifest({"tag_name": "v0.4.2.1"}))
+    assert fallback["revision"] == 1
+    monkeypatch.setattr(updater, "_fetch_json", lambda url, timeout: {"version": "0.4.2", "revision": int(url)})
+    assert updater._race_latest_manifest(["1", "2"])["version"] == "0.4.2.2"
+
+
 def test_manifest_and_github_fallback(monkeypatch):
     monkeypatch.delenv("FIREFLY_UPDATE_URL", raising=False)
     release = {
@@ -234,6 +261,17 @@ def test_build_release_manifest_output(tmp_path):
     assert manifest["wheel"]["sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
     assert manifest["requirements"]["size"] == requirements.stat().st_size
     assert manifest["min_python"] == "3.12"
+    patch_wheel = wheel.rename(tmp_path / "fireflyccw-0.2.0.1-py3-none-any.whl")
+    patch = module.write_release_manifest(
+        tmp_path, version="0.2.0", tag="v0.2.0.1", python_version="3.12",
+        wheel=patch_wheel, requirements=requirements, portable=portable, installer=None,
+        release_base_url="https://example.com/releases/v0.2.0.1", notes="patch",
+    )
+    manifest = json.loads(patch.read_text(encoding="utf-8"))
+    assert manifest["revision"] == 1 and manifest["update_type"] == "hotfix"
+    assert manifest["display_version"] == "0.2.0"
+    assert updater.is_newer_version(manifest["version"], "0.2.0")
+    assert not updater.is_newer_version(manifest["version"], "0.2.0.1")
 
 
 def test_manifest_requires_sha256_and_rejects_traversal():
@@ -428,6 +466,19 @@ def test_update_notes_dialog_popup_markdown_skip_and_apply_in_webengine(tmp_path
         eval_js("updateCheckMode = 'manual';")
         window.preferences.updateCompleted.emit(json.dumps(sample_payload, ensure_ascii=False))
         assert wait_until(lambda: bool(eval_js("Boolean(document.getElementById('update-notes-dialog')?.open)")))
+
+        # Ignore just this patch. The next revision must still prompt automatically.
+        patch = dict(sample_payload, current_version="0.2.0", update_type="hotfix",
+                     update_id="0.2.0.1", latest_revision=1)
+        window.preferences.updateCompleted.emit(json.dumps(patch))
+        assert wait_until(lambda: eval_js("$('update-dialog-title').textContent") == "发现修复补丁")
+        assert eval_js("$('update-dialog-apply').textContent") == "立即修复"
+        eval_js("$('update-dialog-skip').click()")
+        assert wait_until(lambda: window.preferences.current()["skipped_update_version"] == "0.2.0.1")
+        eval_js("updateCheckMode = 'auto'")
+        window.preferences.updateCompleted.emit(json.dumps(dict(patch, update_id="0.2.0.2", latest_revision=2)))
+        assert wait_until(lambda: bool(eval_js("$('update-notes-dialog').open")))
+        assert eval_js("$('update-dialog-badge').textContent") == "补丁 #2"
 
         # 5. Progress + apply completion updates dialog progress and reveals restart button.
         window.preferences.updateProgress.emit(json.dumps({

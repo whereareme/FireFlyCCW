@@ -125,6 +125,33 @@ def is_newer_version(latest: str, current: str) -> bool:
     return parse_version(latest) > parse_version(current)
 
 
+def _split_build(version: str) -> tuple[str, int]:
+    # Older clients already compare the fourth numeric component. Keep it on
+    # the wire and in wheel metadata, but hide it in the application UI.
+    match = re.fullmatch(r"[vV]?(\d+\.\d+\.\d+)\.(\d+)", version)
+    if match:
+        return match[1], int(match[2])
+    return version.lstrip("vV"), 0
+
+
+def display_version(version: str) -> str:
+    return _split_build(version)[0]
+
+
+def _manifest_build(manifest: dict) -> str:
+    version = str(manifest["version"]).strip().lstrip("vV")
+    parse_version(version)
+    base, embedded = _split_build(version)
+    revision = manifest.get("revision", embedded)
+    if type(revision) is not int or revision < 0:
+        raise UpdateError("更新清单中的修订号必须是非负整数。")
+    if base != version and revision != embedded:
+        raise UpdateError("更新清单中的修订号和版本号不一致。")
+    if revision and not re.fullmatch(r"\d+\.\d+\.\d+", base):
+        raise UpdateError("修复补丁必须指定三段正式版本号。")
+    return f"{base}.{revision}" if revision else base
+
+
 def current_app_version() -> str:
     try:
         return importlib.metadata.version("fireflyccw")
@@ -353,12 +380,12 @@ def _github_manifest(release: dict) -> dict:
 
 def _normalize_manifest(manifest: dict, *, require_wheel: bool = False) -> dict:
     try:
-        version = str(manifest["version"]).strip().lstrip("vV")
-        parse_version(version)
+        version = _manifest_build(manifest)
     except (KeyError, TypeError, ValueError):
         raise UpdateError("更新清单缺少有效版本号。") from None
     result = dict(manifest)
     result["version"] = version
+    result["revision"] = _split_build(version)[1]
     result["notes"] = str(manifest.get("notes") or "")
     result["release_url"] = _safe_url(manifest.get("release_url") or DEFAULT_RELEASE_PAGE)
     wheel = manifest.get("wheel")
@@ -475,7 +502,11 @@ def check_for_updates(
 ) -> dict:
     current = current or current_app_version()
     manifest = resolve_update_manifest(feed_url)
-    available = is_newer_version(manifest["version"], current)
+    latest = _manifest_build(manifest)
+    available = is_newer_version(latest, current)
+    current_base, current_revision = _split_build(current)
+    latest_base, latest_revision = _split_build(latest)
+    hotfix = available and current_base == latest_base and latest_revision > current_revision
     deployment = deployment_info(source_root=source_root, bundle_root=bundle_root)
     can_hot_update = bool(deployment["can_hot_update"] and manifest.get("wheel") is not None)
     hot_update_reason = deployment["hot_update_reason"]
@@ -484,8 +515,12 @@ def check_for_updates(
     return {
         "ok": True,
         "available": available,
-        "current_version": current,
-        "latest_version": manifest["version"],
+        "current_version": current_base,
+        "current_revision": current_revision,
+        "latest_version": latest_base,
+        "latest_revision": latest_revision,
+        "update_id": latest,
+        "update_type": "hotfix" if hotfix else "release",
         "published_at": manifest.get("published_at", ""),
         "notes": manifest.get("notes", ""),
         "release_url": manifest.get("release_url", DEFAULT_RELEASE_PAGE),
@@ -1085,6 +1120,8 @@ def apply_hot_update(
     if not deployment["can_hot_update"]:
         raise UpdateError(deployment["hot_update_reason"])
     manifest = _normalize_manifest(manifest, require_wheel=True)
+    base, revision = _split_build(manifest["version"])
+    package_label = f"v{base} 修复补丁" if revision else f"v{base} 更新包"
     data_root = Path(data_root)
     update_dir = data_root / "updates" / re.sub(r"[^A-Za-z0-9._-]", "_", manifest["version"])
     hashes = _manifest_hashes(manifest)
@@ -1195,11 +1232,11 @@ def apply_hot_update(
                 temporary.unlink(missing_ok=True)
                 raise UpdateError("写入待安装更新标记失败。") from error
         if progress:
-            progress("completed", 100, f"已准备好 v{manifest['version']} 更新包，重启后将自动完成安装。")
+            progress("completed", 100, f"已准备好 {package_label}，重启后将自动完成安装。")
         return {
             "ok": True,
             "version": manifest["version"],
-            "message": f"已准备好 v{manifest['version']} 更新包，请点击重启自动完成安装。",
+            "message": f"已准备好 {package_label}，请点击重启自动完成安装。",
             "restart_required": True,
             "deferred": True,
             "update_dir": str(update_dir),
@@ -1249,12 +1286,13 @@ def apply_hot_update(
             except OSError as error:
                 temporary.unlink(missing_ok=True)
                 raise UpdateError("写入环境标记失败。") from error
+    message = f"已安装 {package_label}，请重启生效。" if revision else f"已更新到 v{base}，请重启生效。"
     if progress:
-        progress("completed", 100, f"已更新到 v{manifest['version']}，请重启生效。")
+        progress("completed", 100, message)
     return {
         "ok": True,
         "version": manifest["version"],
-        "message": f"已更新到 v{manifest['version']}，请重启生效。",
+        "message": message,
         "restart_required": True,
         "update_dir": str(update_dir),
     }

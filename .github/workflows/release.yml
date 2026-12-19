@@ -6,6 +6,10 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      hotfix:
+        description: "发布当前正式版的下一个修复补丁（自动递增修订号）"
+        type: boolean
+        default: false
       tag:
         description: "Release tag name (leave blank to use v<version> from pyproject.toml)"
         required: false
@@ -53,12 +57,18 @@ jobs:
           RELEASE_REF_TYPE: ${{ github.ref_type }}
           RELEASE_REF_NAME: ${{ github.ref_name }}
           RELEASE_INPUT_TAG: ${{ inputs.tag }}
+          RELEASE_HOTFIX: ${{ inputs.hotfix }}
         run: |
           $version = uv run --locked python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
           if ($LASTEXITCODE -ne 0) { throw "Could not resolve project version" }
           $version = (($version | Out-String).Trim())
           $tag = if ($env:RELEASE_EVENT_NAME -eq "push" -and $env:RELEASE_REF_TYPE -eq "tag") {
             $env:RELEASE_REF_NAME
+          } elseif ($env:RELEASE_HOTFIX -eq "true") {
+            if ($env:RELEASE_INPUT_TAG) { throw "Leave tag blank for an automatic hotfix" }
+            $next = python scripts/build_windows_release.py --next-hotfix
+            if ($LASTEXITCODE -ne 0) { throw "Could not determine next hotfix" }
+            $next.Trim()
           } elseif (($env:RELEASE_INPUT_TAG | Out-String).Trim()) {
             (($env:RELEASE_INPUT_TAG | Out-String).Trim())
           } else {
@@ -73,7 +83,7 @@ jobs:
           section = ""
           if changelog.is_file():
               text = changelog.read_text(encoding="utf-8").replace("\r\n", "\n")
-              pattern = re.compile(r"^##\s+" + re.escape(tag) + r"(?:\b[^\n]*)?\n(.*?)(?=^##\s+|\Z)", re.M | re.S)
+              pattern = re.compile(r"^##\s+" + re.escape(tag) + r"(?=[ \t\n])[^\n]*\n(.*?)(?=^##\s+|\Z)", re.M | re.S)
               match = pattern.search(text)
               if match:
                   section = match.group(1).strip()
@@ -107,6 +117,9 @@ jobs:
           if (-not $releaseWheel) { throw "Release wheel not found" }
           try { $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json } catch { throw "latest.json did not parse: $($_.Exception.Message)" }
           if ($manifest.tag -ne $env:RELEASE_TAG) { throw "latest.json tag mismatch: $($manifest.tag)" }
+          if ("v$($manifest.version)" -ne $env:RELEASE_TAG -or $manifest.display_version -ne $env:RELEASE_VERSION) {
+            throw "Hotfix version mismatch"
+          }
           $zip = Get-ChildItem dist/release/*-windows-portable.zip | Select-Object -First 1
           if (-not $zip) { throw "Portable ZIP not found" }
           $extractRoot = Join-Path $env:RUNNER_TEMP "FireFlyCCW (smoke)"
@@ -160,6 +173,8 @@ jobs:
         run: |
           $version = $env:RELEASE_VERSION
           $tag = $env:RELEASE_TAG
+          $title = "FireFlyCCW v$version"
+          if ($tag -ne "v$version") { $title += " 修复补丁 #$($tag.Split('.')[-1])" }
           $notesPath = $env:RELEASE_NOTES_PATH
           $changelogSection = if (Test-Path $notesPath) { (Get-Content -Path $notesPath -Raw -Encoding utf8).Trim() } else { "" }
           $installGuide = @'
@@ -188,13 +203,15 @@ jobs:
           4. 如遇启动失败，窗口会自动暂停并保存日志到 `launcher.log`（以及桌面异常栈 `desktop-error.log`），可运行 `open-logs.cmd` 打开日志目录并提交 Issue 反馈。
           '@
           $githubNotesPath = Join-Path $env:RUNNER_TEMP "github-release-notes.md"
-          $installGuide.Replace("__TAG__", $tag).Replace("__VERSION__", $version.Trim()).Replace("__CHANGELOG__", $changelogSection) | Set-Content -Path $githubNotesPath -Encoding utf8
+          $installGuide.Replace("FireFlyCCW __TAG__", $title).Replace("__VERSION__", $version.Trim()).Replace("__CHANGELOG__", $changelogSection) | Set-Content -Path $githubNotesPath -Encoding utf8
 
           $assets = Get-ChildItem dist/release -File | ForEach-Object { $_.FullName }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
+            if ($tag -ne "v$version") { throw "Patch already published. Use the next revision." }
             gh release upload $tag @assets --clobber
             gh release edit $tag --notes-file $githubNotesPath
           } else {
-            gh release create $tag @assets --title "FireFlyCCW $tag" --notes-file $githubNotesPath
+            gh release create $tag @assets --target $env:GITHUB_SHA --title $title --notes-file $githubNotesPath
           }
+          if ($LASTEXITCODE -ne 0) { throw "GitHub release failed" }

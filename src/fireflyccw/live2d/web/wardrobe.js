@@ -9,63 +9,69 @@
 // Shoes use [width, height, ankle centre, rim depth, rim curvature].
 window.fireflyOutfits = {
   winter: {
+    headScale: 0.91,
     fullCap: true, earOffsets: [[-47, 17], [18, 62]],
     hat: [27, 12, 577, 507], head: [548, 398, 0.7, -27, 7],
-    dress: [606, 78, 623, 432], collar: [115, 538, 537, 375], bib: [267, 126, -23],
-    sleeve: [790, 537, 235, 366], hands: [[174, 953, 226, 258], [459, 953, 231, 258]],
-    shoe: [811, 940, 263, 280], ankle: [98, 112, 0.45, 0.236, 0.09],
+    dress: [606, 78, 623, 432], collar: [115, 538, 537, 375], bib: [291, 134, -23],
+    sleeve: [790, 537, 235, 366], armWidth: 115, hands: [[174, 953, 226, 258], [459, 953, 231, 258]],
+    shoe: [811, 940, 263, 280], ankle: [103, 115, 0.45, 0.236, 0.09],
   },
   holiday: {
+    headScale: 0.92,
     replaceBand: true, earOffsets: [[-48, 51], [19, 77]],
     headTexture: "/holiday-beret.png",
     hat: [64, 78, 1648, 724], head: [571, 267, 0.76, -28, -17, -0.095],
-    dress: [611, 64, 571, 454], skirt: [346, 120, 38],
-    collar: [129, 548, 535, 368], bib: [203, 104, -17, 15],
-    sleeve: [780, 524, 226, 420], cuff: 0.99, armWidth: 84,
-    shoe: [796, 949, 297, 272], ankle: [106, 94, 0.36, 0.18, 0.056],
+    dress: [611, 64, 571, 454], skirt: [391, 138, 55],
+    collar: [129, 548, 535, 368], bib: [227, 113, -18, 15],
+    sleeve: [780, 524, 226, 420], cuff: 0.99, armWidth: 100,
+    shoe: [796, 949, 297, 272], ankle: [110, 99, 0.36, 0.18, 0.056],
   },
   spring: {
+    headScale: 0.94,
     hat: [259, 85, 332, 447], head: [135, 184, 0.45, 169, -8],
-    dress: [633, 68, 548, 464], skirt: [339, 128, 43],
-    collar: [168, 548, 450, 404], bib: [180, 93, -17, 14],
-    sleeve: [761, 531, 272, 406], cuff: 0.94, armWidth: 100,
-    shoe: [807, 942, 304, 278], ankle: [96, 90, 0.32, 0.15, 0.04],
+    dress: [633, 68, 548, 464], skirt: [376, 141, 54],
+    collar: [168, 548, 450, 404], bib: [204, 105, -17, 14],
+    sleeve: [761, 531, 272, 406], cuff: 0.94, armWidth: 110,
+    shoe: [807, 942, 304, 278], ankle: [102, 96, 0.32, 0.15, 0.04],
     stocking: [820, 992, 170, 26],
   },
   pajamas: {
+    headScale: 0.93,
     hat: [129, 166, 433, 250], head: [302, 159, 0.62, -4, -49],
     // Mirror the pocket so the hand resting on the knee doesn't hide the rabbit.
-    dress: [1174, 56, -552, 467], skirt: [337, 119, 33],
-    collar: [163, 564, 444, 355], bib: [198, 98, -18, 15],
-    sleeve: [758, 528, 271, 412], cuff: 0.943, armWidth: 96,
-    shoe: [788, 948, 320, 279], ankle: [111, 92, 0.345, 0.15, 0.04],
+    dress: [1174, 56, -552, 467], skirt: [378, 136, 49],
+    collar: [163, 564, 444, 355], bib: [219, 108, -18, 15],
+    sleeve: [758, 528, 271, 412], cuff: 0.943, armWidth: 110,
+    shoe: [788, 948, 320, 279], ankle: [114, 95, 0.345, 0.15, 0.04],
     stocking: [815, 999, 169, 12],
   },
   maid: {
+    headScale: 0.93,
     replaceBand: true, headTexture: "/maid-accessories.png",
     hat: [52, 35, 1148, 616], head: [471, 252, 0.38, -16, -27, -0.03],
-    dress: [627, 74, 553, 469], skirt: [353, 122, 48],
-    collar: [289, 802, 675, 411], bib: [176, 93, -26], separateCollar: true,
-    sleeve: [775, 545, 221, 395], cuff: 0.99, armWidth: 83,
-    shoe: [787, 948, 304, 279], ankle: [96, 90, 0.36, 0.15, 0.04],
+    dress: [627, 74, 553, 469], skirt: [398, 139, 61],
+    collar: [289, 802, 675, 411], bib: [202, 102, -25], separateCollar: true,
+    sleeve: [775, 545, 221, 395], cuff: 0.99, armWidth: 97,
+    shoe: [787, 948, 304, 279], ankle: [102, 96, 0.36, 0.15, 0.04],
     stocking: [808, 1006, 182, 24],
   },
   jk: {
+    headScale: 0.94,
     headTexture: "/jk-headband.png", band: [70, 174, 2030, 405],
     clip: [290, 65, 286, 360],
-    dress: [617, 66, 576, 455], skirt: [326, 114, 40],
-    collar: [133, 537, 526, 392], bib: [192, 101, -17, 16],
-    sleeve: [772, 528, 253, 411], cuff: 0.94, armWidth: 88,
-    shoe: [799, 937, 312, 288], ankle: [97, 89, 0.35, 0.155, 0.045],
+    dress: [617, 66, 576, 455], skirt: [363, 130, 52],
+    collar: [133, 537, 526, 392], bib: [214, 111, -18, 16],
+    sleeve: [772, 528, 253, 411], cuff: 0.94, armWidth: 99,
+    shoe: [799, 937, 312, 288], ankle: [103, 96, 0.35, 0.155, 0.045],
     stocking: [817, 993, 182, 30],
   },
   afterflare: {
-    headTexture: "/afterflare-head.png", headpiece: true, tintHair: true,
+    headTexture: "/afterflare-head.png", headpiece: true, tintHair: true, headScale: 0.93,
     earOffsets: [[20, 12], [-4, 10]],
-    dress: [529, 174, 703, 472], skirt: [358, 131, 44], bodiceDrop: 98,
-    collar: [42, 63, 514, 485], bib: [204, 133, -20],
+    dress: [529, 174, 703, 472], skirt: [394, 141, 64], bodiceDrop: 107,
+    collar: [42, 63, 514, 485], bib: [235, 147, -21],
     detachedSleeves: true, charm: [562, 895, 115, 312],
-    shoe: [852, 717, 292, 476], ankle: [90, 137, 0.314, 0.241, 0.05],
+    shoe: [852, 717, 292, 476], ankle: [101, 145, 0.314, 0.241, 0.05],
     stocking: [864, 779, 157, 49],
   },
 };
@@ -375,14 +381,20 @@ window.createOutfit = function (model, textures, fit) {
       drawCollar();
     }
     const neck = offset(point(109, 52), 17, fit.bodiceDrop ?? 23);
-    const [width, length, rise] = fit.skirt ?? [420, 139, 69];
+    const [width, length, rise] = fit.skirt ?? [438, 144, 67];
     const lap = offset(center(129), fit.skirt ? 1 : -16, length);
+    const peak = drape ? 0.69 : 0.66;
     // The top follows the shoulders, the lower edge rests on the knees.
     coat((u, v) => {
       const axis = mix(neck, lap, v);
-      const fold = fit.skirt ? Math.exp(-(((u - 0.66) / 0.28) ** 2))
+      const fold = fit.skirt ? Math.exp(-(((u - peak) / 0.28) ** 2))
         : Math.exp(-Math.pow((u - 0.65) / 0.21, 4));
-      return offset(axis, (u - 0.5) * width, -rise * fold * Math.pow(v, 2.6));
+      // Carry extra fabric around the ribcage and release it towards the hem.
+      const side = Math.min(1, Math.abs(u - 0.5) * 5);
+      const ease = drape ? 0 : (gloves ? 0.07 : 0.15) * side * (1 - v * v);
+      // Reserve depth for the folded trim even where the skirt arches over the knees.
+      const lift = v ** 2.6 + (drape ? 0 : 1.15 * v ** 5 * (1 - v));
+      return offset(axis, (u - 0.5) * width * (1 + ease), -rise * fold * lift);
     });
   }
 
@@ -403,9 +415,19 @@ window.createOutfit = function (model, textures, fit) {
     if (stocking) {
       // Both halves meet at exactly the same UV row and ankle tilt.
       const knee = mix(point(leg, 1), point(leg, 0), near ? 0.72 : 0.47);
+      // Angle the shins back towards the dangling boots. Keep the far
+      // knee behind the sloping outer edge of the skirt as the legs swing.
+      if (drape) {
+        knee[0] += near ? 16 : 12;
+        knee[1] += near ? 8 : 23;
+      } else {
+        knee[0] += near ? 12 : 8;
+        knee[1] += near ? 6 : 19;
+      }
       stocking((u, v) => {
         const at = (fit.stocking[0] + u * fit.stocking[2] - fit.shoe[0]) / fit.shoe[2];
-        const top = offset(knee, (u - 0.5) * 76, -21 + 15 * (2 * u - 1) ** 2);
+        const top = offset(knee, (u - 0.5) * (drape ? 84 : 81), -21 + 15 * (2 * u - 1) ** 2);
+        if (!near) top[1] += (drape ? 20 : 14) * u ** 2;
         return mix(top, project(at, rim(at) + 0.006), v);
       });
     } else {
@@ -580,8 +602,8 @@ window.createOutfit = function (model, textures, fit) {
   const previous = [];
   function armPose(side) {
     const joint = side ? point(131, 58) : point(112, 66);
-    const shoulder = drape ? offset(point(109, 53), side ? 81 : -81, 38)
-      : gloves ? joint : offset(joint, side ? 1 : 12, side ? -8 : -12);
+    const shoulder = drape ? offset(point(109, 53), side ? 93 : -93, 41)
+      : gloves ? offset(joint, side ? 6 : -5, 0) : offset(joint, side ? 11 : 2, side ? -6 : -9);
     let elbow = side ? point(131, 12) : point(112, 21);
     if (drape) {
       // Let both elbows flare slightly as the hands settle on the hips.
@@ -638,7 +660,7 @@ window.createOutfit = function (model, textures, fit) {
 
   function drawHand(gesture, hand, handAngle, side, rotation) {
     if (gloves) {
-      place(gloves[side], hand, 74, 79, rotation);
+      place(gloves[side], hand, 79, 84, rotation);
     } else if (gesture !== 90) {
       const [draw, w, h] = fingers.get(gesture);
       place(draw, hand, w, h, handAngle);
@@ -859,7 +881,7 @@ window.createOutfit = function (model, textures, fit) {
     const project = (u, v) => {
       const y = v * 160 - 32;
       const hang = Math.max(0, Math.min(1, (y - 12) / 96));
-      const x = sign * (u * 108 - 44 - Math.min(21, Math.max(0, y) * 0.30));
+      const x = sign * (u * 116 - 47 - Math.min(21, Math.max(0, y) * 0.30));
       const wave = Math.sin(model.elapsedTime * 0.0026 - v * 3 + side) * hang * hang * 5;
       const drop = y - Math.max(0, y - 10) * (1 - length) * (1 - hang * 0.65);
       const tilt = turn * (1 - 0.76 * hang);
@@ -877,7 +899,9 @@ window.createOutfit = function (model, textures, fit) {
     const from = mix(shoulder, elbow, bend);
     const direction = angle(from, wrist) - Math.PI / 2;
     const start = offset(from, 39 * Math.sin(direction), -39 * Math.cos(direction));
-    const overlap = gloves ? 12 : 22;
+    // Cover the original dark wrist band on the lap and chin poses.
+    const visibleBand = gesture === 126 || gesture === 81;
+    const overlap = gloves ? 12 : visibleBand ? 29 : 22;
     const end = !gloves && gesture === 118 ? offset(hand, 9, 6)
       : offset(wrist, -overlap * Math.sin(rotation), overlap * Math.cos(rotation));
     const rest = (1 - bend) * (side ? 1 : 1 - opacity(90));
@@ -889,7 +913,8 @@ window.createOutfit = function (model, textures, fit) {
     sleeve((u, v) => {
       const axis = mix(start, end, v);
       const turn = direction + cuffTurn * v - rest * (side ? 0.48 : -0.23) * (1 - v);
-      const x = (u - 0.5) * (armWidth + (side ? -3 : 3));
+      const fullness = 1 + 0.05 * Math.sin(Math.PI * v) - 0.11 * v ** 4;
+      const x = (u - 0.5) * (armWidth + (side ? -3 : 3)) * fullness;
       return offset(axis, x * Math.cos(turn) + curve * 6 * v * (1 - v) ** 1.5, x * Math.sin(turn));
     });
   }
@@ -900,7 +925,7 @@ window.createOutfit = function (model, textures, fit) {
     // The original slim palms cross briefly while closing. Keep the padded
     // mittens touching side by side, except during the folded-arms gesture.
     if (gloves && right && left && opacity(94) > 0.1 && opacity(74) < 0.1) {
-      const spread = Math.max(0, 49 - (right.hand[0] - left.hand[0])) / 2;
+      const spread = Math.max(0, 57 - (right.hand[0] - left.hand[0])) / 2;
       left.hand[0] -= spread;
       right.hand[0] += spread;
     }
@@ -923,11 +948,11 @@ window.createOutfit = function (model, textures, fit) {
       const taper = drape ? 1 - Math.max(0, v - 0.74) * 0.67 : 1;
       let x = (u - 0.5) * width * taper;
       // The original shoulder ends inside the new moving shoulder contour.
-      if (drape) x -= Math.sign(x) * Math.max(0, Math.abs(x) - 67) * 0.54;
+      if (drape) x -= Math.sign(x) * Math.max(0, Math.abs(x) - 80) * 0.54;
       const scoop = depth * Math.max(0, 1 - (x / 34) ** 2) * Math.max(0, 1 - v * 3);
       return offset(base, x, drop + height * v + scoop);
     });
-    if (drape) place(drape.brooch, offset(base, 1.4, 69), 80, 80);
+    if (drape) place(drape.brooch, offset(base, 1.4, 77), 89, 89);
   }
 
   // Offset each ear and its shading together to clear the hat.
@@ -938,19 +963,54 @@ window.createOutfit = function (model, textures, fit) {
     }
   }
 
-  // The bundled Cubism renderer submits the same vertex arrays each frame.
-  // Interleave the replacement meshes at their original depth, leaving masks,
-  // hit areas, facial animation, props and the original texture untouched.
+  // Scale the head around the animated neckline in the final projection.
+  // Cubism's eye masks still sample the original, unscaled model coordinates.
+  const savedMatrix = fit.headScale && new Float32Array(16);
   function drawOutfit(texture, count, size, indices, positions) {
     const n = vertices.get(positions);
     if (n === undefined || this.getClippingContextBufferForMask()) {
       return original.apply(this, arguments);
     }
-    if (rearHair.has(n)) arguments[4] = fitRearHair(n, positions);
+    // Face, hair, ears and attached effects, including the rear locks.
+    const head = n <= 71 || (n >= 146 && n <= 152);
+    if (!savedMatrix || !head) {
+      drawLayer(n, positions, arguments);
+    } else {
+      const m = this.getMvpMatrix().getArray();
+      savedMatrix.set(m);
+      const scale = fit.headScale;
+      const neck = 53 * 2;
+      const x = mesh[109][neck] * (1 - scale);
+      const y = mesh[109][neck + 1] * (1 - scale);
+      m[12] += m[0] * x + m[4] * y;
+      m[13] += m[1] * x + m[5] * y;
+      m[0] *= scale;
+      m[1] *= scale;
+      m[4] *= scale;
+      m[5] *= scale;
+      try {
+        drawLayer(n, positions, arguments);
+      } finally {
+        m.set(savedMatrix);
+      }
+    }
+    // Hands in front of the face must stay attached to the unscaled arms.
+    if (n === 15) {
+      for (const arm of arms) {
+        if (arm.bend >= 0.5) {
+          if (drape) drawBareArm(arm, true);
+          else forearm(arm);
+        }
+      }
+    }
+  }
+
+  function drawLayer(n, positions, args) {
+    if (rearHair.has(n)) args[4] = fitRearHair(n, positions);
     if (headpiece) {
       if (n >= 69 && n <= 71) return;
       if (n === 18) {
-        this.setClippingContextBufferForDraw(null);
+        renderer.setClippingContextBufferForDraw(null);
         headpiece.drawBand();
         return;
       }
@@ -958,11 +1018,11 @@ window.createOutfit = function (model, textures, fit) {
       // eye detail alpha (and blinking) without two sets of lashes at once.
       if (n >= 35 && n <= 38) {
         if (opacity(n) < 0.5) return;
-        arguments[6] = 1;
+        args[6] = 1;
       } else if (n >= 39 && n <= 56) {
         const special = Math.max(opacity(35), opacity(37));
         if (special >= 0.5) return;
-        if (special > 0) arguments[6] = Math.min(1, arguments[6] / (1 - special));
+        if (special > 0) args[6] = Math.min(1, args[6] / (1 - special));
       }
     }
     if (ears.has(n)) {
@@ -986,27 +1046,20 @@ window.createOutfit = function (model, textures, fit) {
         raised[i] = positions[i] + lift * dx / unit;
         raised[i + 1] = positions[i + 1] + lift * dy / unit;
       }
-      arguments[4] = raised;
-      return original.apply(this, arguments);
+      args[4] = raised;
+      return original.apply(renderer, args);
     }
     if (locks.has(n)) {
-      arguments[0] = lockSlot;
-      arguments[5] = locks.get(n);
-      return original.apply(this, arguments);
+      args[0] = lockSlot;
+      args[5] = locks.get(n);
+      return original.apply(renderer, args);
     }
+    // Anchor hats and pins in the same projection as the temples and ears.
     if (n === 15) {
-      original.apply(this, arguments);
-      if (headpiece) {
-        this.setClippingContextBufferForDraw(null);
-        headpiece.drawPin();
-      }
-      for (const arm of arms) {
-        if (arm.bend >= 0.5) {
-          if (drape) drawBareArm(arm, true);
-          else forearm(arm);
-        }
-      }
-      drawHat();
+      original.apply(renderer, args);
+      renderer.setClippingContextBufferForDraw(null);
+      if (headpiece) headpiece.drawPin();
+      else drawHat();
       return;
     }
     // Use the original band layer, behind both side locks but over the bangs.
@@ -1025,20 +1078,20 @@ window.createOutfit = function (model, textures, fit) {
     }
     if (hat && !fit.fullCap && n >= 69 && n <= 71) return;
     if (n < 72 || (n >= 84 && n <= 87) || n > 144) {
-      return original.apply(this, arguments);
+      return original.apply(renderer, args);
     }
-    this.setClippingContextBufferForDraw(null);
+    renderer.setClippingContextBufferForDraw(null);
     if (n === 129) drawCoat();
-    if (n === 134 || n === 138) drawBoot(n, arguments);
+    if (n === 134 || n === 138) drawBoot(n, args);
     if (n === 106) drawArms();
     if (n === 90) {
       if (gloves) return drawDevice();
       if (drape) {
         // Switch the prop and grip together to avoid a second set of fingers.
         if (!arms.some(arm => arm.gesture === 90)) return;
-        arguments[6] = 1;
+        args[6] = 1;
       }
-      return original.apply(this, arguments);
+      return original.apply(renderer, args);
     }
   }
 
