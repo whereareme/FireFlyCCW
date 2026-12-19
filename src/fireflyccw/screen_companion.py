@@ -24,6 +24,8 @@ from PySide6.QtCore import QBuffer, QIODevice, QObject, QThread, QTimer, Qt, Sig
 from PySide6.QtGui import QImage
 
 from fireflyccw.context import count_context
+from fireflyccw.game_guard import GAME_PROCESSES, process_name_for_pid
+from fireflyccw.window_capture import WindowCapture
 from fireflyccw.thinking import message_parts, split_thinking
 from fireflyccw.usage import nonnegative
 from fireflyccw.character.firefly.voice_core import build_companion_persona_core
@@ -386,7 +388,7 @@ def needs_low_load(fg: ForegroundInfo) -> bool:
         return True
     # Protected games may not expose their executable name.
     if process:
-        return process in {"valorant.exe", "wuthering waves.exe", "wutheringwaves.exe"}
+        return process in GAME_PROCESSES or process in {"wuthering waves.exe", "wutheringwaves.exe"}
     return fg.title.strip().casefold() in {"鸣潮", "wuthering waves", "valorant", "无畏契约"}
 
 
@@ -411,7 +413,7 @@ def get_foreground_context() -> ForegroundInfo:
         pid = ctypes.c_ulong(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         is_self = pid.value == os.getpid()
-        process_name = _process_name_for_pid(kernel32, pid.value)
+        process_name = process_name_for_pid(pid.value)
 
         class _RECT(ctypes.Structure):
             _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
@@ -451,25 +453,6 @@ def get_foreground_context() -> ForegroundInfo:
         )
     except Exception:
         return ForegroundInfo()
-
-
-def _process_name_for_pid(kernel32, pid: int) -> str:
-    if not pid:
-        return ""
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return ""
-    try:
-        buf = ctypes.create_unicode_buffer(512)
-        size = ctypes.c_ulong(512)
-        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return Path(buf.value).name
-    except Exception:
-        return ""
-    finally:
-        kernel32.CloseHandle(handle)
-    return ""
 
 
 def _windows_idle_seconds(user32, kernel32) -> float:
@@ -1663,7 +1646,10 @@ class ScreenCompanionController(QObject):
         self.weather_executor = weather_executor
         self._window_list_provider = window_list_provider or list_watchable_windows
         self._window_info_provider = window_info_provider or get_window_info
-        self._window_capture_provider = window_capture_provider or capture_window_image
+        self._window_capture_provider = window_capture_provider or self._sample_locked_window
+        self.game_compatibility = False
+        self._system_capture: WindowCapture | None = None
+        self._empty_samples = 0
         self.session = DesktopInteractionSession()
         self.activity_history: list[dict] = []
         self._activity_current = False
@@ -1707,6 +1693,8 @@ class ScreenCompanionController(QObject):
         self._trigger_policy = LiveWatchTriggerPolicy()
         self._live_sample_timer = QTimer(self)
         self._live_sample_timer.timeout.connect(self._on_live_sample_tick)
+        self._capture_warmup = QTimer(self, interval=450, singleShot=True)
+        self._capture_warmup.timeout.connect(self._on_live_sample_tick)
 
         self._snooze_until: float = 0.0
         self._last_interaction_at: float = 0.0
@@ -1817,6 +1805,7 @@ class ScreenCompanionController(QObject):
             self._timer.stop()
 
     def snooze(self, minutes: int = 60):
+        self._close_window_capture()
         self._snooze_until = time.monotonic() + max(1, minutes) * 60.0
 
     def is_snoozed(self) -> bool:
@@ -1824,6 +1813,7 @@ class ScreenCompanionController(QObject):
 
     def stop(self):
         self._stopped = True
+        self._close_window_capture()
         self._timer.stop()
         self._activity_timer.stop()
         self._live_sample_timer.stop()
@@ -1988,8 +1978,35 @@ class ScreenCompanionController(QObject):
         current_time = "一会儿" if seconds < 60 else f"约 {max(1, round(seconds / 60))} 分钟"
         return f"已在当前窗口 {name} 连续停留{current_time}。"
 
+    def set_game_compatibility(self, active: bool):
+        self.game_compatibility = active
+        self._emit_live_state()
+
+    def _close_window_capture(self):
+        self._capture_warmup.stop()
+        if self._system_capture is not None:
+            self._system_capture.close()
+            self._system_capture = None
+        self._empty_samples = 0
+
+    def _sample_locked_window(self, hwnd, screen) -> QImage:
+        if self.live_watch_paused or self._stopped:
+            return QImage()
+        # Stick with the selected window for this session, even if a game exits.
+        # A denied, black or missing frame must never trigger a desktop grab.
+        if self._system_capture is None:
+            if sys.platform != "win32" or (
+                not self.game_compatibility and self.live_watch_locked_process.casefold() not in GAME_PROCESSES
+            ):
+                return capture_window_image(hwnd, screen)
+            self._system_capture = WindowCapture()
+            self._capture_warmup.start()
+        image = self._system_capture.sample(hwnd)
+        return QImage() if is_black_frame(image) else image
+
     def live_watch_state(self) -> dict:
         return {"active": self.live_watch_active, "paused": self.live_watch_paused, "pace": self.live_watch_pace,
+                "game_compatibility": self.game_compatibility, "capture_unavailable": self._empty_samples >= 3,
                 "scope": self.live_watch_scope, "locked_hwnd": self.live_watch_locked_hwnd,
                 "locked_title": self.live_watch_locked_title, "locked_process": self.live_watch_locked_process,
                 "buffered_frames": self._live_buffer.frame_count(), "span_seconds": self._live_buffer.span_seconds(),
@@ -2062,6 +2079,7 @@ class ScreenCompanionController(QObject):
         if allow_fullscreen is not None:
             self.live_watch_allow_fullscreen = bool(allow_fullscreen)
         if changed or not self.live_watch_active:
+            self._close_window_capture()
             self._storyline.clear()
             self._live_buffer.clear()
             self._live_last_fp = b""
@@ -2082,6 +2100,7 @@ class ScreenCompanionController(QObject):
         return True
 
     def stop_live_watch(self, reason: str = "") -> bool:
+        self._close_window_capture()
         self.live_watch_active = False
         self.live_watch_paused = False
         self._live_sample_timer.stop()
@@ -2106,6 +2125,7 @@ class ScreenCompanionController(QObject):
     def set_live_watch_paused(self, paused: bool) -> bool:
         self.live_watch_paused = bool(paused)
         if self.live_watch_paused:
+            self._close_window_capture()
             self._live_buffer.clear()
             self._live_last_fp = b""
         self._sync_live_timer()
@@ -2211,6 +2231,7 @@ class ScreenCompanionController(QObject):
         if self.live_watch_scope == "window" and self.live_watch_locked_hwnd > 0:
             win_info = self._window_info_provider(self.live_watch_locked_hwnd)
             if win_info is None:
+                self._close_window_capture()
                 self._live_window_missing_ticks += 1
                 if self._live_window_missing_ticks >= 2:
                     self.stop_live_watch(reason="锁定的窗口已关闭，已自动结束实时陪看。")
@@ -2221,6 +2242,7 @@ class ScreenCompanionController(QObject):
                 return
             self._live_window_missing_ticks = 0
             if getattr(win_info, "is_minimized", False):
+                self._close_window_capture()
                 if not self._live_window_missing:
                     self._live_window_missing = True
                     self._emit_live_state()
@@ -2228,6 +2250,7 @@ class ScreenCompanionController(QObject):
             win_title = getattr(win_info, "title", "") or self.live_watch_locked_title
             win_process = getattr(win_info, "process_name", "") or self.live_watch_locked_process
             if is_sensitive_window(win_title, win_process, self.ignore_keywords):
+                self._close_window_capture()
                 self._live_buffer.clear()
                 self._live_last_fp = b""
                 if not self._live_privacy_paused:
@@ -2259,6 +2282,7 @@ class ScreenCompanionController(QObject):
         reduced = needs_low_load(fg)
         self._set_live_interval(reduced)
         if fg.is_fullscreen and not self.live_watch_allow_fullscreen:
+            self._close_window_capture()
             logger.debug("Live watch skipped: fullscreen disabled (%s)", fg.process_name)
             return
         if reduced and (self._worker is not None or self.bubble_engaged or self._voice_busy):
@@ -2276,10 +2300,14 @@ class ScreenCompanionController(QObject):
             self._live_window_missing = False
             state_changed = True
         if image.isNull() or is_black_frame(image):
+            self._empty_samples += 1
             logger.debug("Live watch skipped: null or black frame (%s)", fg.process_name)
-            if state_changed:
+            if state_changed or self._empty_samples == 3:
                 self._emit_live_state()
             return
+        if self._empty_samples >= 3:
+            state_changed = True
+        self._empty_samples = 0
 
         pace_cfg = get_pace_config(self.live_watch_pace)
         fp = compute_grid_fingerprint(image)

@@ -170,9 +170,9 @@ window.fireAgentLive2D = {
       tickerStarted: app?.ticker ? app.ticker.started !== false : true,
     };
   },
-  setLowLoad(enabled) {
+  setLowLoad(enabled, gameFps = 10) {
     if (!app?.ticker || disposed) return;
-    app.ticker.maxFPS = enabled ? 10 : 30;
+    app.ticker.maxFPS = enabled ? gameFps : 30;
   },
   resumeVisible() {
     if (!disposed && state.ready && !renderPaused && !state.contextLost && !document.hidden) {

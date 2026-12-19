@@ -2942,7 +2942,7 @@ textarea::placeholder { color: var(--muted); }
 .size-control-head { display: flex; align-items: center; justify-content: flex-end; gap: 10px; width: 100%; }
 .size-control-head .text-button { padding: 0; font-size: var(--xs); }
 .size-control output { font-size: var(--small); color: var(--muted); font-variant-numeric: tabular-nums; }
-#avatar-size { width: 100%; margin: 0; accent-color: var(--accent); }
+#avatar-size, #avatar-game-fps { width: 100%; margin: 0; accent-color: var(--accent); }
 
 .data-directory {
   font-size: var(--small);

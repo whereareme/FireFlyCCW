@@ -261,6 +261,11 @@ dependencies = [
     { name = "python-docx" },
     { name = "python-dotenv" },
     { name = "sherpa-onnx" },
+    { name = "winrt-windows-graphics", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-capture-interop", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-directx", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-directx-direct3d11-interop", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-imaging", marker = "sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
@@ -290,6 +295,11 @@ requires-dist = [
     { name = "python-docx", specifier = ">=1.2,<2" },
     { name = "python-dotenv", specifier = ">=1.1,<2" },
     { name = "sherpa-onnx", specifier = "==2.0.4" },
+    { name = "winrt-windows-graphics", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-capture-interop", marker = "sys_platform == 'win32'", specifier = ">=4,<5" },
+    { name = "winrt-windows-graphics-directx", marker = "sys_platform == 'win32'" },
+    { name = "winrt-windows-graphics-directx-direct3d11-interop", marker = "sys_platform == 'win32'", specifier = ">=4.1,<5" },
+    { name = "winrt-windows-graphics-imaging", marker = "sys_platform == 'win32'" },
 ]
 provides-extras = ["dev"]
 
@@ -1304,6 +1314,156 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/29/3a/a05bc57eadcd7e8e072d917888128e6d22e1203984afb21a8da3198982fe/websockets-17.4-pp312-pypy312_pp80-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:868744c68e9342768888c7326604da2228c19bb6946aa46b5f9e1ac32ea8d40b", size = 218356, upload-time = "2026-10-30T15:10:31.432Z" },
     { url = "https://files.pythonhosted.org/packages/b2/49/eed86bfb8863093a82cbaa52c9159be1ce2374d5ace6fe1f8e8031567e7d/websockets-17.4-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:829bcaa90be8737c132d9515d6a466e8528e3b3d050d3f3466f36ea94d3beb48", size = 306838, upload-time = "2026-10-30T15:10:32.954Z" },
     { url = "https://files.pythonhosted.org/packages/eb/27/9db924cb0dbf22eade78d98fbae77790f9bf6bc729e6ab29aef9d68e4156/websockets-17.4-py3-none-any.whl", hash = "sha256:c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9", size = 212900, upload-time = "2026-10-30T15:10:34.482Z" },
+]
+
+[[package]]
+name = "winrt-runtime"
+version = "4.2.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/55/fa/b0234f7d3656919ad02481b711eac6e63fae3628aef7970effa0270cf968/winrt_runtime-4.2.1.tar.gz", hash = "sha256:5bd607fe329d4823fe3278105eedc4194efd60bd1eaba18103a93b3b2c90fe4d", size = 450941, upload-time = "2026-11-23T23:13:52.057Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/76/1f370cf5e1ec870798ea89b66bf334ff21cd2e5beef6a52b48693dc5dfbc/winrt_runtime-4.2.1-cp312-cp312-win32.whl", hash = "sha256:1537eb3fcc6b806e763dccba799c5a02766385db6e19aa2a8dec60be0675ff6c", size = 210302, upload-time = "2026-11-23T23:13:29.408Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/70/4dd97c9ca1d59c2f5d96d73969b60add9985ffb940fa0299f20f04fe952f/winrt_runtime-4.2.1-cp312-cp312-win_amd64.whl", hash = "sha256:c4c82b8aace86435f833059d583679e5dfb55260328609ddb8a8ba26bd79036c", size = 252843, upload-time = "2026-11-23T23:13:30.805Z" },
+    { url = "https://files.pythonhosted.org/packages/13/35/7783ebc1835eb280e088a14224a1a9b663393cc4ee1a9b9525a1a35a8593/winrt_runtime-4.2.1-cp312-cp312-win_arm64.whl", hash = "sha256:b3d19ff89d585088b28835302e32fff4d41c8f05a3aedb393ca119a1caf5f0d2", size = 239057, upload-time = "2026-11-23T23:13:32.007Z" },
+]
+
+[[package]]
+name = "winrt-windows-foundation"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation-collections" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e5/f6/24db8b58fc5652650c40e4dea09d85503b880076506cb9f19a7c69b20d22/winrt_windows_foundation-4!10.0.28000.3231.tar.gz", hash = "sha256:c981f6d12d4cdaf0883a79973acc8cb3e7ad5be81b2d35efb4d0551a87f8f861", size = 13968, upload-time = "2026-12-12T19:16:36.886Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6e/f9/05a17b5add977507d97d6ef48094268f9616743faafef00927f57249e6b4/winrt_windows_foundation-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:6ea26d3eba0a2ca7652f7aabb86d4d6887506a5ea2daad9c5784ee0359d4097d", size = 17672, upload-time = "2026-12-12T19:12:23.557Z" },
+]
+
+[[package]]
+name = "winrt-windows-foundation-collections"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8c/a1/fdce7b0ee3e190f10f55161449a47955010b0ff69800f00f97ba47d98b3d/winrt_windows_foundation_collections-4!10.0.28000.3231.tar.gz", hash = "sha256:17a3e919d23d6ad35fd2ecb81b2a0ef54e52a1095b4e80b364ef9b98a2f48510", size = 8689, upload-time = "2026-12-12T19:16:37.492Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d3/9f/457101c97918b7569fc202e776a2ec82b678d2c06f06b48d6dc2b57fb68a/winrt_windows_foundation_collections-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:a4bf6ec4f714c7feb00edb2bb3bd04231828eb81ae7a21ae50c19e3ad703f5a7", size = 11340, upload-time = "2026-12-12T19:12:24.321Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e4/29/94a66c7bbefa0926b26a4d7241e4fe9d67a63919b158b16ff80fef5906e5/winrt_windows_graphics-4!10.0.28000.3231.tar.gz", hash = "sha256:bf2a5f772f849494dbc14f7124b582c85d4968fbad1c406c2dddddb9443fbb2d", size = 3128, upload-time = "2026-12-12T19:16:48.4Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/bb/bf/35ff0b5f5bff2f1602d69a3a7e333756dbcdbd980265e4c98c33b7208ca1/winrt_windows_graphics-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:3159f06736eb4c84bc0817be4b7f20b93d494ec88d53415283de31e88809792e", size = 4580, upload-time = "2026-12-12T19:12:37.166Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-capture"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+    { name = "winrt-windows-foundation-collections" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9d/5d/74bd2b44b6c61d6f8ec92b7413dd5c633a44400caffad6ddc591635439f0/winrt_windows_graphics_capture-4!10.0.28000.3231.tar.gz", hash = "sha256:bd6dda4cf040e1ec185aadc5a2356c7e26c7c6569cbdf8989e8d3762a26f7a13", size = 9121, upload-time = "2026-12-12T19:16:48.94Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3e/26/2b41baef913ae8299ebfe90fd23d8bc48a1a1487fd63bbac7db525e3a8ce/winrt_windows_graphics_capture-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:6734ae89cefd4a865b3f371938c0d1fd98efbba350264a38fa397daec527fdd7", size = 11395, upload-time = "2026-12-12T19:12:37.883Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-capture-interop"
+version = "4.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-graphics-capture" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/54/a0/9f40de522f7c7f892e440f9aeecad6070a961d321ed0f419bc8d155f4437/winrt_windows_graphics_capture_interop-4.0.0.tar.gz", hash = "sha256:5f77f9256037eb4a2c21c8c77b303501d77c1bb248630b11d9f55a5cbf0c0746", size = 7572, upload-time = "2026-10-24T01:54:58.893Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9c/f6/c6510d7b00fbded9c288948f04a54c26fbafca2dc17e64954498a3b4607a/winrt_windows_graphics_capture_interop-4.0.0-cp312-cp312-win32.whl", hash = "sha256:555c147e8253af758ae7a7068181248751ed4d089bcb8b292a75ba0b1f4ba748", size = 9329, upload-time = "2026-10-24T01:54:44.743Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/19/8c60727ce195eb0080aae62e51ea25be16d7f8b26a2d1d333e6a8d54bf92/winrt_windows_graphics_capture_interop-4.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:a365c1fdfabbf95876d9c34772ec870754ebb4549bcfdf5a534131898f87a1ce", size = 9420, upload-time = "2026-10-24T01:54:45.577Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/1f/21407a6a2e3d07b4bab17edb6d4c45668fc77ffe62b1d02bfe3f7703c1fe/winrt_windows_graphics_capture_interop-4.0.0-cp312-cp312-win_arm64.whl", hash = "sha256:755cb030b373a2cbe88bf02feae8d038f0df5181408352ebe82a62ccecf31b5b", size = 9437, upload-time = "2026-10-24T01:54:46.424Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-directx"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/59/75/48ea0759111ac9aa63ab9d6623bd5c2c8bc8825ab701ae3e0543cf896a4d/winrt_windows_graphics_directx-4!10.0.28000.3231.tar.gz", hash = "sha256:31e0132284734db9fc18da4a8cd345c975c20b446b9c7af293c7ad7f97996d78", size = 4877, upload-time = "2026-12-12T19:16:49.435Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f5/c9/cc771694d1f1326c1796022a8f37fdc890e79a2ac12418357416f21c2dd4/winrt_windows_graphics_directx-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:7c5624c7e7c47666be4973e9df4d052126f806a17bfe00833677022a6ce31b25", size = 6877, upload-time = "2026-12-12T19:12:38.649Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-directx-direct3d11"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b1/fa/da559b02b895b64ad391b9d2349d2982774fc38347e680cc50afc46d211b/winrt_windows_graphics_directx_direct3d11-4!10.0.28000.3231.tar.gz", hash = "sha256:d4ee1aa778ecc15a6a3c2fdc9c09ce56276ad51a6190604388ecea927882ae63", size = 3993, upload-time = "2026-12-12T19:16:49.94Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/88/75/58b093efe39fccd58be39d29ddcfcd25edab53625bb27ea21f0ec308b188/winrt_windows_graphics_directx_direct3d11-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:092ed85bdf02c318cc1e6a9446aefbffd23cbcb67ac05ccda878abf550f60a4a", size = 5789, upload-time = "2026-12-12T19:12:39.533Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-directx-direct3d11-interop"
+version = "4.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-graphics-directx-direct3d11" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c5/84/49d39eaf7e5bd60776620327fa40eb043cf4884803577e68c9351f843924/winrt_windows_graphics_directx_direct3d11_interop-4.1.0.tar.gz", hash = "sha256:925fdd44f7d01e18eccc44e99a932a40d454753428387aab1ad934fb500055a2", size = 9851, upload-time = "2026-10-25T04:30:35.145Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/88/42/d48c4b8bea1340103892eab591cbea74e05f6930849945dfa1cea7aaf695/winrt_windows_graphics_directx_direct3d11_interop-4.1.0-cp312-cp312-win32.whl", hash = "sha256:62e6918b4b3dbee0ff81ceb20457e8d73bda09b02b25451209afc70fdd2189bd", size = 11098, upload-time = "2026-10-25T04:30:18.743Z" },
+    { url = "https://files.pythonhosted.org/packages/74/60/33c983f2ef0c3d3fe497199ef690fa25ffceab9e9ddf06ea37094a8c76f5/winrt_windows_graphics_directx_direct3d11_interop-4.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:763c7eaa9a42f15158a30fdaadbb2ca2dc2afe78f66c16c68686b1b2465fe4d8", size = 11262, upload-time = "2026-10-25T04:30:19.702Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/5e/bb6db8db3046d9356a49f7bb5663ae691fd779a98c5fadca6e5dd4068b96/winrt_windows_graphics_directx_direct3d11_interop-4.1.0-cp312-cp312-win_arm64.whl", hash = "sha256:3259a7451806e4b09da9a1671add099d09db4e6b43913e72ce976a9560c18853", size = 11254, upload-time = "2026-10-25T04:30:20.414Z" },
+]
+
+[[package]]
+name = "winrt-windows-graphics-imaging"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+    { name = "winrt-windows-foundation-collections" },
+    { name = "winrt-windows-storage-streams" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b3/19/8795a7b3c4d24aebceb30eaf4cb69b44b8baabf35ca4cb98b0df4305abb2/winrt_windows_graphics_imaging-4!10.0.28000.3231.tar.gz", hash = "sha256:6f2d16de15172470a97e97e141839eb6d35c329588f7672b119d8c6060ddf783", size = 19770, upload-time = "2026-12-12T19:16:53.063Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f2/3c/da3bb992d8c4c17697c9a6884fab8fcad947e4ee9c294b02f500771a4077/winrt_windows_graphics_imaging-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:302b8568c3b0a390754a5bc2c9d98f41173014833330d858da354181cf6ec0dd", size = 22015, upload-time = "2026-12-12T19:12:43.91Z" },
+]
+
+[[package]]
+name = "winrt-windows-storage-streams"
+version = "4!10.0.28000.3231"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "winrt-runtime" },
+    { name = "winrt-windows-foundation" },
+    { name = "winrt-windows-foundation-collections" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a8/07/43edc29599cec2de481aabd623102ccc0f57af9e51c89ac91191b58d3fea/winrt_windows_storage_streams-4!10.0.28000.3231.tar.gz", hash = "sha256:e50fe31d3e4613ebacb1247e6f9b26483ed0220a7fe900fa363c908066707fbc", size = 16650, upload-time = "2026-12-12T19:17:54.737Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0d/b3/28db333a97719943051dfd3fab36867ef63ba960b3ee39170d60d99bc502/winrt_windows_storage_streams-4!10.0.28000.3231-py3-none-any.whl", hash = "sha256:b6ac387a83520ee3c4f27ee728612c108751fcbeaa1af7cddc75e786ec8fe7c3", size = 18827, upload-time = "2026-12-12T19:14:04.406Z" },
 ]
 
 [[package]]

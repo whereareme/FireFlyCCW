@@ -1832,7 +1832,7 @@
       </div>
 
       <section id="avatar-pane-display" class="avatar-tab-pane" role="tabpanel" data-avatar-pane="display" aria-labelledby="avatar-tab-display">
-        <p class="avatar-pane-intro">调整桌面上流萤的置顶、朝向、尺寸与鼠标跟随范围。</p>
+        <p class="avatar-pane-intro">调整桌面上流萤的置顶、朝向、尺寸、游戏表现与鼠标跟随范围。</p>
         <fieldset id="avatar-controls" class="avatar-group-card">
           <div class="preference-row">
             <div><label for="avatar-on-top">始终置顶</label><p>让角色显示在其他窗口上方。</p></div>
@@ -1849,6 +1849,17 @@
           <div class="preference-row">
             <div><label for="avatar-size">角色大小</label><p>也可以在角色上滚动鼠标滚轮。</p></div>
             <div class="size-control"><output id="avatar-size-value" for="avatar-size">430 px</output><input id="avatar-size" type="range" min="240" max="900" step="1" value="430"></div>
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-game-mode">持续启用游戏兼容模式</label><p>默认检测到支持的腾讯游戏时自动启用。锁窗陪看使用 Windows 系统窗口捕获，只看选中的窗口。开启此开关可对其他游戏持续使用。</p><p id="avatar-game-status" role="status">当前按游戏自动切换</p></div>
+            <input id="avatar-game-mode" type="checkbox" role="switch" aria-describedby="avatar-game-status">
+          </div>
+          <div class="preference-row">
+            <div><label for="avatar-game-fps">游戏时角色帧率</label><p>全屏应用或已识别的游戏在前台时生效。拖到最右可取消角色限帧，平时为 30 FPS。</p></div>
+            <div class="size-control">
+              <output id="avatar-game-fps-value" for="avatar-game-fps">10 FPS（默认）</output>
+              <input id="avatar-game-fps" type="range" min="10" max="121" step="1" value="10">
+            </div>
           </div>
           <div class="preference-row">
             <div><label for="avatar-mouse-follow-range">鼠标跟随范围</label><p>默认仅在角色窗口内跟随鼠标；向右拖动可扩大周边感应距离，拉到最右为全屏跟随。</p></div>

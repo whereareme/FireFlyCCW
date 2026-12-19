@@ -2175,6 +2175,14 @@ function applyPreferences(raw) {
   if ($("pref-code-discover-skills")) $("pref-code-discover-skills").checked = preferencesState.code_discover_workspace_skills !== false;
   $("avatar-size").value = preferencesState.avatar_width;
   $("avatar-size-value").textContent = `${preferencesState.avatar_width} px`;
+  const gameMode = preferencesState.live_watch_state?.game_compatibility === true;
+  $("avatar-game-mode").checked = Boolean(preferencesState.avatar_manual_game_mode);
+  $("avatar-game-status").textContent = preferencesState.avatar_manual_game_mode
+    ? "已手动启用，关闭开关后恢复自动切换"
+    : gameMode ? "当前已自动启用兼容模式" : "当前按游戏自动切换";
+  const gameFps = preferencesState.avatar_game_fps ?? 10;
+  $("avatar-game-fps").value = gameFps === 0 ? $("avatar-game-fps").max : gameFps;
+  updateGameFpsLabel();
   if ($("avatar-mouse-follow-range")) {
     const rawRange = Number(preferencesState.avatar_mouse_follow_range);
     const followRange = rawRange === -1
@@ -2976,6 +2984,17 @@ $("avatar-on-top").onchange = () => preferencesBridge.setAvatarOnTop($("avatar-o
 if ($("avatar-mirror-mode")) $("avatar-mirror-mode").onchange = () => preferencesBridge.setAvatarMirrorMode($("avatar-mirror-mode").value, preferenceResult);
 $("avatar-size").oninput = () => { $("avatar-size-value").textContent = `${$("avatar-size").value} px`; };
 $("avatar-size").onchange = () => preferencesBridge.resizeAvatar(Number($("avatar-size").value), preferenceResult);
+$("avatar-game-mode").onchange = () => preferencesBridge.setAvatarManualGameMode($("avatar-game-mode").checked, preferenceResult);
+function updateGameFpsLabel() {
+  const slider = $("avatar-game-fps");
+  const fps = slider.value === slider.max ? 0 : slider.valueAsNumber;
+  const label = fps === 0 ? "不限帧" : `${fps} FPS${fps === 10 ? "（默认）" : ""}`;
+  $("avatar-game-fps-value").textContent = label;
+  slider.setAttribute("aria-valuetext", label);
+  return fps;
+}
+$("avatar-game-fps").oninput = updateGameFpsLabel;
+$("avatar-game-fps").onchange = () => preferencesBridge.setAvatarGameFps(updateGameFpsLabel(), preferenceResult);
 function formatAvatarFollowRange(range) {
   if (range === -1) return "全屏跟随";
   if (!range || range <= 0) return "仅角色内（默认）";
@@ -3179,6 +3198,8 @@ function renderLiveWatchState(state = liveWatchState()) {
   if (privacyPaused) status.textContent = "隐私窗口回避中";
   else if (!active) status.textContent = "未开启";
   else if (paused) status.textContent = "已暂停";
+  else if (state.window_missing) status.textContent = "等待目标窗口恢复";
+  else if (state.capture_unavailable) status.textContent = "暂未收到有效画面，正在等待窗口恢复";
   else if (state.scope === "window") {
     const title = state.locked_title || state.locked_process || "已锁定窗口";
     status.textContent = `实时陪看中 · 锁定窗口：${title}`;

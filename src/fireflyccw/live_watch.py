@@ -7,12 +7,13 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 import os
-from pathlib import Path
 import sys
 import time
 
 from PySide6.QtCore import QBuffer, QIODevice, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+
+from fireflyccw.game_guard import process_name_for_pid
 
 
 LIVE_WATCH_PACES = ("quiet", "normal", "lively")
@@ -152,32 +153,13 @@ def _monitor_rect_for_window(user32: object, hwnd: int) -> tuple[int, int, int, 
     return None
 
 
-def _win32() -> tuple[object, object, object] | None:
+def _win32() -> tuple[object, object] | None:
     if sys.platform != "win32":
         return None
     try:
-        return ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.dwmapi
+        return ctypes.windll.user32, ctypes.windll.dwmapi
     except (AttributeError, OSError):
         return None
-
-
-def _process_name_for_pid(kernel32: object, pid: int) -> str:
-    if not pid:
-        return ""
-    try:
-        handle = kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return ""
-        try:
-            buf = ctypes.create_unicode_buffer(512)
-            size = ctypes.c_ulong(len(buf))
-            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                return Path(buf.value).name
-        finally:
-            kernel32.CloseHandle(handle)
-    except Exception:
-        return ""
-    return ""
 
 
 def _window_title(user32: object, hwnd: int) -> str:
@@ -246,14 +228,14 @@ def get_window_info(hwnd: int) -> WindowCandidate | None:
     api = _win32()
     if api is None:
         return None
-    user32, kernel32, dwmapi = api
+    user32, dwmapi = api
     try:
         if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
             return None
         title = _window_title(user32, hwnd)
         pid = ctypes.c_ulong(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        process_name = _process_name_for_pid(kernel32, pid.value)
+        process_name = process_name_for_pid(pid.value)
         rect = _window_rect(user32, dwmapi, hwnd)
         return WindowCandidate(
             hwnd=int(hwnd),
@@ -290,7 +272,7 @@ def list_watchable_windows(ignore_keywords: str = "") -> list[WindowCandidate]:
     api = _win32()
     if api is None:
         return []
-    user32, _kernel32, dwmapi = api
+    user32, dwmapi = api
     found: dict[int, WindowCandidate] = {}
     try:
         callback_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
@@ -396,7 +378,7 @@ def capture_window_image(hwnd: int, screen=None) -> QImage:
     api = _win32()
     if api is None:
         return QImage()
-    user32, _kernel32, _dwmapi = api
+    user32, _dwmapi = api
     info = get_window_info(hwnd)
     if info is None or info.is_minimized:
         return QImage()

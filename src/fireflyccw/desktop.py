@@ -131,6 +131,8 @@ def _raise_topmost_noactivate(widget) -> None:
     """Re-assert Win32 HWND_TOPMOST without activating or stealing focus from games."""
     if sys.platform != "win32" or ctypes is None or widget is None:
         return
+    if getattr(getattr(widget, "owner", widget), "game_compatibility", False):
+        return  # Use the normal Qt topmost hint without repeated native raises.
     try:
         if not widget.isVisible():
             return
@@ -190,8 +192,10 @@ from PySide6.QtWidgets import (
 )
 from shiboken6 import isValid
 
+from fireflyccw.game_guard import GameCompatibility
 from fireflyccw.live2d.server import AssetServer
 from fireflyccw.preferences import (
+    DEFAULT_GAME_FPS,
     DEFAULT_MOUSE_FOLLOW_RANGE,
     DEFAULT_OVERLAY_OPACITY,
     DEFAULT_FIREFLY_THEME,
@@ -203,6 +207,7 @@ from fireflyccw.preferences import (
     MOUSE_FOLLOW_FULLSCREEN,
     RENDERING_MODES,
     _active_palette,
+    normalize_game_fps,
     normalize_mouse_follow_range,
     parse_overlay_hotkey,
     read_saved_rendering_mode,
@@ -789,6 +794,9 @@ class FireflyLiveWatchBar(_ThemedDesktopWidget):
                 "已暂停" if self._state.get("paused") else "陪看中"
             )
         )
+        if self._state.get("capture_unavailable") and not paused:
+            status = "暂未收到有效画面"
+            paused = True
         if not paused:
             if self._state.get("scope", "screen") == "screen":
                 target_label = "全屏"
@@ -869,7 +877,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         # Qt explicitly brings a Popup to the foreground on Windows when the
         # app is inactive, even with WindowDoesNotAcceptFocus.
         self._dismiss_timer = None
-        if sys.platform == "win32" and QApplication.focusWindow() is None:
+        if sys.platform == "win32" and not getattr(owner, "game_compatibility", False) and QApplication.focusWindow() is None:
             flags |= Qt.WindowType.Tool | Qt.WindowType.WindowDoesNotAcceptFocus
             if owner.always_on_top:
                 flags |= Qt.WindowType.WindowStaysOnTopHint
@@ -2500,9 +2508,14 @@ class Live2DWindow(QWidget):
         self.companion_bubble_duration_ms = 11000
         self.restart_requested = False
         self.settings = QSettings(str(data_root / "desktop.ini"), QSettings.Format.IniFormat)
+        self._game_detector = GameCompatibility(data_root)
+        self.manual_game_mode = not check and self.settings.value("manual_game_mode", False, type=bool)
+        self.game_compatibility = False
         saved_skin = "classic" if check else self.settings.value("skin", "classic")
         self.skin = saved_skin if saved_skin in SKIN_LABELS else "classic"
         self.always_on_top = True if check else self.settings.value("always_on_top", True, type=bool)
+        saved_fps = normalize_game_fps(self.settings.value("game_fps"))
+        self.game_fps = DEFAULT_GAME_FPS if check or saved_fps is None else saved_fps
         saved_mirror_mode = str(self.settings.value("mirror_mode", "auto") or "auto").strip()
         self.mirror_mode = "normal" if check else (
             saved_mirror_mode if saved_mirror_mode in {"auto", "normal", "mirrored"} else "auto"
@@ -2597,6 +2610,9 @@ class Live2DWindow(QWidget):
             self.screen_companion.bubbleReplyFailed.connect(self._on_bubble_reply_failed)
             if hasattr(self.screen_companion, "liveWatchStateChanged"):
                 self.screen_companion.liveWatchStateChanged.connect(self._on_live_watch_state_changed)
+            self._sync_game_compatibility()
+            if sys.platform == "win32":
+                self._foreground_timer.start()
 
     def _on_companion_memory_updated(self, _kind: str):
         conv = self.conversation_window
@@ -2937,13 +2953,14 @@ class Live2DWindow(QWidget):
         if self.state.get("error"):
             self.failed(self.state["error"])
             return
-        if not self.state.get("ready") or self.state.get("frames", 0) < 3:
+        # A game can occlude the window before Chromium draws its first frame.
+        if not self.state.get("ready") or (self.state.get("frames", 0) < 3 and not self.game_compatibility):
             return
         if not self.ready:
             self.ready = True
             self._recovering = False
             if getattr(self, "_low_load", False):
-                self.command("setLowLoad", True)
+                self.command("setLowLoad", True, self.game_fps)
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
@@ -3038,10 +3055,45 @@ class Live2DWindow(QWidget):
         sync_follow = getattr(self, "_sync_global_focus_timer", None)
         if sync_follow is not None:
             sync_follow()
-        if sys.platform == "win32" and not getattr(self, "check", True) and hasattr(self, "_foreground_timer"):
-            self._foreground_timer.start()
+
+    def set_game_fps(self, fps: int):
+        self.game_fps = fps
+        self.settings.setValue("game_fps", fps)
+        self.settings.sync()
+        if self._low_load:
+            self.command("setLowLoad", True, fps)
+
+    def set_manual_game_mode(self, enabled: bool):
+        self.manual_game_mode = enabled
+        self.settings.setValue("manual_game_mode", enabled)
+        self.settings.sync()
+        self._sync_game_overlay()
+
+    def _sync_game_compatibility(self):
+        active = self.manual_game_mode or self._game_detector.detected()
+        if active == self.game_compatibility:
+            return
+        self.game_compatibility = active
+        self._overlay_retry.stop()
+        self._game_hwnd = 0
+        self._display_changed = True
+        if self.desktop_menu is not None:
+            self.desktop_menu.close()
+        self.screen_companion.set_game_compatibility(active)
+
+    def _set_game_load(self, reduced: bool):
+        self._low_load = reduced
+        self.command("setLowLoad", reduced, self.game_fps)
+        self._cancel_pending_focus()
+        self._global_focus_timer.setInterval(150 if reduced else self._GLOBAL_FOCUS_POLL_MS)
+        if self.conversation_window is not None:
+            self.conversation_window._set_page_class("game-in-foreground", reduced)
 
     def _sync_game_overlay(self):
+        self._sync_game_compatibility()
+        if sys.platform != "win32":
+            self._set_game_load(False)
+            return
         if not self.isVisible() or self.isMinimized() or self._is_drag_in_progress():
             return
         hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
@@ -3050,18 +3102,13 @@ class Live2DWindow(QWidget):
         reduced = needs_low_load(get_foreground_context())
         switched = reduced != self._low_load
         if switched:
-            self._low_load = reduced
-            self.command("setLowLoad", reduced)
-            self._cancel_pending_focus()
-            self._global_focus_timer.setInterval(150 if reduced else self._GLOBAL_FOCUS_POLL_MS)
-            if self.conversation_window is not None:
-                self.conversation_window._set_page_class("game-in-foreground", reduced)
+            self._set_game_load(reduced)
         if switched or self._display_changed or (reduced and hwnd != self._game_hwnd):
             self._game_hwnd = hwnd if reduced else 0
             self._display_changed = False
             self._overlay_retry.stop()
             self._restore_game_overlay()
-            if reduced:
+            if reduced and not self.game_compatibility:
                 # A game can recreate its swap chain just after taking the foreground.
                 self._overlay_retry.start()
 
@@ -3075,7 +3122,7 @@ class Live2DWindow(QWidget):
             area = QApplication.primaryScreen().availableGeometry()
             self.move(max(area.left(), area.right() - self.width() - 35),
                       max(area.top(), area.bottom() - self.height() - 35))
-        if self.always_on_top:
+        if self.always_on_top and not self.game_compatibility:
             for widget in (self, self.speech_bubble, self.live_watch_bar):
                 _raise_topmost_noactivate(widget)
         if self.ready:
@@ -3433,8 +3480,7 @@ class Live2DWindow(QWidget):
         super().leaveEvent(event)
 
     def hideEvent(self, event):
-        if hasattr(self, "_foreground_timer"):
-            self._foreground_timer.stop()
+        if hasattr(self, "_overlay_retry"):
             self._overlay_retry.stop()
             self._game_hwnd = 0
         timer = getattr(self, "_global_focus_timer", None)
@@ -4259,6 +4305,7 @@ class Live2DWindow(QWidget):
             event.ignore()
             return
         if not self.check:
+            self._foreground_timer.stop()
             self._unregister_overlay_hotkey()
             if self.screen_companion is not None:
                 self.screen_companion.stop()
@@ -4560,6 +4607,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         if window is not None:
             window.conversation_window = None
             try:
+                window._foreground_timer.stop()
                 if window.screen_companion is not None:
                     window.screen_companion.stop()
                 if window.speech_bubble is not None:

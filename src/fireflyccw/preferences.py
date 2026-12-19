@@ -74,6 +74,18 @@ DEFAULT_MOUSE_FOLLOW_RANGE = 0
 MIN_MOUSE_FOLLOW_RANGE = 0
 MAX_MOUSE_FOLLOW_RANGE = 1500
 MOUSE_FOLLOW_FULLSCREEN = -1
+DEFAULT_GAME_FPS = 10
+MIN_GAME_FPS = 10
+MAX_GAME_FPS = 120
+
+
+def normalize_game_fps(value) -> int | None:
+    """Zero disables the Live2D ticker cap. QSettings may return a string."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,3}", value.strip()):
+        value = int(value)
+    if type(value) is int and (value == 0 or MIN_GAME_FPS <= value <= MAX_GAME_FPS):
+        return value
+    return None
 
 
 def read_saved_rendering_mode(root: Path = DATA_ROOT) -> str:
@@ -424,6 +436,8 @@ class PreferencesBridge(QObject):
             "buffered_frames": 0,
             "span_seconds": 0.0,
             "privacy_paused": False,
+            "game_compatibility": False,
+            "capture_unavailable": False,
             "window_missing": False,
             "storyline_count": 0,
             "allow_fullscreen": allow_fullscreen,
@@ -604,6 +618,8 @@ class PreferencesBridge(QObject):
             "desktop_available": self.desktop is not None,
             "avatar_width": avatar_width,
             "avatar_on_top": getattr(self.desktop, "always_on_top", True) if self.desktop else True,
+            "avatar_game_fps": getattr(self.desktop, "game_fps", DEFAULT_GAME_FPS),
+            "avatar_manual_game_mode": getattr(self.desktop, "manual_game_mode", False),
             "avatar_mirror_mode": getattr(self.desktop, "mirror_mode", "auto") if self.desktop else "auto",
             "avatar_mouse_follow_range": (
                 normalize_mouse_follow_range(getattr(self.desktop, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
@@ -1165,6 +1181,23 @@ class PreferencesBridge(QObject):
         if normalized not in {"auto", "normal", "mirrored"}:
             return self.result(False, "角色朝向模式无效。")
         self.desktop.set_mirror_mode(normalized)
+        return self.desktop_result()
+
+    @Slot(bool, result=str)
+    def setAvatarManualGameMode(self, enabled):
+        if self.desktop is None:
+            return self.result(False, "桌面角色尚未启动。")
+        self.desktop.set_manual_game_mode(enabled)
+        return self.desktop_result()
+
+    @Slot(int, result=str)
+    def setAvatarGameFps(self, value):
+        if self.desktop is None:
+            return self.result(False, "桌面角色尚未启动。")
+        fps = normalize_game_fps(value)
+        if fps is None:
+            return self.result(False, f"游戏时角色帧率应为 {MIN_GAME_FPS}–{MAX_GAME_FPS} FPS，或 0（不限帧）。")
+        self.desktop.set_game_fps(fps)
         return self.desktop_result()
 
     @Slot(int, result=str)
