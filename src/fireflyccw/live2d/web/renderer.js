@@ -4,7 +4,7 @@ const state = window.fireAgentLive2DState = {
   ready: false, error: "", frames: 0, lastMood: "idle", expressionApplied: false,
   mouth: 0, lastFocus: null, lastTapHit: null, availableMoods: [], webgl: false,
   mirrored: false, contextLost: false, paused: false,
-  skin: "classic", availableSkins: ["classic"],
+  skin: "classic", availableSkins: ["classic"], hitMaskVersion: 0,
 };
 const moods = {
   idle: ["expression00.exp3", "表情组", "回正"],
@@ -27,7 +27,10 @@ state.availableMoods = Object.keys(moods);
 state.lastTapHit = null;
 let model, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
 let defaultEyeBlink = null, activeExpression = null, moodSeq = 0, renderPaused = false, mirrored = false;
-let canvasEl = null, onContextLost = null, onContextRestored = null;
+let canvasEl = null, stageEl = null, onContextLost = null, onContextRestored = null;
+let hitMaskCanvas = null, hitMaskCtx = null, cachedHitMask = null, cachedHitMaskBits = null;
+let hitMaskDirty = false, lastHitMaskSampleAt = 0, hitMaskVersion = 0;
+let hitMaskForceRefresh = false, onPostRender = null;
 const outfits = new Map();
 const PERSISTENT_MOODS = new Set(["idle", "thinking", "sunglasses"]);
 const FULL_MOTION_MOODS = new Set(["ignite", "smile", "watch", "cute"]);
@@ -35,6 +38,114 @@ const CLOSED_EYE_MOODS = new Set(["sad", "angry", "disdain", "cry", "sweat"]);
 const LIP_SYNC_EPSILON = 0.001;
 const MAX_ACTION_DURATION_MS = 12000;
 const FALLBACK_DURATIONS = { ignite: 3500, smile: 11000, watch: 12000, cute: 11000 };
+const HIT_MASK_COLS = 80;
+const HIT_MASK_ROWS = 56;
+const HIT_MASK_ALPHA_THRESHOLD = 20;
+const HIT_MASK_MIN_OPAQUE_CELLS = 8;
+const HIT_MASK_MIN_OPAQUE_RATIO = 0.015;
+const HIT_MASK_MIN_SAMPLE_INTERVAL_MS = 180;
+
+function encodeHitMaskBase64(bytes) {
+  if (typeof btoa === "function") {
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  }
+  // Minimal VM contexts may provide neither btoa nor Node's Buffer.
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let encoded = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (a << 16) | (b << 8) | c;
+    encoded += alphabet[(n >> 18) & 63];
+    encoded += alphabet[(n >> 12) & 63];
+    encoded += i + 1 < bytes.length ? alphabet[(n >> 6) & 63] : "=";
+    encoded += i + 2 < bytes.length ? alphabet[n & 63] : "=";
+  }
+  return encoded;
+}
+
+function sampleHitMaskFromCanvas() {
+  if (disposed || !state.ready || state.contextLost || !canvasEl || !stageEl) return cachedHitMask;
+  const stageWidth = Math.round(Number(stageEl.clientWidth) || 0);
+  const stageHeight = Math.round(Number(stageEl.clientHeight) || 0);
+  if (stageWidth <= 0 || stageHeight <= 0) return cachedHitMask;
+  const total = HIT_MASK_COLS * HIT_MASK_ROWS;
+  let data;
+  try {
+    if (!hitMaskCtx) {
+      hitMaskCanvas = document.createElement?.("canvas");
+      if (!hitMaskCanvas) return cachedHitMask;
+      hitMaskCanvas.width = HIT_MASK_COLS;
+      hitMaskCanvas.height = HIT_MASK_ROWS;
+      hitMaskCtx = hitMaskCanvas.getContext?.("2d", { willReadFrequently: true });
+      if (!hitMaskCtx) return cachedHitMask;
+    }
+    // Copy the backing buffer before compositing. CSS mirroring only affects display.
+    hitMaskCtx.clearRect(0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
+    hitMaskCtx.drawImage(canvasEl, 0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
+    const imageData = hitMaskCtx.getImageData(0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
+    data = imageData?.data;
+  } catch {
+    return cachedHitMask;
+  }
+  if (!data || data.length < total * 4) return cachedHitMask;
+  const bits = new Uint8Array((total + 7) >> 3);
+  let opaqueCount = 0;
+  for (let i = 0; i < total; i += 1) {
+    if (data[i * 4 + 3] >= HIT_MASK_ALPHA_THRESHOLD) {
+      opaqueCount += 1;
+      bits[i >> 3] |= 1 << (i & 7);
+    }
+  }
+  const opaqueRatio = opaqueCount / total;
+  if (opaqueCount < HIT_MASK_MIN_OPAQUE_CELLS || opaqueRatio < HIT_MASK_MIN_OPAQUE_RATIO) {
+    return cachedHitMask;
+  }
+  cachedHitMask = {
+    cols: HIT_MASK_COLS, rows: HIT_MASK_ROWS, stageWidth, stageHeight,
+    bits: encodeHitMaskBase64(bits), opaqueRatio, version: ++hitMaskVersion,
+  };
+  cachedHitMaskBits = bits;
+  hitMaskDirty = false;
+  lastHitMaskSampleAt = Date.now();
+  state.hitMaskVersion = hitMaskVersion;
+  return cachedHitMask;
+}
+
+function hitMaskContains(x, y) {
+  const { cols, rows, stageWidth, stageHeight } = cachedHitMask;
+  // mapStageX maps the mirrored left edge to stageWidth.
+  if (!Number.isFinite(x) || !Number.isFinite(y) || y < 0 || y >= stageHeight
+    || (mirrored ? x <= 0 || x > stageWidth : x < 0 || x >= stageWidth)) return false;
+  const col = Math.min(cols - 1, Math.floor(x / stageWidth * cols));
+  const row = Math.floor(y / stageHeight * rows);
+  for (let r = Math.max(0, row - 1); r <= Math.min(rows - 1, row + 1); r += 1) {
+    for (let c = Math.max(0, col - 1); c <= Math.min(cols - 1, col + 1); c += 1) {
+      const index = r * cols + c;
+      if ((cachedHitMaskBits[index >> 3] & (1 << (index & 7))) !== 0) return true;
+    }
+  }
+  return false;
+}
+
+function markHitMaskDirty() {
+  if (!disposed) hitMaskDirty = true;
+}
+
+function installHitMaskPostRender() {
+  if (!app?.renderer || typeof app.renderer.on !== "function") return;
+  onPostRender = () => {
+    if (!hitMaskDirty) return;
+    const now = Date.now();
+    if (hitMaskForceRefresh || !cachedHitMask || now - lastHitMaskSampleAt >= HIT_MASK_MIN_SAMPLE_INTERVAL_MS) {
+      sampleHitMaskFromCanvas();
+    }
+  };
+  app.renderer.on("postrender", onPostRender);
+}
 
 async function preloadMenuAssets() {
   const manager = model.internalModel.motionManager;
@@ -124,6 +235,7 @@ function fit() {
   model.scale.set(scale);
   model.x = (stage.clientWidth - bounds.width * scale) / 2 - bounds.x * scale;
   model.y = stage.clientHeight - bounds.height * scale - bounds.y * scale;
+  markHitMaskDirty();
 }
 
 window.fireAgentLive2D = {
@@ -137,7 +249,11 @@ window.fireAgentLive2D = {
       if (onContextLost) canvasEl.removeEventListener("webglcontextlost", onContextLost);
       if (onContextRestored) canvasEl.removeEventListener("webglcontextrestored", onContextRestored);
     }
-    canvasEl = onContextLost = onContextRestored = null;
+    if (onPostRender) app?.renderer?.off?.("postrender", onPostRender);
+    canvasEl = stageEl = onContextLost = onContextRestored = onPostRender = null;
+    hitMaskCanvas = hitMaskCtx = cachedHitMask = cachedHitMaskBits = null;
+    hitMaskDirty = hitMaskForceRefresh = false;
+    lastHitMaskSampleAt = hitMaskVersion = state.hitMaskVersion = 0;
     app?.ticker?.stop?.();
     app?.stop?.();
     if (model?.internalModel && defaultEyeBlink !== null) {
@@ -198,6 +314,7 @@ window.fireAgentLive2D = {
   },
   setMood(name) {
     if (!model || !moods[name] || disposed) return false;
+    markHitMaskDirty();
     clearTimeout(resetTimer);
     const seq = ++moodSeq;
     if (renderPaused) {
@@ -316,7 +433,8 @@ window.fireAgentLive2D = {
       outfits.get(state.skin)?.enable(false);
       outfits.get(name)?.enable(true);
       state.skin = name;
-      if (renderPaused && !state.contextLost) app.render();
+      markHitMaskDirty();
+      if (renderPaused && !state.contextLost) app.render?.();
     }
     return true;
   },
@@ -349,15 +467,19 @@ window.fireAgentLive2D = {
     if (hit === "左侧后发") return this.setMood("ignite") ? "ignite" : "";
     if (hit === "蛋糕") return this.setMood("happy") ? "happy" : "";
 
-    let bounds;
-    try {
-      bounds = model.getBounds();
-    } catch (error) {
-      console.warn("Live2D bounds lookup failed", error);
-      return "";
+    if (cachedHitMask && cachedHitMaskBits) {
+      if (!hitMaskContains(x, y)) return "";
+    } else {
+      let bounds;
+      try {
+        bounds = model.getBounds();
+      } catch (error) {
+        console.warn("Live2D bounds lookup failed", error);
+        return "";
+      }
+      if (!bounds || x < bounds.x || x > bounds.x + bounds.width
+        || y < bounds.y || y > bounds.y + bounds.height) return "";
     }
-    if (!bounds || x < bounds.x || x > bounds.x + bounds.width
-      || y < bounds.y || y > bounds.y + bounds.height) return "";
     const friendly = ["smile", "cute", "happy"];
     const choices = friendly.filter(mood => mood !== state.lastMood);
     const mood = choices[Math.floor(Math.random() * choices.length)];
@@ -378,6 +500,24 @@ window.fireAgentLive2D = {
     const value = Number(level);
     mouthTarget = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
   },
+  getHitMask(forceRefresh = false) {
+    if (disposed || !state.ready) return null;
+    if (cachedHitMask && !forceRefresh) return cachedHitMask;
+    markHitMaskDirty();
+    if (state.contextLost || typeof app?.render !== "function") {
+      return cachedHitMask || sampleHitMaskFromCanvas();
+    }
+    if (!onPostRender) return sampleHitMaskFromCanvas();
+    // Pixi emits postrender synchronously, while the WebGL drawing buffer is intact.
+    hitMaskForceRefresh = Boolean(forceRefresh);
+    try {
+      app.render();
+    } finally {
+      hitMaskForceRefresh = false;
+    }
+    return cachedHitMask;
+  },
+  markHitMaskDirty,
 };
 
 async function start() {
@@ -389,7 +529,7 @@ async function start() {
     throw new Error("本地 Cubism / Pixi 运行库未加载");
   }
   PIXI.live2d.config.sound = false;
-  const stage = document.querySelector("#stage");
+  stageEl = document.querySelector("#stage");
   canvasEl = document.querySelector("canvas");
   if (canvasEl && typeof canvasEl.addEventListener === "function") {
     onContextLost = event => {
@@ -401,6 +541,7 @@ async function start() {
     };
     onContextRestored = () => {
       state.contextLost = false;
+      markHitMaskDirty();
       if (!disposed && state.ready && !renderPaused) {
         app?.ticker?.start?.();
         app?.start?.();
@@ -412,9 +553,10 @@ async function start() {
     canvasEl.addEventListener("webglcontextrestored", onContextRestored, false);
   }
   app = new PIXI.Application({
-    view: canvasEl, resizeTo: stage,
+    view: canvasEl, resizeTo: stageEl,
     backgroundAlpha: 0, antialias: true, autoStart: true,
   });
+  installHitMaskPostRender();
   app.ticker.maxFPS = 30;
   // Drive model updates on app.ticker (autoUpdate: false) so PIXI.Ticker.shared cannot desync
   // or accumulate huge deltaTime spikes while paused/hidden.
@@ -427,7 +569,7 @@ async function start() {
   fit();
   applyMirror();
   resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null;
-  resizeObserver?.observe?.(stage);
+  resizeObserver?.observe?.(stageEl);
   // Apply lip sync before Cubism updates its render data, without overriding expression mouth poses when silent.
   model.internalModel.on("beforeModelUpdate", () => {
     if (mouthTarget <= LIP_SYNC_EPSILON && state.mouth <= LIP_SYNC_EPSILON) {
@@ -450,6 +592,7 @@ async function start() {
   state.webgl = Boolean(app.renderer.gl);
   state.modelName = config.modelName;
   state.ready = true;
+  markHitMaskDirty();
   window.fireAgentLive2D.setMood("idle");
   document.querySelector("#status").textContent = "";
   startIdleTimer();
@@ -461,12 +604,19 @@ async function preloadOutfits() {
     const textures = [];
     try {
       textures.push(await PIXI.Texture.fromURL(`/${name}.png`));
-      if (fit.headTexture && !disposed) textures.push(await PIXI.Texture.fromURL(fit.headTexture));
+      fit = window.resolveOutfit?.(textures[0], fit, name) ?? fit;
+      if (fit.headTexture && !disposed) {
+        try {
+          textures.push(await PIXI.Texture.fromURL(fit.headTexture));
+        } catch {
+          fit = {...fit, missingHead: true};
+        }
+      }
       if (disposed) {
         for (const texture of textures) texture.destroy(true);
         return;
       }
-      outfits.set(name, window.createOutfit(model, textures, fit));
+      outfits.set(name, window.createOutfit(model, textures, fit, name));
       state.availableSkins.push(name);
     } catch (error) {
       for (const texture of textures) texture.destroy(true);

@@ -280,7 +280,57 @@
     },
   ];
 
+  const FIREFLY_MOOD_STICKERS = [
+    ["really", "就这？", "挑衅 质疑"],
+    ["clap", "好厉害哦", "鼓掌 反话"],
+    ["littlefish", "杂鱼～", "小鱼 嘲讽 zako"],
+    ["again", "又是这句", "复读 无聊"],
+    ["mad", "急啦？", "破防 着急"],
+    ["spare", "放你一马", "原谅 和好"],
+    ["sideeye", "侧目", "怀疑 不悦"],
+    ["stop", "打住", "制止 停止"],
+    ["fume", "炸毛", "生气 恼火"],
+    ["smug", "偷笑", "得意 坏笑"],
+    ["zako", "拎小鱼", "杂鱼 无字"],
+    ["calm", "消气", "别扭 傲娇"],
+  ].map(([id, label, tags]) => ({
+    id: "mood_" + id, label, name: "流萤 斗嘴 " + label + " " + tags,
+    src: "assets/stickers/firefly_mood_" + id + ".png",
+  }));
+  function voiceStickers(prefix, voice, labels) {
+    return labels.map(([suffix, label]) => {
+      const id = prefix + "_" + suffix;
+      return {id, label, name: voice + "流萤 " + label, src: "assets/stickers/firefly_" + id + ".png"};
+    });
+  }
+  const CLING_STICKERS = voiceStickers("cling", "病娇", [
+    ["who","在看谁？"],
+    ["only","只看我嘛"],
+    ["jealous","吃醋了"],
+    ["wait","等你好久"],
+    ["closer","过来一点"],
+    ["stay","再陪一会"],
+    ["whom","谁呀？"],
+    ["promise","说好了哦"],
+    ["favor","哼，偏心"],
+    ["stayhere","别走嘛"],
+  ]);
+  const SHARP_STICKERS = voiceStickers("sharp", "毒舌", [
+    ["zero","零分"],
+    ["story","你继续编"],
+    ["point","说重点"],
+    ["logic","逻辑呢？"],
+    ["talk","就你会说"],
+    ["win","算你厉害"],
+    ["prize","奖励你"],
+    ["fine","行行行"],
+    ["dream","想得美"],
+    ["note","记你一笔"],
+  ]);
   const ALL_STICKERS = [
+    ...CLING_STICKERS,
+    ...SHARP_STICKERS,
+    ...FIREFLY_MOOD_STICKERS,
     ...FIREFLY_STICKERS,
     ...FIREFLY_MOGUANG_STICKERS,
     ...FIREFLY_JK_STICKERS,
@@ -306,6 +356,9 @@
   const CATEGORIES = [
     { id: "recent", label: "最近", layout: "emoji", items: [] },
     { id: "stickers", label: "流萤常服", layout: "sticker", items: STICKER_ITEMS },
+    { id: "stickers_mood", label: "流萤·斗嘴", layout: "sticker", items: toStickerItems(FIREFLY_MOOD_STICKERS) },
+    { id: "stickers_cling", label: "病娇流萤", layout: "sticker", items: toStickerItems(CLING_STICKERS) },
+    { id: "stickers_sharp", label: "毒舌流萤", layout: "sticker", items: toStickerItems(SHARP_STICKERS) },
     { id: "stickers_moguang", label: "流萤·末光", layout: "sticker", items: MOGUANG_STICKER_ITEMS },
     { id: "stickers_jk", label: "春日手信", layout: "sticker", items: JK_STICKER_ITEMS },
     { id: "stickers_sam", label: "萨姆机甲", layout: "sticker", items: SAM_STICKER_ITEMS },

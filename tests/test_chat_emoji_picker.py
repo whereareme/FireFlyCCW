@@ -205,6 +205,13 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       const jkStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
       document.querySelector('#emoji-tabs [data-emoji-tab="stickers_sam"]')?.click();
       const samStickerCount = document.querySelectorAll('#emoji-grid .emoji-item.is-sticker').length;
+      document.querySelector('#emoji-tabs [data-emoji-tab="stickers_mood"]')?.click();
+      const moodStickerCount = document.querySelectorAll('#emoji-grid .emoji-item[data-sticker-id^="mood_"]').length;
+      const moodPreview = window.FireflyStickers.formatPreview('[[sticker:mood_littlefish]]');
+      const voiceCounts = ['cling','sharp'].map(voice => {
+        document.querySelector('#emoji-tabs [data-emoji-tab="stickers_' + voice + '"]')?.click();
+        return document.querySelectorAll('#emoji-grid .emoji-item[data-sticker-id^="' + voice + '_"]').length;
+      });
       document.querySelector('#emoji-tabs [data-emoji-tab="stickers"]')?.click();
 
       // Shift-click a sticker inserts token into input
@@ -256,6 +263,9 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
         moguangStickerCount,
         jkStickerCount,
         samStickerCount,
+        moodStickerCount,
+        moodPreview,
+        voiceCounts,
         totalStickers: window.FireflyStickers.list.length,
         valueAfterStickerInsert,
         searchStickerFound,
@@ -291,7 +301,10 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     assert data["moguangStickerCount"] == 8
     assert data["jkStickerCount"] == 8
     assert data["samStickerCount"] == 8
-    assert data["totalStickers"] == 40
+    assert data["moodStickerCount"] == 12
+    assert "杂鱼" in data["moodPreview"]
+    assert data["voiceCounts"] == [10, 10]
+    assert data["totalStickers"] == 72
     assert data["valueAfterStickerInsert"] == "一起吃 [[sticker:cake]]"
     assert data["searchStickerFound"] is True
     assert data["searchSamCakeFound"] is True

@@ -193,6 +193,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from fireflyccw.game_guard import GameCompatibility
+from fireflyccw.live2d.hit_mask import HitMask, should_window_click_through
 from fireflyccw.live2d.server import AssetServer
 from fireflyccw.preferences import (
     DEFAULT_GAME_FPS,
@@ -217,6 +218,10 @@ from fireflyccw.screen_companion import ScreenCompanionController, get_foregroun
 from fireflyccw.usage import TokenUsageStore
 
 logger = logging.getLogger(__name__)
+
+
+def _is_qt_alive(obj) -> bool:
+    return obj is not None and (not isinstance(obj, QWidget) or isValid(obj))
 
 
 def _packaged_bundle_root(executable: str | Path | None = None) -> Path | None:
@@ -278,7 +283,6 @@ ACTION_ITEMS = [
 SKIN_LABELS = {
     "classic": "筑梦萤火", "winter": "冬日晴雪", "pajamas": "居家睡衣",
     "holiday": "双旦星愿", "spring": "锦绣新春", "maid": "茶会女仆", "jk": "春日手信",
-    "afterflare": "流萤末光",
 }
 PERSISTENT_MOODS = frozenset({"idle", "thinking", "sunglasses"})
 ACTION_RESET_MS = {
@@ -2422,6 +2426,12 @@ class Live2DWindow(QWidget):
     _HEALTH_CHECK_DELAY_MS = 1200
     _RECOVERY_WINDOW_S = 60.0
     _MAX_RECOVERIES_PER_WINDOW = 3
+    _HIT_TEST_FAST_MS = 16
+    _HIT_TEST_IDLE_MS = 80
+    _HIT_TEST_LOW_LOAD_MS = 120
+    _HIT_TEST_NEAR_MARGIN = 48
+    _HIT_MASK_MOTION_REFRESH_MS = 500
+    _FULL_MOTION_MOODS = frozenset({"ignite", "smile", "watch", "cute"})
 
     def __init__(self, url: str, *, check: bool = False, screenshot: Path | None = None, data_root: Path = DATA_ROOT):
         super().__init__()
@@ -2430,6 +2440,19 @@ class Live2DWindow(QWidget):
         self.screenshot = screenshot
         self.ready = False
         self._recovering = False
+        self._hit_mask: HitMask | None = None
+        self._hit_mask_generation = 0
+        self._pet_click_through = False
+        self._hit_mask_force_refresh = False
+        self._hit_mask_refresh_timer = QTimer(self)
+        self._hit_mask_refresh_timer.setSingleShot(True)
+        self._hit_mask_refresh_timer.timeout.connect(self._request_hit_mask)
+        self._hit_mask_motion_timer = QTimer(self)
+        self._hit_mask_motion_timer.setInterval(self._HIT_MASK_MOTION_REFRESH_MS)
+        self._hit_mask_motion_timer.timeout.connect(lambda: self._request_hit_mask(force=True))
+        self._hit_test_timer = QTimer(self)
+        self._hit_test_timer.setInterval(self._HIT_TEST_IDLE_MS)
+        self._hit_test_timer.timeout.connect(self._poll_hit_region)
         self._recovery_timestamps: list[float] = []
         self._health_check_seq = 0
         self._health_check_mood = ""
@@ -2630,9 +2653,177 @@ class Live2DWindow(QWidget):
         else:
             self.failed("Live2D 页面加载失败")
 
+    def _set_pet_click_through(self, enabled: bool) -> bool:
+        next_state = bool(enabled)
+        if next_state == bool(getattr(self, "_pet_click_through", False)):
+            return next_state
+        self._pet_click_through = next_state
+        _apply_click_through_win32(self, next_state)
+        return next_state
+
+    def _is_desktop_menu_open(self) -> bool:
+        menu = getattr(self, "desktop_menu", None)
+        if not _is_qt_alive(menu):
+            return False
+        try:
+            return bool(menu.isVisible())
+        except (AttributeError, RuntimeError, TypeError):
+            return False
+
+    def _is_local_point_on_pet(self, x: float, y: float) -> bool:
+        mask = getattr(self, "_hit_mask", None)
+        if getattr(self, "check", False) or not getattr(self, "ready", False) or mask is None:
+            return True
+        if not hasattr(self, "width") or not hasattr(self, "height"):
+            return True
+        return mask.contains(
+            x, y, float(self.width()), float(self.height()), mirrored=bool(getattr(self, "mirrored", False)),
+        )
+
+    def _sync_hit_click_through(self, global_pos: QPoint | None = None) -> bool:
+        if not hasattr(self, "width") or not hasattr(self, "height"):
+            return Live2DWindow._set_pet_click_through(self, False)
+        pos = global_pos if global_pos is not None else self._cursor_global_pos()
+        cursor_inside = self.frameGeometry().contains(pos)
+        local = self.mapFromGlobal(pos) if cursor_inside else QPoint(-1, -1)
+        is_dragging = getattr(self, "_is_drag_in_progress", None)
+        menu_open = getattr(self, "_is_desktop_menu_open", None)
+        want_ct = should_window_click_through(
+            mask=getattr(self, "_hit_mask", None),
+            cursor_inside=cursor_inside,
+            local_x=float(local.x()),
+            local_y=float(local.y()),
+            width=float(self.width()),
+            height=float(self.height()),
+            mirrored=bool(getattr(self, "mirrored", False)),
+            ready=bool(getattr(self, "ready", False)),
+            dragging=bool(getattr(self, "press_position", None) is not None or (is_dragging and is_dragging())),
+            menu_open=menu_open() if menu_open else Live2DWindow._is_desktop_menu_open(self),
+            check_mode=bool(getattr(self, "check", False)),
+            enabled=True,
+        )
+        self._set_pet_click_through(want_ct)
+        return want_ct
+
+    def _poll_hit_region(self) -> None:
+        if getattr(self, "check", False) or not self.isVisible():
+            return
+        pos = self._cursor_global_pos()
+        self._sync_hit_click_through(pos)
+        margin = Live2DWindow._HIT_TEST_NEAR_MARGIN
+        near_rect = self.frameGeometry().adjusted(-margin, -margin, margin, margin)
+        low_load = getattr(self, "_low_load", False)
+        if near_rect.contains(pos):
+            target = 33 if low_load else Live2DWindow._HIT_TEST_FAST_MS
+        else:
+            target = Live2DWindow._HIT_TEST_LOW_LOAD_MS if low_load else Live2DWindow._HIT_TEST_IDLE_MS
+        timer = getattr(self, "_hit_test_timer", None)
+        if timer is not None and timer.interval() != target:
+            timer.setInterval(target)
+
+    def _sync_hit_test_timer(self) -> None:
+        timer = getattr(self, "_hit_test_timer", None)
+        if timer is None:
+            return
+        if (
+            not getattr(self, "check", False)
+            and getattr(self, "ready", False)
+            and getattr(self, "_hit_mask", None) is not None
+            and self.isVisible()
+        ):
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+            self._set_pet_click_through(False)
+
+    def _stop_hit_testing(self) -> None:
+        # Invalidate WebEngine callbacks still queued for the previous window state.
+        self._hit_mask_generation = getattr(self, "_hit_mask_generation", 0) + 1
+        self._hit_mask_force_refresh = False
+        for name in ("_hit_test_timer", "_hit_mask_refresh_timer", "_hit_mask_motion_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+        set_click_through = getattr(self, "_set_pet_click_through", None)
+        if set_click_through is not None:
+            set_click_through(False)
+
+    def _schedule_hit_mask_refresh(self, delay_ms: int = 150, *, force: bool = False) -> None:
+        if getattr(self, "check", False) or not getattr(self, "ready", False):
+            return
+        self._hit_mask_force_refresh = bool(getattr(self, "_hit_mask_force_refresh", False) or force)
+        timer = getattr(self, "_hit_mask_refresh_timer", None)
+        if timer is not None:
+            timer.start(max(0, int(delay_ms)))
+
+    def _request_hit_mask(self, *, force: bool | None = None) -> None:
+        is_dragging = getattr(self, "_is_drag_in_progress", None)
+        if (
+            getattr(self, "check", False)
+            or not getattr(self, "ready", False)
+            or getattr(self, "_recovering", False)
+            or (is_dragging and is_dragging())
+            or not self.isVisible()
+        ):
+            return
+        use_force = getattr(self, "_hit_mask_force_refresh", False) if force is None else bool(force)
+        self._hit_mask_force_refresh = False
+        generation = getattr(self, "_hit_mask_generation", 0)
+
+        def accept_current(raw):
+            if _is_qt_alive(self) and generation == getattr(self, "_hit_mask_generation", 0):
+                self._accept_hit_mask(raw)
+
+        flag = "true" if use_force else "false"
+        self.view.page().runJavaScript(
+            "(() => { const api = window.fireAgentLive2D; "
+            f"const m = api && typeof api.getHitMask === 'function' ? api.getHitMask({flag}) : null; "
+            "return m ? JSON.stringify(m) : ''; })()",
+            accept_current,
+        )
+
+    def _accept_hit_mask(self, raw) -> bool:
+        mask = HitMask.from_payload(raw)
+        if mask is None:
+            return False
+        self._hit_mask = mask
+        sync_timer = getattr(self, "_sync_hit_test_timer", None)
+        if sync_timer is not None:
+            sync_timer()
+        sync_hit = getattr(self, "_sync_hit_click_through", None)
+        if sync_hit is not None:
+            sync_hit()
+        return True
+
+    def _sync_hit_mask_motion_timer(self, mood: str) -> None:
+        timer = getattr(self, "_hit_mask_motion_timer", None)
+        if timer is None:
+            return
+        if (
+            mood in Live2DWindow._FULL_MOTION_MOODS
+            and getattr(self, "ready", False)
+            and not getattr(self, "check", False)
+            and self.isVisible()
+        ):
+            if not timer.isActive():
+                timer.start()
+        else:
+            timer.stop()
+
+    def _refresh_mood_hit_mask(self, mood: str) -> None:
+        schedule = getattr(self, "_schedule_hit_mask_refresh", None)
+        if schedule is not None:
+            schedule(300, force=True)
+        sync_motion = getattr(self, "_sync_hit_mask_motion_timer", None)
+        if sync_motion is not None:
+            sync_motion(mood)
+
     def failed(self, message: str):
         self.ready = False
         self._recovering = False
+        self._hit_mask = None
+        Live2DWindow._stop_hit_testing(self)
         self.poll.stop()
         self.deadline.stop()
         health_timer = getattr(self, "_health_check_timer", None)
@@ -2647,6 +2838,8 @@ class Live2DWindow(QWidget):
         self._recover_renderer("WebEngine 渲染进程退出", pending_mood=getattr(self, "current_mood", "idle"))
 
     def _recover_renderer(self, reason: str, *, pending_mood: str | None = None) -> bool:
+        self._hit_mask = None
+        Live2DWindow._stop_hit_testing(self)
         if getattr(self, "check", False):
             self.failed(reason)
             return False
@@ -2826,6 +3019,7 @@ class Live2DWindow(QWidget):
             self.view.page().runJavaScript(
                 'if (window.fireAgentLive2DState?.lastMood !== "idle") window.fireAgentLive2D?.setMood?.("idle");'
             )
+        Live2DWindow._refresh_mood_hit_mask(self, "idle")
 
     def _accept_tap(self, mood):
         if isinstance(mood, str) and mood:
@@ -2837,6 +3031,7 @@ class Live2DWindow(QWidget):
                     self.desktop_menu.sync_mood(mood)
                 except RuntimeError:
                     pass
+            Live2DWindow._refresh_mood_hit_mask(self, mood)
 
     def set_mood(self, mood: str):
         self._mood_sync_generation = getattr(self, "_mood_sync_generation", 0) + 1
@@ -2874,6 +3069,7 @@ class Live2DWindow(QWidget):
                 menu.sync_mood(mood)
             except RuntimeError:
                 pass
+        Live2DWindow._refresh_mood_hit_mask(self, mood)
 
     def set_lip_sync_level(self, level: float):
         self.command("setLipSyncLevel", level)
@@ -2978,6 +3174,16 @@ class Live2DWindow(QWidget):
             if pending:
                 self.set_mood(pending)
             print(f"Live2D ready: {self.state.get('modelName')}", flush=True)
+            schedule = getattr(self, "_schedule_hit_mask_refresh", None)
+            if not self.check and schedule is not None:
+                schedule(0, force=True)
+                generation = getattr(self, "_hit_mask_generation", 0)
+
+                def refresh_after_settle():
+                    if _is_qt_alive(self) and self.ready and generation == getattr(self, "_hit_mask_generation", 0):
+                        schedule(0, force=True)
+
+                QTimer.singleShot(450, refresh_after_settle)
         if self.check:
             if not self.verifying:
                 self.verifying = True
@@ -3015,6 +3221,8 @@ class Live2DWindow(QWidget):
         reposition_bar = getattr(self, "_reposition_live_watch_bar", None)
         if reposition_bar is not None:
             reposition_bar()
+        if getattr(self, "ready", False):
+            self._schedule_hit_mask_refresh(150, force=True)
         super().resizeEvent(event)
 
     def moveEvent(self, event):
@@ -3050,6 +3258,13 @@ class Live2DWindow(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_hit_test_timer()
+        if getattr(self, "ready", False) and not getattr(self, "check", False):
+            self._sync_hit_mask_motion_timer(getattr(self, "current_mood", "idle"))
+            if getattr(self, "_hit_mask", None) is None:
+                self._schedule_hit_mask_refresh(0, force=True)
+            else:
+                self._sync_hit_click_through()
         if not getattr(self, "check", False) and getattr(self, "overlay_toggle_hotkey", ""):
             self._sync_overlay_hotkey_registration()
         sync_follow = getattr(self, "_sync_global_focus_timer", None)
@@ -3285,6 +3500,11 @@ class Live2DWindow(QWidget):
             timer = getattr(self, "_position_save_timer", None)
             if timer is not None:
                 timer.start()
+            sync_hit = getattr(self, "_sync_hit_click_through", None)
+            if sync_hit is not None:
+                sync_hit()
+            if getattr(self, "_hit_mask_force_refresh", False):
+                self._schedule_hit_mask_refresh(0, force=True)
 
     def _schedule_drag_move(self, target: QPoint):
         now = time.monotonic()
@@ -3382,17 +3602,36 @@ class Live2DWindow(QWidget):
         self.settings.setValue("position", self.pos())
         self.settings.sync()
 
+    def _ignore_transparent_event(self, event) -> bool:
+        hit_test = getattr(self, "_is_local_point_on_pet", None)
+        if hit_test is None or not hasattr(event, "position"):
+            return False
+        point = event.position()
+        if hit_test(point.x(), point.y()):
+            return False
+        event.ignore()
+        self._sync_hit_click_through()
+        return True
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
+        button = event.button()
+        if button not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            return
+        if Live2DWindow._ignore_transparent_event(self, event):
+            return
+        if button == Qt.MouseButton.LeftButton:
             self._cancel_pending_focus()
             if not getattr(self, "_system_move_active", False):
                 self._end_drag_optimization()
+            set_click_through = getattr(self, "_set_pet_click_through", None)
+            if set_click_through is not None:
+                set_click_through(False)
             self.tap_timer.stop()
             self.pending_tap = None
             self.dragged = False
             self.press_position = event.globalPosition().toPoint()
             self.window_position = self.pos()
-        elif event.button() == Qt.MouseButton.RightButton:
+        else:
             self._cancel_pending_focus()
             self.tap_timer.stop()
             self.pending_tap = None
@@ -3455,9 +3694,14 @@ class Live2DWindow(QWidget):
                 end_opt = getattr(self, "_end_drag_optimization", None)
                 if end_opt is not None:
                     end_opt()
+            sync_hit = getattr(self, "_sync_hit_click_through", None)
+            if callable(sync_hit):
+                sync_hit()
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if Live2DWindow._ignore_transparent_event(self, event):
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._clear_drag_state()
             if not getattr(self, "_system_move_active", False):
@@ -3492,9 +3736,12 @@ class Live2DWindow(QWidget):
         self._system_move_active = False
         self._clear_drag_state()
         self._end_drag_optimization()
+        Live2DWindow._stop_hit_testing(self)
         super().hideEvent(event)
 
     def wheelEvent(self, event):
+        if Live2DWindow._ignore_transparent_event(self, event):
+            return
         self.scale(1.08 if event.angleDelta().y() > 0 else 1 / 1.08)
 
     def scale(self, factor: float):
@@ -3542,6 +3789,9 @@ class Live2DWindow(QWidget):
             self.command("setMirrored", self.mirrored)
         if changed:
             self._schedule_bubble_reposition(immediate=True)
+            sync_hit = getattr(self, "_sync_hit_click_through", None)
+            if sync_hit is not None:
+                sync_hit()
         return self.mirrored
 
     def set_skin(self, skin: str):
@@ -3551,6 +3801,9 @@ class Live2DWindow(QWidget):
             return
         self.command("setSkin", skin)
         self.skin = skin
+        schedule = getattr(self, "_schedule_hit_mask_refresh", None)
+        if schedule is not None:
+            schedule(250, force=True)
         if self.desktop_menu is not None:
             self.desktop_menu.sync_skin()
         if not self.check:
@@ -3578,6 +3831,8 @@ class Live2DWindow(QWidget):
         self.always_on_top = enabled
         self._unregister_overlay_hotkey()
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        # Changing window flags can recreate the HWND without WS_EX_TRANSPARENT.
+        self._pet_click_through = False
         if visible:
             self.show()
         if getattr(self, "overlay_toggle_hotkey", ""):
@@ -4255,7 +4510,15 @@ class Live2DWindow(QWidget):
             firefly_theme=_owner_firefly_theme(self),
         )
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        menu.destroyed.connect(lambda *_: setattr(self, "desktop_menu", None) if self.desktop_menu is menu else None)
+
+        def _menu_destroyed(*_):
+            if _is_qt_alive(self) and self.desktop_menu is menu:
+                self.desktop_menu = None
+                sync_hit = getattr(self, "_sync_hit_click_through", None)
+                if sync_hit is not None and self.isVisible():
+                    sync_hit()
+
+        menu.destroyed.connect(_menu_destroyed)
         self.desktop_menu = menu
         menu.sync_live_watch(self.is_live_watch_active())
         menu.sync_voice(self.is_voice_enabled())
@@ -4265,6 +4528,9 @@ class Live2DWindow(QWidget):
             str(getattr(self, "overlay_toggle_hotkey", "")),
         )
         menu.popup_at(position)
+        set_click_through = getattr(self, "_set_pet_click_through", None)
+        if set_click_through is not None:
+            set_click_through(False)
         if not getattr(self, "_system_move_active", False):
             view = getattr(self, "view", None)
             if view is not None and hasattr(view, "updatesEnabled") and not view.updatesEnabled():
@@ -4332,6 +4598,7 @@ class Live2DWindow(QWidget):
             self.settings.setValue("mirror_mode", self.mirror_mode)
             self.settings.setValue("mouse_follow_range", getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
             self.settings.sync()
+        Live2DWindow._stop_hit_testing(self)
         # The browser and conversation windows normally ignore close requests
         # to keep background tasks alive. This is an explicit desktop exit.
         QApplication.instance().exit(0)
