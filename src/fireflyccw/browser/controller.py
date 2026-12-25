@@ -22,6 +22,7 @@ from PySide6.QtGui import QFocusEvent, QInputMethodEvent, QKeyEvent
 from PySide6.QtWidgets import QApplication, QFileDialog
 from shiboken6 import isValid
 
+from . import video_audio
 from .dom_scripts import (
     build_click_ref_js, build_scroll_js, build_snapshot_js, build_type_ref_js, build_video_comment_js,
     build_hover_ref_js, build_video_like_js,
@@ -174,9 +175,16 @@ class BrowserController(QObject):
             window.resumeAiRequested.connect(self.resume_from_user)
             window.cancelAiRequested.connect(self.cancel_ai_from_user)
             window.stateChanged.connect(self._emit_state)
+            destroyed = getattr(window, "destroyed", None)
+            if destroyed is not None:
+                destroyed.connect(lambda *_args, closed=window: self._window_destroyed(closed))
             self._window = window
             self._refresh_banner()
         return self._window
+
+    def _window_destroyed(self, window):
+        if self._window is window:
+            self._window = None
 
     def show_window(self) -> None:
         window = self.ensure_window()
@@ -1006,7 +1014,7 @@ class BrowserController(QObject):
                 return self._snapshot(tid, **opts)
         return result
 
-    def _watch_video(self, result, cancel_event, *, seconds=0, frames=True):
+    def _watch_video(self, result, cancel_event, *, seconds=0, frames=True, watch_all=False, identify_music=False):
         data = result["snapshot"]
         video_id = (data.get("feed") or {}).get("video_id")
         if not video_id or not data.get("video"):
@@ -1017,7 +1025,19 @@ class BrowserController(QObject):
         opts = dict(timeout=8, cancel_event=cancel_event)
 
         def read(resume):
+            nonlocal last_drain
+            if listening and time.monotonic() - last_drain >= 18:
+                collect("drain")
+                last_drain = time.monotonic()
             return self._run_js(tid, playback_script(video_id, resume), **opts)[1]
+
+        def audio(action):
+            try:
+                script = playback_script(video_id, audio=action)
+                return self._run_js(tid, script, **opts)[1].get("audio")
+            except BrowserActionError:
+                self._check_cancelled(cancel_event)
+                return None
 
         def capture(rect):
             self._wait_if_taken_over(cancel_event)
@@ -1027,11 +1047,41 @@ class BrowserController(QObject):
                 self._check_cancelled(cancel_event)
                 return b""
 
+        speech, samples = [], []
+
+        def check():
+            self._check_cancelled(cancel_event)
+
+        def collect(mode):
+            chunk = audio(mode)
+            if chunk:
+                speech.extend(video_audio.transcribe([chunk], check))
+                if identify_music and len(samples) < 3:
+                    samples.append(chunk)
+
         duration = min(30, max(1, seconds)) if seconds else random.uniform(1.25, 1.75)
-        playback = observe(duration, read, lambda ms: self._settle(tid, ms, **opts), capture if frames else None)
+        if watch_all:
+            initial = self._run_js(tid, playback_script(video_id, rewind=True), **opts)[1]
+            duration = initial.get("duration")
+            if not duration or duration <= 0:
+                raise BrowserActionError("没有读到视频长度，暂时不能完整观看。")
+        elif identify_music:
+            duration = max(duration, 12)
+        listening = (identify_music or (frames and video_audio.available())) and audio("listen")
+        last_drain = time.monotonic()
+        try:
+            playback = observe(duration, read, lambda ms: self._settle(tid, ms, **opts), capture if frames else None,
+                               **({"to_end": True} if watch_all else {}))
+        finally:
+            if listening:
+                collect("finish")
         updated = self._snapshot(tid, **opts)
         if (updated["snapshot"].get("feed") or {}).get("video_id") != video_id:
             raise BrowserActionError("观看期间已换片，请刷新当前视频。")
+        if speech and playback["watched"] > 0:
+            playback["speech"] = speech
+        if identify_music:
+            playback["music"] = video_audio.identify_music(samples, check)
         key = (tid, video_id)
         segments = merge_ranges([*self._viewed_ranges.get(key, ()), *playback.pop("ranges", ())])
         if playback["watched"] > 0:
@@ -1092,6 +1142,7 @@ class BrowserController(QObject):
         def existing():
             tab = self._window and self._window.get_tab(self._active_ai_tab_id)
             if (tab and tab.media and not tab.is_task and QUrl(tab.url).host() == "www.douyin.com"
+                    and QUrl(tab.url).path().rstrip("/") != "/chat" and not tab.has_media_draft
                     and "502" not in tab.title and tab.media_storage == self._window.media_account(tab.url)[0]):
                 return tab.tab_id
 
@@ -1832,6 +1883,7 @@ class BrowserController(QObject):
     def ai_video(self, action: str, *, url="", ref="", text="", submit=False, show_window=False, video_id="", recipient="",
                  file=None, title="",
                  seconds=5, frames=True, share_mode="auto", user_received=False, card_only=False,
+                 watch_all=False, identify_music=False,
                  allow_localhost=False, figures_dir=None, cancel_event=None):
         if action == "share_reason":
             if not submit:
@@ -1946,7 +1998,8 @@ class BrowserController(QObject):
                 current = self._player_snapshot(tid, cancel_event)
                 if video_id and (current["snapshot"].get("feed") or {}).get("video_id") != video_id:
                     raise BrowserActionError("当前视频已变化，请核对视频编号。")
-                return self._watch_video(current, cancel_event, seconds=max(1, seconds), frames=frames)
+                return self._watch_video(current, cancel_event, seconds=max(1, seconds), frames=frames,
+                                         watch_all=watch_all, identify_music=identify_music)
             if (action == "like" or (action in ("comment", "share") and submit)) and (
                     self._last_viewed == (tid, video_id, False)):
                 current = self._snapshot(tid, timeout=10, cancel_event=cancel_event)

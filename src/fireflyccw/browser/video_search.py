@@ -34,7 +34,9 @@ def build_search_js(query: str) -> str:
 SEARCH_JS = r"""
   const searchHits = new Map();
   // On desktop the search grid and the fullscreen player can both stay mounted.
-  if (douyin && /^\/(?:root\/)?search\//.test(location.pathname) &&
+  // The app appends /search/<query> to the current route, including
+  // /jingxuan and /video/<id>. The card may be below the first viewport.
+  if (douyin && /\/search\/[^/]+\/?$/.test(location.pathname) &&
       !new URLSearchParams(location.search).get('modal_id') &&
       !(card && card.contains(document.elementFromPoint(innerWidth/2,innerHeight/2)))) {
     const duration = /^(?:\d{1,2}:)?\d{1,2}:[0-5]\d$/;
@@ -54,7 +56,8 @@ SEARCH_JS = r"""
           if (p.querySelector('img,video') && p.innerText?.includes('@')) { item=p; break; }
         }
       }
-      if (!item || seen.has(item) || !visible(item)) continue;
+      if (!item || seen.has(item) || !item.offsetWidth || !item.offsetHeight ||
+          getComputedStyle(item).visibility === 'hidden' || Number(getComputedStyle(item).opacity) === 0) continue;
       seen.add(item);
       const lines = item.innerText.split(/\n+/).map(t=>t.trim()).filter(Boolean);
       const start = lines.indexOf(time);
@@ -69,8 +72,9 @@ SEARCH_JS = r"""
         const r = el.getBoundingClientRect();
         return r.width > 80 && r.height > 60;
       }) || item;
+      const link = item.closest('a[href*="/video/"]') || item.querySelector('a[href*="/video/"]');
       const id = item.getAttribute('data-e2e-vid') || item.getAttribute('data-video-id') ||
-        (item.matches('a') ? item : item.querySelector('a[href*="/video/"]'))?.href?.match(/\/video\/(\d+)/)?.[1];
+        link?.href?.match(/\/video\/(\d+)/)?.[1];
       let hash = 2166136261;
       for (const c of [location.pathname,time,title,author].join('\n'))
         hash = Math.imul(hash ^ c.codePointAt(0), 16777619);
@@ -89,7 +93,9 @@ def build_open_result_js(ref: str) -> str:
 
     return "(() => {" + _FEED_JS + SEARCH_JS + "const ref = " + json.dumps(ref.strip()) + r""";
       const entry = searchHits.get(ref);
-      if (!entry) return {ok:false, error:'搜索结果已变化或不唯一，请从最新快照重新选取视频。'};
+      if (!entry) return {ok:false, error:searchResults.length
+        ? '此 ref 无效，未打开。只可复制以下当前卡片的 ref，不猜序号：'+JSON.stringify(searchResults.slice(0,8))
+        : '当前页没有可播放的卡片编号。不要猜序号或重复 open_result。'};
       const {item, cover} = entry;
       cover.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
       const r = cover.getBoundingClientRect();

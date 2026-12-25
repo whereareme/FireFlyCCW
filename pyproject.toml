@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fireflyccw"
-version = "0.4.2"
-description = "Independent chat, academic writing, and coding modes powered by Deep Agents."
+version = "0.4.3"
+description = "Independent chat and coding modes powered by Deep Agents."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

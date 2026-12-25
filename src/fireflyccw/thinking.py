@@ -232,6 +232,7 @@ def translate_reasoning_to_chinese(model, reasoning: str, *, on_usage=None) -> s
 
 
 _LABELS = {
+    "add_reminder": "添加任务提醒",
     "get_weather": "查询天气", "web_search": "联网搜索", "write_todos": "更新任务规划",
     "fetch_web_page": "读取网页正文", "download_web_file": "下载网络文件",
     "search_web_images": "搜索网络图片", "fetch_web_image": "下载网络图片",

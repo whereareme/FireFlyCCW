@@ -9,6 +9,7 @@ from PySide6.QtCore import QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QPainter
 
 from .dom_scripts import _PLAYER_JS
+from .video_audio import CAPTURE_JS
 
 
 # The detail share picker scrolls the player and its switch arrows behind the header.
@@ -25,7 +26,11 @@ FOCUS_DETAIL_JS = r"""(() => {
 })()"""
 
 
-def playback_script(video_id, resume=False):
+def playback_script(video_id, resume=False, *, audio=None, rewind=False):
+    capture = ("return {ok:true,audio:(" + CAPTURE_JS + ")(player," + json.dumps(audio) + ")};"
+               if audio else "")
+    if rewind:
+        capture = "if(Number.isFinite(player.duration)){player.currentTime=0;player.play().catch(()=>{});}"
     return "(() => {" + _PLAYER_JS + "const [expected,resume]=" + json.dumps([video_id, resume]) + r""";
       if (!card || videoId !== expected)
         return {ok:false,error:'当前视频已切换，请刷新快照。'};
@@ -39,6 +44,7 @@ def playback_script(video_id, resume=False):
       }
       if (!player) return {ok:true, unavailable:true};
       if (player.error) return {ok:true, error:player.error.code};
+      """ + capture + r"""
       if (resume && player.paused && !player.ended) player.play().catch(()=>{});
       return {ok:true, rect, position:player.currentTime, duration:player.duration,
               rate:player.playbackRate, ended:player.ended, loop:player.loop, seeking:player.seeking,
@@ -89,7 +95,7 @@ def _strip(frames):
         return base64.b64encode(bytes(buf.data())).decode("ascii")
 
 
-def observe(seconds, read, wait, capture=None):
+def observe(seconds, read, wait, capture=None, *, to_end=False):
     """The controller provides cancellable page operations bound to one video ID."""
     start = time.monotonic()
     state = read(True)
@@ -102,7 +108,10 @@ def observe(seconds, read, wait, capture=None):
     while watched < seconds and time.monotonic() - start < seconds + 4:
         if state.get("ended") or state.get("error"):
             break
-        wait(max(60, min(400, round((samples[0] - watched) * 1000))))
+        delay = max(60, min(400, round((samples[0] - watched) * 1000)))
+        if to_end and state.get("position", 0) >= seconds - .55:
+            delay = 50
+        wait(delay)
         current = read(bool(state.get("unavailable")))
         now = time.monotonic()
         played = played_interval(state, current, now - last)
@@ -114,7 +123,8 @@ def observe(seconds, read, wait, capture=None):
                 ranges.append((a, b))
         watched += played
         last, state = now, current
-        if watched >= samples[0] or state.get("ended"):
+        at_end = to_end and state.get("position", 0) >= seconds - .09
+        if watched >= samples[0] or state.get("ended") or at_end:
             samples.pop(0)
             if capture and state.get("rect") and watched > 0:
                 frame = QImage.fromData(capture(state["rect"]))
@@ -122,9 +132,12 @@ def observe(seconds, read, wait, capture=None):
                     frames.append(frame.scaled(320, 288, Qt.AspectRatioMode.KeepAspectRatio,
                                                Qt.TransformationMode.SmoothTransformation))
                     positions.append(round(state["position"], 2))
+        if at_end:
+            break
     result = {"watched": round(watched, 2), "ended": bool(state.get("ended")),
               "duration": state.get("duration"), "ranges": merge_ranges(ranges),
-              "stalled": watched < seconds and not state.get("ended")}
+              "stalled": watched < seconds and not state.get("ended")
+                         and not (to_end and state.get("position", 0) >= seconds - .09)}
     if state.get("error"):
         result["error"] = state["error"]
     if len(frames) >= 2 and (strip := _strip(frames)):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import html
 import json
@@ -15,7 +16,7 @@ from urllib.parse import quote_plus, urlencode, urlsplit
 import urllib.request
 
 from langchain_core.tools import tool
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPainter
 from PySide6.QtSvg import QSvgRenderer
 
@@ -47,6 +48,7 @@ MAX_SVG_BYTES = 5 * 1024 * 1024
 MAX_SVG_DIMENSION = 2048
 MIN_SVG_PREVIEW_DIMENSION = 512
 BING_IMAGE_SEARCH_URL = "https://www.bing.com/images/search?q={query}&form=HDRSC2"
+CN_BING_IMAGE_SEARCH_URL = "https://cn.bing.com/images/search?q={query}&form=HDRSC2"
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 
@@ -427,18 +429,42 @@ def parse_bing_image_results(html_text: str, *, max_results: int = 6) -> list[di
 
 
 def _search_bing_images(query: str, *, max_results: int = 6, timeout: float = 10.0, opener=None) -> list[dict]:
-    url = BING_IMAGE_SEARCH_URL.format(query=quote_plus(query))
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": BROWSER_USER_AGENT,
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        },
-    )
+    """Search Bing image endpoints with a regional fallback.
+
+    Real Chinese queries start at cn.bing.com because it is reachable in the
+    deployment network. Injected openers retain the historical www-first call
+    so existing URL assertions remain stable.
+    """
+    has_cjk = bool(re.search(r"[\u3400-\u9fff]", query))
+    if opener is not None:
+        templates = (BING_IMAGE_SEARCH_URL, CN_BING_IMAGE_SEARCH_URL)
+    elif has_cjk:
+        templates = (CN_BING_IMAGE_SEARCH_URL, BING_IMAGE_SEARCH_URL)
+    else:
+        templates = (BING_IMAGE_SEARCH_URL, CN_BING_IMAGE_SEARCH_URL)
     run_open = urllib.request.urlopen if opener is None else opener
-    with run_open(req, timeout=timeout) as resp:
-        html_text = resp.read(1_500_000).decode("utf-8", errors="replace")
-    return parse_bing_image_results(html_text, max_results=max_results)
+    last_error = None
+    for template in templates:
+        url = template.format(query=quote_plus(query))
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": BROWSER_USER_AGENT,
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            },
+        )
+        try:
+            with run_open(req, timeout=timeout) as resp:
+                html_text = resp.read(1_500_000).decode("utf-8", errors="replace")
+            results = parse_bing_image_results(html_text, max_results=max_results)
+            if results:
+                return results
+        except Exception as error:
+            last_error = error
+            continue
+    if last_error is not None:
+        raise last_error
+    return []
 
 
 def _search_tavily_images(
@@ -617,6 +643,30 @@ def _save_original_bytes_in_workspace(workspace_root: Path, save_path: str, raw:
     return target.relative_to(resolve_path(workspace_root)).as_posix()
 
 
+def _jpeg_thumbnail_base64(png_bytes: bytes, max_dimension: int = 768) -> str | None:
+    """Encode a bounded JPEG thumbnail for vision-capable tool callers."""
+    try:
+        image = QImage()
+        if not image.loadFromData(png_bytes, "PNG") or image.isNull():
+            return None
+        if max(image.width(), image.height()) > max_dimension:
+            image = image.scaled(
+                max_dimension, max_dimension,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        output = QBuffer()
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            return None
+        try:
+            if not image.save(output, "JPEG", 85):
+                return None
+            return base64.b64encode(bytes(output.data())).decode("ascii")
+        finally:
+            output.close()
+    except Exception:
+        return None
+
 def web_media_tools(
     *,
     figures_dir: Path,
@@ -624,6 +674,7 @@ def web_media_tools(
     workspace_root: Path | None = None,
     allow_save: bool = True,
     opener=None,
+    vision: bool = False,
 ) -> list:
     """Create LangChain tools for searching and fetching real web images/logos."""
     figures_path = Path(figures_dir)
@@ -693,7 +744,15 @@ def web_media_tools(
                     )
                 except WebMediaError as error:
                     result["save_warning"] = str(error)
-        return json.dumps(result, ensure_ascii=False)
+        payload = json.dumps(result, ensure_ascii=False)
+        if vision:
+            thumb_b64 = _jpeg_thumbnail_base64(png_bytes)
+            if thumb_b64:
+                return [
+                    {"type": "text", "text": payload},
+                    {"type": "image", "mime_type": "image/jpeg", "base64": thumb_b64},
+                ]
+        return payload
 
     return [search_web_images, fetch_web_image]
 

@@ -16,6 +16,7 @@ from PySide6.QtCore import QEventLoop, QObject, QProcess, QProcessEnvironment, Q
 from PySide6.QtGui import QDesktopServices, QWindow
 from PySide6.QtNetwork import QHostAddress, QTcpServer
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from shiboken6 import isValid
 
 from fireflyccw import updater
 
@@ -222,6 +223,8 @@ class VideoRuntime(QObject):
 class MediaEngine(QObject):
     """A single on-demand renderer process shared by media tabs in the Qt window."""
 
+    IDLE_SHUTDOWN_MS = 90_000
+
     def __init__(self, root, parent, runtime=None):
         super().__init__(parent)
         self.runtime = runtime or VideoRuntime(root, self)
@@ -234,12 +237,15 @@ class MediaEngine(QObject):
         self.server.newConnection.connect(self._accept)
         self.deadline = QTimer(self, singleShot=True)
         self.deadline.timeout.connect(lambda: self._fail("视频内核启动超时。"))
+        self.idle_timer = QTimer(self, singleShot=True)
+        self.idle_timer.timeout.connect(self._idle_shutdown)
 
     def set_download_folder(self, folder):
         self.download_folder = folder
         self.send("", "downloadFolder", folder)
 
     def add(self, view):
+        self.idle_timer.stop()
         if self.runtime.unavailable():
             return
         self.views[view.tab] = view
@@ -266,7 +272,10 @@ class MediaEngine(QObject):
         proc.setProcessEnvironment(env)
         proc.setStandardOutputFile(QProcess.nullDevice())
         proc.setStandardErrorFile(QProcess.nullDevice())
-        proc.finished.connect(lambda: self._fail("视频内核已退出，请刷新重试。") if proc is self.process else None)
+        proc.finished.connect(
+            lambda: self._fail("视频内核已退出，请刷新重试。")
+            if isValid(self) and proc is self.process else None
+        )
         self.deadline.start(15000)
         proc.start(str(exe), [str(Path(__file__).with_name("video.cjs").resolve()),
                              str(self.server.serverPort()), str(self.profile)])
@@ -274,11 +283,15 @@ class MediaEngine(QObject):
     def _accept(self):
         channel = self.server.nextPendingConnection()
         def disconnected():
-            if self.channel is channel:
+            if isValid(self) and self.channel is channel:
                 self.channel = None
-            channel.deleteLater()
+            if isValid(channel):
+                try:
+                    channel.deleteLater()
+                except RuntimeError:
+                    pass
         channel.disconnected.connect(disconnected)
-        channel.readyRead.connect(lambda: self._receive(channel))
+        channel.readyRead.connect(lambda: self._receive(channel) if isValid(self) and isValid(channel) else None)
 
     def _receive(self, channel):
         while channel.canReadLine():
@@ -312,9 +325,12 @@ class MediaEngine(QObject):
 
     def remove(self, tab):
         self.views.pop(tab, None)
-        if self.views:
-            self.send(tab, "close")
-        else:
+        self.send(tab, "close")
+        if not self.views:
+            self.idle_timer.start(self.IDLE_SHUTDOWN_MS)
+
+    def _idle_shutdown(self):
+        if not self.views:
             self.shutdown()
 
     def _fail(self, message):
@@ -323,15 +339,40 @@ class MediaEngine(QObject):
             view.fail(message)
 
     def shutdown(self):
-        self.deadline.stop()
-        self.server.close()
-        if self.channel:
-            self.send("", "shutdown")
-            self.channel.flush()
-            self.channel.readyRead.disconnect()
-            self.channel = None
-        proc, self.process = self.process, None
-        if proc:
+        for timer in (getattr(self, "idle_timer", None), getattr(self, "deadline", None)):
+            if timer is not None and isValid(timer):
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
+        server = getattr(self, "server", None)
+        if server is not None and isValid(server):
+            try:
+                server.close()
+            except RuntimeError:
+                pass
+        channel, self.channel = getattr(self, "channel", None), None
+        if channel is not None and isValid(channel):
+            try:
+                packet = dict(tab="", action="shutdown", value=None, id=None)
+                channel.write((json.dumps(packet) + "\n").encode())
+                channel.flush()
+            except RuntimeError:
+                pass
+            try:
+                channel.readyRead.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                channel.disconnected.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        proc, self.process = getattr(self, "process", None), None
+        if proc is not None and isValid(proc):
+            try:
+                proc.finished.disconnect()
+            except (RuntimeError, TypeError):
+                pass
             # Closing a native child HWND requires its Qt parent to dispatch messages.
             loop = QEventLoop()
             timer = QTimer(loop, singleShot=True)
@@ -340,10 +381,11 @@ class MediaEngine(QObject):
             timer.start(2500)
             if proc.state() != QProcess.ProcessState.NotRunning:
                 loop.exec()
-            if proc.state() != QProcess.ProcessState.NotRunning:
+            if isValid(proc) and proc.state() != QProcess.ProcessState.NotRunning:
                 proc.kill()
                 proc.waitForFinished(500)
-            proc.deleteLater()
+            if isValid(proc):
+                proc.deleteLater()
 
 
 class MediaView(QWidget):

@@ -1132,7 +1132,6 @@ class SettingsBridge(QObject):
                 if live_ids:
                     for mode, name in (
                         ("chat", "聊天模式"),
-                        ("writing", "写作模式"),
                         ("code", "编程模式"),
                         ("image", "生图模型"),
                         ("companion", "桌面互动"),

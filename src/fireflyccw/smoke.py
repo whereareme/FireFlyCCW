@@ -67,8 +67,6 @@ def run_check() -> None:
         print("PASS: 关闭并重开 SQLite checkpoint 后恢复会话")
 
         for mode, project, session in [
-            ("writing", "paper-a", "probe"),
-            ("writing", "paper-b", "probe"),
             ("code", "repo-a", "probe"),
             ("chat", None, "other"),
         ]:
@@ -77,14 +75,8 @@ def run_check() -> None:
                 mode, project=project, session=session, model=mode_model, data_root=root
             ) as (agent, config):
                 assert not agent.get_state(config).values.get("messages")
-                scope = project if mode in {"writing", "code"} else session
+                scope = project if mode == "code" else session
                 assert not (root / mode / scope / "files" / "probe.txt").exists()
-                if mode == "writing":
-                    assert not (root / mode / scope / "files" / "skills" / "firefly").exists()
-                if project == "paper-a":
-                    agent.invoke({"messages": [{"role": "user", "content": "writing probe"}]}, config)
-                    assert {"get_weather", "web_search"}.isdisjoint(mode_model.bound_tools)
-                    assert (root / mode / scope / "files" / "probe.txt").exists()
                 if mode == "code":
                     agent.invoke({"messages": [{"role": "user", "content": "code probe"}]}, config)
                     assert {"write_file", "repo_overview", "code_search", "git_status",
@@ -102,9 +94,4 @@ def run_check() -> None:
         ) as (agent, config):
             agent.invoke({"messages": [{"role": "user", "content": "plan probe"}]}, config)
             assert "run_command" not in plan_model.bound_tools
-        with open_agent(
-            "writing", project="paper-a", session="another", model=OfflineModel(), data_root=root
-        ) as (agent, config):
-            assert not agent.get_state(config).values.get("messages")
-            assert (root / "writing" / "paper-a" / "files" / "probe.txt").exists()
-        print("PASS: 编程工具和外置技能已注册；聊天、写作、编程的项目、会话及文件隔离")
+        print("PASS: 编程工具和外置技能已注册；聊天和编程的项目、会话及文件隔离")

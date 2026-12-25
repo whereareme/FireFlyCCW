@@ -1706,6 +1706,12 @@ class FireflyBrowserWindow(QMainWindow):
         for rec in list(self._tabs.values()):
             self._dispose_tab(rec)
         self._tabs.clear()
+        media_engine = getattr(self, "media_engine", None)
+        if media_engine is not None:
+            try:
+                media_engine.shutdown()
+            except Exception:
+                logger.debug("Failed to shut down media engine", exc_info=True)
         self._extra_profiles.clear()
         self._profile_roots.clear()
         self._progress.clear()

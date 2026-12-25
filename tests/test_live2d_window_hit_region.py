@@ -313,3 +313,38 @@ def test_overlay_click_through_is_independent_from_pet_click_through(window, nat
     window.speech_bubble.set_click_through.assert_called_once_with(True)
     window.live_watch_bar.set_click_through.assert_called_once_with(True)
     assert native.call_args_list == [call(window, True), call(window, False)]
+
+
+def test_hidden_cursor_in_fps_game_forces_click_through_and_blocks_context_menu(window, native):
+    with patch("fireflyccw.desktop._is_system_cursor_hidden_win32", return_value=True):
+        assert window._sync_hit_click_through(PET)
+        assert window._pet_click_through
+        right_click = SimpleNamespace(
+            button=lambda: Qt.MouseButton.RightButton,
+            position=lambda: QPointF(PET - FRAME.topLeft()),
+            globalPosition=lambda: QPointF(PET),
+            ignore=Mock(),
+        )
+        Live2DWindow.mousePressEvent(window, right_click)
+        right_click.ignore.assert_called_once()
+        window.show_menu.assert_not_called()
+
+        wheel = SimpleNamespace(
+            position=lambda: QPointF(PET - FRAME.topLeft()),
+            angleDelta=lambda: QPoint(0, 120),
+            ignore=Mock(),
+        )
+        Live2DWindow.wheelEvent(window, wheel)
+        wheel.ignore.assert_called_once()
+        window.scale.assert_not_called()
+
+        # Defense in depth: show_menu itself refuses to open while cursor is hidden.
+        window.desktop_menu = None
+        Live2DWindow.show_menu(window, PET)
+        assert window.desktop_menu is None
+
+    # Once the player shows the cursor again (Esc/Tab/menu), the pet becomes interactive.
+    with patch("fireflyccw.desktop._is_system_cursor_hidden_win32", return_value=False):
+        assert not window._sync_hit_click_through(PET)
+        assert not window._pet_click_through
+    assert native.call_args_list == [call(window, True), call(window, False)]

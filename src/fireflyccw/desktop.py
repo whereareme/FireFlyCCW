@@ -33,6 +33,40 @@ _SWP_SHOWWINDOW = 0x0040
 _WM_HOTKEY = 0x0312
 _MOD_NOREPEAT = 0x4000
 _OVERLAY_HOTKEY_ID = 0x4646
+_CURSOR_SHOWING = 0x00000001
+
+if sys.platform == "win32" and ctypes is not None:
+    class _CURSORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.wintypes.DWORD),
+            ("flags", ctypes.wintypes.DWORD),
+            ("hCursor", ctypes.wintypes.HANDLE),
+            ("ptScreenPos", ctypes.wintypes.POINT),
+        ]
+else:
+    _CURSORINFO = None
+
+
+def _is_system_cursor_hidden_win32() -> bool:
+    """Return True on Windows when the OS cursor is hidden or point-locked (e.g., FPS mouselook)."""
+    if sys.platform != "win32" or ctypes is None or _CURSORINFO is None:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        info = _CURSORINFO()
+        info.cbSize = ctypes.sizeof(_CURSORINFO)
+        if user32.GetCursorInfo(ctypes.byref(info)):
+            if (int(info.flags) & _CURSOR_SHOWING) == 0 or not info.hCursor:
+                return True
+        clip = ctypes.wintypes.RECT()
+        if user32.GetClipCursor(ctypes.byref(clip)):
+            clip_w = int(clip.right) - int(clip.left)
+            clip_h = int(clip.bottom) - int(clip.top)
+            if 0 < clip_w <= 4 and 0 < clip_h <= 4:
+                return True
+        return False
+    except Exception:
+        return False
 
 
 def _configure_win32_fn(fn, argtypes, restype) -> None:
@@ -154,6 +188,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     QSettings,
+    QSize,
     QThreadPool,
     Qt,
     QTimer,
@@ -172,8 +207,10 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QTransform,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
@@ -183,9 +220,11 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QLineEdit,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QMenu,
     QWidget,
@@ -214,6 +253,8 @@ from fireflyccw.preferences import (
     read_saved_rendering_mode,
 )
 from fireflyccw.runtime import DATA_ROOT, PROJECT_ROOT, make_screen_companion_model
+from fireflyccw.chibi_events import voice_pose
+from fireflyccw.chibi_life import ChibiLife, DOCKS, OUTFITS, STRIDES, TRAVEL
 from fireflyccw.screen_companion import ScreenCompanionController, get_foreground_context, needs_low_load
 from fireflyccw.usage import TokenUsageStore
 
@@ -280,11 +321,34 @@ ACTION_ITEMS = [
     ("一起看", "watch"),
     ("很可爱", "cute"),
 ]
+CHIBI_PAGES = {
+    "作息": [("动作间隔", "period"), ("移动范围", "limit"), ("自动漫步", "roam"), ("自动换装", "auto_change")],
+    "交流": [("收包裹", "download"), ("画画", "draw"), ("倾听", "hear"), ("说话", "talk")],
+    "心情": [("期待", "expect"), ("得意", "proud"), ("疑惑", "confused"), ("紧张", "nervous"), ("失落", "down"), ("感动", "touched"), ("喜欢", "love"), ("认真", "serious"), ("害羞", "shy"), ("惊讶", "surprise"), ("受惊", "startled")],
+    "工具": [("敲键盘", "code"), ("手柄", "game"), ("放大镜", "search"), ("扳手", "fix")],
+    "日常": [("看手机", "phone"), ("蛋糕卷", "cake"), ("翻书", "book"), ("写字", "write")],
+    "休息": [("抱枕", "pillow"), ("入睡", "sleep"), ("醒来", "wakeUp")],
+    "停靠": [("趴窗口", "perch"), ("探头", "peek"), ("倚靠", "lean"), ("坐任务栏", "taskbar"), ("安静", "quiet"), ("移动", "movement")],
+    "移动": [("左走", "walkLeft"), ("右走", "walkRight"), ("向上走", "walkUp"), ("向下走", "walkDown"),
+             ("左跑", "runLeft"), ("右跑", "runRight"), ("向上跑", "runUp"), ("向下跑", "runDown"),
+             ("斜向走", "walkDiagonal"), ("弧线走", "walkArc"), ("波浪跑", "runWave"), ("绕圈跑", "runLoop"),
+             ("追鼠标", "follow"), ("追萤火", "chase")],
+    "互动": [("摸头", "pet"), ("戳脸", "poke"), ("挥手", "wave"), ("撒娇", "cling")],
+    "生活": [("坐下晃腿", "sit"), ("伸懒腰", "stretch"), ("打哈欠", "yawn"), ("整理头发", "hair"), ("放空", "daydream"), ("打瞌睡", "doze")],
+}
+CHIBI_LABELS = {key: label for items in CHIBI_PAGES.values() for label, key in items}
+CHIBI_ROUTINE_TIPS = {
+    "period": "空闲时按此间隔随机选一个动作。互动或任务会推迟下一次动作。",
+    "limit": "限制单次移动的横向和纵向距离，按屏幕可用区域计算。",
+    "roam": "07:00 到 23:00，空闲时随机选择漫步或原地动作。需要开启移动。",
+    "auto_change": "空闲时，23:00 起换上猫耳睡衣，07:00 起换回手选服装。",
+}
+FORM_LABELS = {"live2d": "Live2D", "chibi": "Q版"}
 SKIN_LABELS = {
     "classic": "筑梦萤火", "winter": "冬日晴雪", "pajamas": "居家睡衣",
     "holiday": "双旦星愿", "spring": "锦绣新春", "maid": "茶会女仆", "jk": "春日手信",
 }
-PERSISTENT_MOODS = frozenset({"idle", "thinking", "sunglasses"})
+PERSISTENT_MOODS = frozenset({"idle", "thinking", "sunglasses", "sit", "sleep", "lift", *STRIDES, *DOCKS})
 ACTION_RESET_MS = {
     "ignite": 3200,
     "smile": 11000,
@@ -292,6 +356,9 @@ ACTION_RESET_MS = {
     "cute": 11000,
 }
 DEFAULT_MOOD_RESET_MS = 7200
+# The Q版 player returns to idle on its own. Allow for a queued transition
+# and the longest clip before the native menu's fallback timer fires.
+CHIBI_MOOD_RESET_MS = 9500
 
 MENU_THEMES = {
     "dark": {
@@ -485,8 +552,6 @@ class _DesktopMenuCanvas(QWidget):
         card, surface = _FIREFLY_MENU_TONES[self.firefly_theme]["dark" if dark else "light"]
         top = QColor(card)
         bottom = QColor(surface)
-        top.setAlpha(242 if dark else 248)
-        bottom.setAlpha(246 if dark else 250)
         gradient.setColorAt(0, top)
         gradient.setColorAt(1, bottom)
         painter.fillPath(path, gradient)
@@ -657,14 +722,17 @@ class FireflyLiveWatchBar(_ThemedDesktopWidget):
         self.pace_btn = self._button("", "正常")
         self.target_btn = self._button("", "全屏")
         self.ask_btn = self._button("问", "追问流萤刚才屏幕发生了什么")
+        self.hide_btn = self._button("−", "隐藏提示条，陪看继续。右键桌宠可恢复")
+        self.hide_btn.setAccessibleName("隐藏陪看提示条")
         self.stop_btn = self._button("×", "结束实时陪看")
         self.pause_btn.clicked.connect(lambda: self.pause_toggled.emit(not bool(self._state.get("paused"))))
         self.pace_btn.clicked.connect(self._cycle_pace)
         self.target_btn.clicked.connect(self._show_target_menu)
         self.ask_btn.clicked.connect(self.ask_requested)
+        self.hide_btn.clicked.connect(lambda: self.owner.set_live_watch_bar_visible(False))
         self.stop_btn.clicked.connect(self.stop_requested)
         for widget in (self.dot, self.status_label, self.buffer_label, self.lock_label, self.pause_btn,
-                       self.pace_btn, self.target_btn, self.ask_btn, self.stop_btn):
+                       self.pace_btn, self.target_btn, self.ask_btn, self.hide_btn, self.stop_btn):
             layout.addWidget(widget)
         outer.addWidget(self.card)
         self.setMinimumHeight(34)
@@ -788,7 +856,7 @@ class FireflyLiveWatchBar(_ThemedDesktopWidget):
 
     def update_state(self, state: dict):
         self._state = dict(state or {})
-        if not self._state.get("active"):
+        if not self._state.get("active") or not getattr(self.owner, "live_watch_bar_visible", True):
             self.hide()
             return
         paused = bool(self._state.get("paused") or self._state.get("privacy_paused")
@@ -862,15 +930,49 @@ class _OutfitMenu(_DesktopMenuCanvas):
 class FireflyDesktopMenu(_ThemedDesktopWidget):
     """Floating themed quick-action card for the Live2D desktop companion."""
 
-    _CARD_WIDTH = 228
+    _CARD_WIDTH = 232
     _OUTER_MARGINS = (14, 14, 14, 18)
+    _ICONS = {
+        "chat": "M8 18H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-6l-5 4z M8 9h8 M8 13h5",
+        "screen": "M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2z M12 17v4 M8 21h8",
+        "bell": "M5 10a7 7 0 0 1 14 0v3l2 4H3l2-4z M10 20q2 2 4 0",
+        "pin": "M14 3l7 7-2 1-5 4-1 4-8-8 4-1 4-5z M9 15l-6 6",
+        "pointer": "M4 4l16 6-7 3-3 7z M15 15l6 6",
+        "sound": "M3 9h4l5-4v14l-5-4H3z M16 9q3 3 0 6 M19 6q6 6 0 12",
+        "center": "M12 5a7 7 0 1 0 .01 0z M12 2v5 M12 17v5 M2 12h5 M17 12h5",
+        "watch": "M2 12Q12-4 22 12 12 28 2 12z M12 9a3 3 0 1 0 .01 0z",
+        "window": "M9 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2 M2 8h10 M14 14v-2a3 3 0 0 1 6 0v2 M12 14h10v7H12z M17 17v1",
+        "companion": "M21 12v4q0 2-2 2H5q-2 0-2-2V6q0-2 2-2h7 M12 18v3 M8 21h8 M18 2q.5 4.5 5 5-4.5.5-5 5-.5-4.5-5-5 4.5-.5 5-5z",
+        "bar": "M5 7h14q2 0 2 2v6q0 2-2 2H5q-2 0-2-2V9q0-2 2-2z M7 12h5 M17 12h.1",
+        "restart": "M3 4v6h6 M3.5 10a8.7 8.7 0 1 1 .5 6",
+        "quit": "M12 2v10 M6.4 5.7a8.7 8.7 0 1 0 11.2 0",
+    }
+
+    def _update_icons(self, theme):
+        for button, name in self.icon_buttons.items():
+            color = theme["primary_fg"] if button is self.primary_btn else theme["ink_secondary"]
+            if name == "quit":
+                color = theme["danger"]
+            svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                   f'<path d="{self._ICONS[name]}" fill="none" stroke="{color}" stroke-width="1.8" '
+                   'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+            pixmap = QPixmap(button.iconSize() * 2)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pixmap)
+            side = pixmap.height()
+            QSvgRenderer(svg.encode()).render(painter, QRectF(0, 0, side, side))
+            painter.end()
+            pixmap.setDevicePixelRatio(2)
+            button.setIcon(QIcon(pixmap))
 
     def __init__(self, owner: Live2DWindow, theme: str = "dark", accent: str = "", firefly_theme: str = ""):
         super().__init__(owner, parent=owner)
         self.theme_name = "light" if theme == "light" else "dark"
         self.accent = accent
         self.firefly_theme = self._resolve_firefly_theme(firefly_theme)
+        self._opens_up = False
         self.mood_buttons: dict[str, QPushButton] = {}
+        self.routine_buttons: dict[str, QPushButton] = {}
         self.mirror_buttons: dict[str, QPushButton] = {}
         self.skin_buttons: dict[str, QPushButton] = {}
         self._active_mood = getattr(owner, "current_mood", "idle")
@@ -919,112 +1021,156 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         card.setGraphicsEffect(shadow)
         self.shadow = shadow
         self.card = card
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 12, 12, 10)
-        layout.setSpacing(6)
+        shell = QVBoxLayout(card)
+        shell.setContentsMargins(8, 11, 8, 8)
+        shell.setSpacing(7)
+        self.scroll = QScrollArea(card)
+        self.scroll.setObjectName("menuScroll")
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(0)
+        self.scroll.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        shell.addWidget(self.scroll, 1)
+        self.content = QWidget()
+        self.scroll.setWidget(self.content)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.content.setAutoFillBackground(False)
+        layout = QVBoxLayout(self.content)
+        layout.setContentsMargins(4, 0, 4, 0)
+        layout.setSpacing(9)
+        self.icon_buttons = {}
 
         header = QHBoxLayout()
         header.setContentsMargins(1, 0, 1, 0)
         header.setSpacing(6)
         avatar = QLabel(card)
-        avatar.setFixedSize(22, 22)
-        avatar.setPixmap(_rounded_avatar_pixmap(22, t["ring"], self.firefly_theme))
+        avatar.setFixedSize(30, 30)
+        avatar.setPixmap(_rounded_avatar_pixmap(avatar.width(), t["ring"], self.firefly_theme))
         self.avatar = avatar
         header.addWidget(avatar)
         name = QLabel("流萤", card)
         name.setObjectName("menuTitle")
         header.addWidget(name)
-        badge = QLabel("CCW", card)
-        badge.setObjectName("menuBadge")
-        header.addWidget(badge)
-        header.addStretch(1)
         self.status_label = QLabel(self._mood_label(self._active_mood), card)
         self.status_label.setObjectName("menuStatus")
         header.addWidget(self.status_label)
+        header.addStretch(1)
+
+        def shortcut(label, icon, callback, *, style, height, tool=False):
+            button = QToolButton(self.content) if tool else QPushButton(self.content)
+            if tool:
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+                button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            button.setText(label)
+            button.setObjectName(style)
+            button.setFixedHeight(height)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setIconSize(QSize(18, 18) if tool else QSize(20, 16))
+            button.clicked.connect(callback)
+            self.icon_buttons[button] = icon
+            return button
+
+        header.addWidget(shortcut("任务提醒", "bell", self._open_reminders, style="menuReminder", height=30))
         layout.addLayout(header)
 
-        primary_row = QHBoxLayout()
-        primary_row.setSpacing(6)
-        self.primary_btn = QPushButton("打开对话", card)
-        self.primary_btn.setObjectName("menuPrimaryBtn")
-        self.primary_btn.setFixedHeight(32)
-        self.primary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.primary_btn.clicked.connect(self._open_conversation)
-        primary_row.addWidget(self.primary_btn, 3)
-        self.browser_btn = QPushButton("内置浏览器", card)
-        self.browser_btn.setObjectName("menuSmallBtn")
-        self.browser_btn.setFixedHeight(32)
-        self.browser_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.browser_btn.clicked.connect(self._open_browser)
-        primary_row.addWidget(self.browser_btn, 2)
-        layout.addLayout(primary_row)
+        primary = QHBoxLayout()
+        primary.setSpacing(8)
+        self.primary_btn = shortcut("打开对话", "chat", self._open_conversation, style="menuPrimaryBtn", height=40)
+        look = shortcut("看看屏幕", "screen", self._look_screen_now, style="menuLook", height=40)
+        look.setToolTip("让流萤看一眼当前屏幕并搭话")
+        primary.addWidget(self.primary_btn, 6)
+        primary.addWidget(look, 5)
+        layout.addLayout(primary)
 
-        companion_row = QHBoxLayout()
-        companion_row.setContentsMargins(0, 0, 0, 0)
-        companion_row.setSpacing(6)
-        look_btn = QPushButton("看看屏幕", card)
-        look_btn.setObjectName("menuSmallBtn")
-        look_btn.setFixedHeight(28)
-        look_btn.setToolTip("让流萤看一眼当前屏幕并搭话")
-        look_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        look_btn.clicked.connect(self._look_screen_now)
-        companion_on = getattr(self.owner, "is_screen_companion_active", lambda: False)()
-        self.companion_btn = QPushButton("屏幕陪伴", card)
-        self.companion_btn.setObjectName("menuChip")
-        self.companion_btn.setFixedHeight(28)
-        self.companion_btn.setProperty("active", companion_on)
-        self.companion_btn.setToolTip("开启或暂停自动屏幕陪伴互动")
-        self.companion_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.companion_btn.clicked.connect(self._toggle_screen_companion)
-        companion_row.addWidget(look_btn, 1)
-        companion_row.addWidget(self.companion_btn, 1)
-        layout.addLayout(companion_row)
+        quick = QHBoxLayout()
+        quick.setSpacing(5)
 
-        live_watch_row = QHBoxLayout()
-        live_watch_row.setContentsMargins(0, 0, 0, 0)
-        live_watch_row.setSpacing(6)
-        self.live_watch_btn = QPushButton("实时陪看", card)
-        self.live_watch_btn.setObjectName("menuChip")
-        self.live_watch_btn.setFixedHeight(28)
-        self.live_watch_btn.setToolTip("开启或结束多帧实时陪看（理解画面前后变化）")
-        self.live_watch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.live_watch_btn.clicked.connect(self._toggle_live_watch)
-        self.lock_window_btn = QPushButton("锁窗陪看", card)
-        self.lock_window_btn.setObjectName("menuSmallBtn")
-        self.lock_window_btn.setFixedHeight(28)
-        self.lock_window_btn.setToolTip("锁定单个游戏/视频/IDE窗口实时陪看，自动隔离其他隐私窗口")
-        self.lock_window_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.lock_window_btn.clicked.connect(lambda: self._show_window_picker(self.lock_window_btn))
-        live_watch_row.addWidget(self.live_watch_btn, 1)
-        live_watch_row.addWidget(self.lock_window_btn, 1)
-        layout.addLayout(live_watch_row)
+        def quick_button(label, icon, callback):
+            button = shortcut(label, icon, callback, style="menuQuick", height=50, tool=True)
+            quick.addWidget(button, 1)
+            return button
 
-        for title, items, columns in (("表情", MOOD_ITEMS, 4), ("动作", ACTION_ITEMS, 2)):
-            section_layout = QVBoxLayout()
-            section_layout.setContentsMargins(0, 0, 0, 0)
-            section_layout.setSpacing(4)
-            section = QLabel(title, card)
-            section.setObjectName("menuSectionLabel")
-            section_layout.addWidget(section)
-            section_layout.addWidget(self._chip_tray(card, items, columns))
-            layout.addLayout(section_layout)
+        self.top_btn = quick_button("置顶", "pin", self._toggle_on_top)
+        self.click_through_btn = quick_button("穿透", "pointer", self._toggle_click_through)
+        self.voice_btn = quick_button("语音", "sound", self._toggle_voice)
+        quick_button("归位", "center", self._reset_position)
+        self.top_btn.setProperty("active", bool(self.owner.always_on_top))
+        self.click_through_btn.setProperty("active", bool(getattr(self.owner, "overlay_click_through", False)))
+        self._update_click_through_tooltip(getattr(self.owner, "overlay_toggle_hotkey", ""))
+        self.voice_btn.setProperty("active", bool(getattr(self.owner, "is_voice_enabled", lambda: False)()))
+        self.voice_btn.setToolTip("开启或静音流萤语音播报")
+        layout.addLayout(quick)
 
-        skin_row = QHBoxLayout()
-        skin_title = QLabel("服装", card)
-        skin_title.setObjectName("menuControlLabel")
-        skin_row.addWidget(skin_title)
-        skin_row.addStretch(1)
+        watch = QFrame(self.content)
+        watch.setObjectName("menuWatch")
+        watch.setAccessibleName("屏幕陪伴")
+        watch_row = QHBoxLayout(watch)
+        watch_row.setContentsMargins(3, 3, 3, 3)
+        watch_row.setSpacing(3)
+        self._hovered_watch = None
+
+        def watch_button(label, icon, callback):
+            button = shortcut(label, icon, callback, style="menuWatchBtn", height=38, tool=True)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setIconSize(QSize(20, 20))
+            button.installEventFilter(self)
+            watch_row.addWidget(button, 1)
+            return button
+
+        self.live_watch_btn = watch_button("实时陪看", "watch", self._toggle_live_watch)
+        self.lock_window_btn = watch_button("锁窗陪看", "window", lambda: self._show_window_picker(self.lock_window_btn))
+        self.lock_window_btn.setToolTip("锁窗陪看 · 选择要陪看的窗口")
+        self.companion_btn = watch_button("屏幕陪伴", "companion", self._toggle_screen_companion)
+        self._sync_screen_companion(getattr(self.owner, "is_screen_companion_active", lambda: False)())
+        self.bar_btn = watch_button("提示条", "bar", self._toggle_watch_bar)
+        self.sync_live_watch(getattr(self.owner, "is_live_watch_active", lambda: False)())
+        layout.addWidget(watch)
+        # Swap the divider for an inline description without moving any buttons.
+        hint_slot = QFrame(self.content)
+        hint_slot.setFixedHeight(25)
+        hint_layout = QGridLayout(hint_slot)
+        hint_layout.setContentsMargins(0, 0, 0, 0)
+        hint_layout.addWidget(self._divider(hint_slot), 0, 0)
+        self.watch_hint = QLabel(hint_slot)
+        self.watch_hint.setObjectName("menuWatchHint")
+        self.watch_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.watch_hint.setFixedHeight(hint_slot.height())
+        self.watch_hint.hide()
+        hint_layout.addWidget(self.watch_hint, 0, 0)
+        layout.addWidget(hint_slot)
+
+        form_row = QHBoxLayout()
+        form_row.setSpacing(6)
+        switch = QFrame(card)
+        switch.setObjectName("menuStepper")
+        switch.setFixedHeight(36)
+        choices = QHBoxLayout(switch)
+        choices.setContentsMargins(2, 2, 2, 2)
+        choices.setSpacing(2)
+        self.form_buttons = {}
+        for key, label in FORM_LABELS.items():
+            button = QPushButton(label, switch)
+            button.setObjectName("menuThemeBtn")
+            button.setFixedHeight(28)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setAccessibleName(f"切换到{label}形态")
+            button.clicked.connect(lambda _checked=False, value=key: self.owner.set_form(value))
+            choices.addWidget(button, 1)
+            self.form_buttons[key] = button
+        form_row.addWidget(switch, 1)
         self.skin_btn = QPushButton(card)
         self.skin_btn.setObjectName("menuSkinBtn")
-        self.skin_btn.setFixedSize(116, 26)
+        self.skin_btn.setFixedHeight(36)
+        self.skin_btn.setToolTip("选择服装")
         self.skin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.skin_btn.clicked.connect(self._show_skin_menu)
         self.skin_arrow = QLabel(self.skin_btn)
         self.skin_arrow.setObjectName("menuSkinArrow")
         self.skin_arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.skin_arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        skin_row.addWidget(self.skin_btn)
-        layout.addLayout(skin_row)
+        form_row.addWidget(self.skin_btn, 1)
+        layout.addLayout(form_row)
 
         self.skin_menu = _OutfitMenu(self, theme=self.theme_name, accent=t["accent"], firefly_theme=self.firefly_theme)
         # Match the parent's non-activating tool mode when a game has focus.
@@ -1036,15 +1182,75 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         skin_rows = QVBoxLayout(self.skin_menu)
         skin_rows.setContentsMargins(8, 8, 8, 8)
         skin_rows.setSpacing(2)
-        for key, label in SKIN_LABELS.items():
-            button = QPushButton(label, self.skin_menu)
-            button.setObjectName("menuChip")
-            button.setFixedHeight(28)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _checked=False, skin=key: self._choose_skin(skin))
-            self.skin_buttons[key] = button
-            skin_rows.addWidget(button)
-        self.sync_skin()
+        self.outfit_buttons = {}
+        for labels, buttons in ((SKIN_LABELS, self.skin_buttons), (OUTFITS, self.outfit_buttons)):
+            for key, label in labels.items():
+                button = QPushButton(label, self.skin_menu)
+                button.setObjectName("menuChip")
+                button.setFixedHeight(32)
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.clicked.connect(lambda _checked=False, skin=key: self._choose_skin(skin))
+                buttons[key] = button
+                skin_rows.addWidget(button)
+
+        tabs = QFrame(self.content)
+        tabs.setObjectName("menuTabs")
+        tabs.setAccessibleName("桌宠功能")
+        navigation = QHBoxLayout(tabs)
+        navigation.setContentsMargins(2, 2, 2, 2)
+        navigation.setSpacing(2)
+        layout.addWidget(tabs)
+        self.panels = {}
+        self.tabs = {}
+        for title in ("动作", "表情", "设置"):
+            tab = QPushButton(title, tabs)
+            tab.setObjectName("menuTab")
+            tab.setCheckable(True)
+            tab.setAutoExclusive(True)
+            tab.setFixedHeight(32)
+            tab.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab.clicked.connect(lambda _checked=False, name=title: self._show_panel(name))
+            navigation.addWidget(tab, 1)
+            self.tabs[title] = tab
+            panel = QWidget(self.content)
+            rows = QVBoxLayout(panel)
+            rows.setContentsMargins(0, 2, 0, 2)
+            rows.setSpacing(6)
+            self.panels[title] = panel
+            layout.addWidget(panel)
+            panel.hide()
+        settings = self.panels["设置"].layout()
+
+        for title, items, columns in (("表情", MOOD_ITEMS, 4), ("动作", ACTION_ITEMS, 2)):
+            panel = self.panels[title]
+            section_layout = panel.layout()
+            tray = self._chip_tray(panel, items, columns)
+            if items is ACTION_ITEMS:
+                self.action_layout = section_layout
+                self.action_trays = {"动作": tray}
+                self.action_picker = QFrame(panel)
+                self.action_picker.setObjectName("menuCategories")
+                self.action_picker.setAccessibleName("Q版动作分类")
+                self.category_buttons = {}
+                groups = QGridLayout(self.action_picker)
+                groups.setContentsMargins(3, 3, 3, 3)
+                groups.setSpacing(2)
+                for i, key in enumerate(["动作", *reversed(CHIBI_PAGES)]):
+                    button = QPushButton("常用" if key == "动作" else key, self.action_picker)
+                    button.setObjectName("menuCategory")
+                    button.setCheckable(True)
+                    button.setAutoExclusive(True)
+                    button.setFixedHeight(28)
+                    button.setCursor(Qt.CursorShape.PointingHandCursor)
+                    button.clicked.connect(lambda _checked=False, page=key: self._show_actions(page))
+                    self.category_buttons[key] = button
+                    # The first category spans two cells, leaving ten equal shortcuts.
+                    cell = i + 1 if i else 0
+                    groups.addWidget(button, cell // 4, cell % 4, 1, 2 if i == 0 else 1)
+                for column in range(4):
+                    groups.setColumnStretch(column, 1)
+                section_layout.addWidget(self.action_picker)
+            section_layout.addWidget(tray)
 
         scale_row = QHBoxLayout()
         scale_row.setContentsMargins(0, 0, 0, 0)
@@ -1055,14 +1261,14 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         scale_row.addStretch(1)
         stepper = QFrame(card)
         stepper.setObjectName("menuStepper")
-        stepper.setFixedHeight(26)
-        stepper.setFixedWidth(116)
+        stepper.setFixedHeight(32)
+        stepper.setFixedWidth(142)
         stepper_layout = QHBoxLayout(stepper)
         stepper_layout.setContentsMargins(2, 2, 2, 2)
         stepper_layout.setSpacing(0)
         shrink_btn = QPushButton("−", stepper)
         shrink_btn.setObjectName("menuStepperBtn")
-        shrink_btn.setFixedSize(28, 22)
+        shrink_btn.setFixedSize(32, 26)
         shrink_btn.setToolTip("缩小")
         shrink_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         shrink_btn.clicked.connect(lambda: self._scale_by(1 / 1.15))
@@ -1071,7 +1277,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.size_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         grow_btn = QPushButton("+", stepper)
         grow_btn.setObjectName("menuStepperBtn")
-        grow_btn.setFixedSize(28, 22)
+        grow_btn.setFixedSize(32, 26)
         grow_btn.setToolTip("放大")
         grow_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         grow_btn.clicked.connect(lambda: self._scale_by(1.15))
@@ -1079,7 +1285,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         stepper_layout.addWidget(self.size_label, 1)
         stepper_layout.addWidget(grow_btn)
         scale_row.addWidget(stepper)
-        layout.addLayout(scale_row)
+        settings.addLayout(scale_row)
 
         opacity_row = QHBoxLayout()
         opacity_row.setContentsMargins(0, 0, 0, 0)
@@ -1090,14 +1296,14 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         opacity_row.addStretch(1)
         opacity_stepper = QFrame(card)
         opacity_stepper.setObjectName("menuStepper")
-        opacity_stepper.setFixedHeight(26)
-        opacity_stepper.setFixedWidth(116)
+        opacity_stepper.setFixedHeight(32)
+        opacity_stepper.setFixedWidth(142)
         opacity_layout = QHBoxLayout(opacity_stepper)
         opacity_layout.setContentsMargins(2, 2, 2, 2)
         opacity_layout.setSpacing(0)
         opacity_down_btn = QPushButton("−", opacity_stepper)
         opacity_down_btn.setObjectName("menuStepperBtn")
-        opacity_down_btn.setFixedSize(28, 22)
+        opacity_down_btn.setFixedSize(32, 26)
         opacity_down_btn.setToolTip("降低气泡与陪看浮条不透明度")
         opacity_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         opacity_down_btn.clicked.connect(lambda: self._step_opacity(-10))
@@ -1107,7 +1313,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.opacity_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         opacity_up_btn = QPushButton("+", opacity_stepper)
         opacity_up_btn.setObjectName("menuStepperBtn")
-        opacity_up_btn.setFixedSize(28, 22)
+        opacity_up_btn.setFixedSize(32, 26)
         opacity_up_btn.setToolTip("提高气泡与陪看浮条不透明度")
         opacity_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         opacity_up_btn.clicked.connect(lambda: self._step_opacity(10))
@@ -1115,7 +1321,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         opacity_layout.addWidget(self.opacity_label, 1)
         opacity_layout.addWidget(opacity_up_btn)
         opacity_row.addWidget(opacity_stepper)
-        layout.addLayout(opacity_row)
+        settings.addLayout(opacity_row)
 
         theme_row = QHBoxLayout()
         theme_row.setContentsMargins(0, 0, 0, 0)
@@ -1126,27 +1332,27 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         theme_row.addStretch(1)
         theme_switch = QFrame(card)
         theme_switch.setObjectName("menuStepper")
-        theme_switch.setFixedHeight(26)
-        theme_switch.setFixedWidth(116)
+        theme_switch.setFixedHeight(32)
+        theme_switch.setFixedWidth(142)
         theme_layout = QHBoxLayout(theme_switch)
         theme_layout.setContentsMargins(2, 2, 2, 2)
         theme_layout.setSpacing(2)
         self.dark_theme_btn = QPushButton("深色", theme_switch)
         self.dark_theme_btn.setObjectName("menuThemeBtn")
-        self.dark_theme_btn.setFixedHeight(20)
+        self.dark_theme_btn.setFixedHeight(26)
         self.dark_theme_btn.setProperty("active", self.theme_name == "dark")
         self.dark_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.dark_theme_btn.clicked.connect(lambda: self._set_theme("dark"))
         self.light_theme_btn = QPushButton("明亮", theme_switch)
         self.light_theme_btn.setObjectName("menuThemeBtn")
-        self.light_theme_btn.setFixedHeight(20)
+        self.light_theme_btn.setFixedHeight(26)
         self.light_theme_btn.setProperty("active", self.theme_name == "light")
         self.light_theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.light_theme_btn.clicked.connect(lambda: self._set_theme("light"))
         theme_layout.addWidget(self.dark_theme_btn, 1)
         theme_layout.addWidget(self.light_theme_btn, 1)
         theme_row.addWidget(theme_switch)
-        layout.addLayout(theme_row)
+        settings.addLayout(theme_row)
 
         mirror_row = QHBoxLayout()
         mirror_row.setContentsMargins(0, 0, 0, 0)
@@ -1157,8 +1363,8 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         mirror_row.addStretch(1)
         mirror_switch = QFrame(card)
         mirror_switch.setObjectName("menuStepper")
-        mirror_switch.setFixedHeight(26)
-        mirror_switch.setFixedWidth(136)
+        mirror_switch.setFixedHeight(32)
+        mirror_switch.setFixedWidth(142)
         mirror_layout = QHBoxLayout(mirror_switch)
         mirror_layout.setContentsMargins(2, 2, 2, 2)
         mirror_layout.setSpacing(2)
@@ -1170,7 +1376,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         ):
             btn = QPushButton(label, mirror_switch)
             btn.setObjectName("menuThemeBtn")
-            btn.setFixedHeight(20)
+            btn.setFixedHeight(26)
             btn.setProperty("active", active_mirror_mode == mode)
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1178,67 +1384,114 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             self.mirror_buttons[mode] = btn
             mirror_layout.addWidget(btn, 1)
         mirror_row.addWidget(mirror_switch)
-        layout.addLayout(mirror_row)
+        settings.addLayout(mirror_row)
 
-        quick_row = QHBoxLayout()
-        quick_row.setContentsMargins(0, 0, 0, 0)
-        quick_row.setSpacing(6)
-        self.top_btn = QPushButton("置顶", card)
-        self.top_btn.setObjectName("menuChip")
-        self.top_btn.setFixedHeight(26)
-        self.top_btn.setProperty("active", bool(self.owner.always_on_top))
-        self.top_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.top_btn.clicked.connect(self._toggle_on_top)
-        click_through_on = bool(getattr(self.owner, "overlay_click_through", False))
-        self.click_through_btn = QPushButton("穿透", card)
-        self.click_through_btn.setObjectName("menuChip")
-        self.click_through_btn.setFixedHeight(26)
-        self.click_through_btn.setProperty("active", click_through_on)
-        self.click_through_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.click_through_btn.clicked.connect(self._toggle_click_through)
-        self._update_click_through_tooltip(getattr(self.owner, "overlay_toggle_hotkey", ""))
-        voice_on = getattr(self.owner, "is_voice_enabled", lambda: False)()
-        self.voice_btn = QPushButton("语音", card)
-        self.voice_btn.setObjectName("menuChip")
-        self.voice_btn.setFixedHeight(26)
-        self.voice_btn.setProperty("active", bool(voice_on))
-        self.voice_btn.setToolTip("开启或静音流萤语音播报")
-        self.voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.voice_btn.clicked.connect(self._toggle_voice)
-        reset_btn = QPushButton("归位", card)
-        reset_btn.setObjectName("menuSmallBtn")
-        reset_btn.setFixedHeight(26)
-        reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        reset_btn.clicked.connect(self._reset_position)
-        quick_row.addWidget(self.top_btn, 1)
-        quick_row.addWidget(self.click_through_btn, 1)
-        quick_row.addWidget(self.voice_btn, 1)
-        quick_row.addWidget(reset_btn, 1)
-        layout.addLayout(quick_row)
-
-        layout.addWidget(self._divider(card))
+        # Keep both commands outside the scrolling, reversible menu content.
+        shell.addWidget(self._divider(card))
         footer = QHBoxLayout()
-        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setContentsMargins(4, 0, 4, 0)
         footer.setSpacing(6)
-        restart_btn = QPushButton("重启", card)
-        restart_btn.setObjectName("menuFooterBtn")
-        restart_btn.setFixedHeight(26)
-        restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        restart_btn.clicked.connect(self._restart)
-        quit_btn = QPushButton("退出", card)
-        quit_btn.setObjectName("menuDangerBtn")
-        quit_btn.setFixedHeight(26)
-        quit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        quit_btn.clicked.connect(self._quit)
-        footer.addWidget(restart_btn, 1)
-        footer.addWidget(quit_btn, 1)
-        layout.addLayout(footer)
+        for label, icon, callback, style in (
+            ("重启", "restart", self._restart, "menuFooterBtn"),
+            ("退出", "quit", self._quit, "menuDangerBtn"),
+        ):
+            button = shortcut(f"{label}应用", icon, callback, style=style, height=34, tool=True)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setIconSize(QSize(20, 20))
+            button.setAccessibleName(label)
+            button.setToolTip(f"{label} FireFlyCCW")
+            button.installEventFilter(self)
+            footer.addWidget(button, 1)
+        shell.addLayout(footer)
 
         outer.addWidget(card)
         self.setStyleSheet(self._stylesheet(t))
-        self.setFixedWidth(self._CARD_WIDTH + self._OUTER_MARGINS[0] + self._OUTER_MARGINS[2])
-        self.adjustSize()
+        self._update_icons(t)
+        self.sync_skin()
+        self._show_panel("表情" if self.action_picker.isHidden() else "动作")
         self._bind_theme_signals()
+
+    def _show_panel(self, title):
+        self.skin_menu.hide()
+        for name, panel in self.panels.items():
+            panel.setVisible(name == title)
+        self.tabs[title].setChecked(True)
+        self._fit_menu(self.screen())
+
+    def _fit_menu(self, screen):
+        area = screen.availableGeometry()
+        left, top, right, bottom = self._OUTER_MARGINS
+        self.content.layout().setSpacing(6 if area.height() < 620 else 9)
+        self.content.layout().activate()
+        # The scroll area has an Ignored size policy. The shell hint accounts
+        # for the non-scrolling footer, spacing and padding only.
+        shell = self.card.layout()
+        self._footer_height = shell.sizeHint().height() - shell.contentsMargins().top()
+        height = self.content.layout().sizeHint().height() + shell.sizeHint().height() + top + bottom
+        height = min(area.height(), height)
+        y = self.y() + self.height() - height if self._opens_up else self.y()
+        self.setFixedSize(min(area.width(), self._CARD_WIDTH + left + right), height)
+        if self.isVisible():
+            self.move(max(area.left(), min(self.x(), area.right() + 1 - self.width())),
+                      max(area.top(), min(y, area.bottom() + 1 - height)))
+
+    def _show_actions(self, page):
+        if page not in self.action_trays:
+            items = CHIBI_PAGES[page]
+            columns = min(3, (len(items) + 1) // 2)
+            tray = self._chip_tray(self.panels["动作"], items, columns)
+            if page == "作息":
+                for name, tip in CHIBI_ROUTINE_TIPS.items():
+                    self.mood_buttons[name].setToolTip(tip)
+                for name, label in (
+                    ("quiet", "作息已暂停，点击关闭安静模式"),
+                    ("movement", "漫步已暂停，点击开启移动"),
+                ):
+                    button = self._action_button(tray, label, name)
+                    button.setProperty("active", True)
+                    tray.layout().addWidget(button)
+                    self.routine_buttons[name] = button
+            self.action_layout.addWidget(tray)
+            self.action_trays[page] = tray
+        for key, tray in self.action_trays.items():
+            tray.setVisible(key == page)
+        self.category_buttons[page].setChecked(True)
+        if not self.action_picker.isHidden():
+            self.owner.chibi_page = page
+        self._sync_life()
+        self.sync_mood(self.owner.current_mood)
+        self.action_trays[page].layout().activate()
+        self.action_layout.activate()
+        self.panels["动作"].updateGeometry()
+        self._fit_menu(self.screen())
+
+    def _sync_life(self):
+        life = getattr(self.owner, "life", None)
+        if life is None:
+            return
+        for name, label in life.options().items():
+            if name in self.mood_buttons:
+                self.mood_buttons[name].setText(f"{CHIBI_LABELS[name]}  {label}")
+        for name, button in self.routine_buttons.items():
+            blocked = life.quiet if name == "quiet" else life.roam and not life.movement
+            button.setVisible(blocked)
+            button.setEnabled(self.owner.ready)
+        for name, label in (("quiet", "安静"), ("movement", "移动")):
+            if name in self.mood_buttons:
+                self.mood_buttons[name].setText(label + ("开" if getattr(life, name) else "关"))
+        for name in DOCKS | TRAVEL:
+            if name in self.mood_buttons:
+                self.mood_buttons[name].setEnabled(self.owner.ready and life.movement)
+
+    def _action_button(self, tray, label, mood):
+        button = QPushButton(label, tray)
+        button.setObjectName("menuChip")
+        button.setFixedHeight(32)
+        button.setEnabled(self.owner.ready)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(lambda: self._pick_mood(mood))
+        return button
 
     def _chip_tray(self, parent, items, columns):
         tray = QFrame(parent)
@@ -1251,14 +1504,8 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             row.setContentsMargins(0, 0, 0, 0)
             row.setSpacing(3)
             for label, mood in items[start:start + columns]:
-                btn = QPushButton(label, tray)
-                btn.setObjectName("menuChip")
-                btn.setFixedHeight(26)
+                btn = self._action_button(tray, label, mood)
                 btn.setProperty("active", mood == self.owner.current_mood)
-                btn.setEnabled(self.owner.ready)
-                btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.clicked.connect(lambda _checked=False, value=mood: self._pick_mood(value))
                 self.mood_buttons[mood] = btn
                 row.addWidget(btn, 1)
             tray_layout.addLayout(row)
@@ -1266,7 +1513,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
 
     @staticmethod
     def _mood_label(mood: str) -> str:
-        return {mood: label for label, mood in MOOD_ITEMS + ACTION_ITEMS}.get(mood, "")
+        return {mood: label for label, mood in MOOD_ITEMS + ACTION_ITEMS}.get(mood, CHIBI_LABELS.get(mood, ""))
 
     @staticmethod
     def _divider(parent) -> QFrame:
@@ -1281,34 +1528,76 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             #desktopMenuCanvas, #outfitMenu {{
                 font-family: "Microsoft YaHei UI", "Segoe UI Variable Text", "Segoe UI", sans-serif;
             }}
-            #menuTitle {{ color: {t["ink"]}; font-size: 13px; font-weight: 600; }}
-            #menuBadge {{ color: {t["muted"]}; background: {t["active_bg"]}; border-radius: 5px; padding: 2px 5px; font-size: 9px; font-weight: 600; }}
-            #menuStatus {{ color: {t["muted"]}; font-size: 10px; font-weight: 500; }}
-            #menuPrimaryBtn {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["primary_top"]}, stop:1 {t["primary_bottom"]}); color: {t["primary_fg"]}; border: 1px solid {t["primary_bottom"]}; border-radius: 10px; padding: 4px 8px; font-size: 12.5px; font-weight: 700; }}
+            #menuTitle {{ color: {t["ink"]}; font-size: 15px; font-weight: 600; }}
+            #menuStatus {{ color: {t["muted"]}; font-size: 11px; }}
+            #menuReminder {{ color: {t["ink_secondary"]}; background: transparent; border: none; border-radius: 7px; padding: 0 5px; font-size: 12px; }}
+            #menuLook {{ color: {t["ink"]}; background: {t["active_bg"]}; border: 1px solid {t["active_border"]}; border-radius: 10px; font-size: 13px; font-weight: 600; }}
+            #menuQuick {{ background: transparent; color: {t["ink_secondary"]}; border: 1px solid transparent; border-radius: 9px; font-size: 12px; }}
+            #menuWatch, #menuTray {{ background: {t["tray"]}; border: 1px solid {t["tray_border"]}; border-radius: 11px; }}
+            #menuPrimaryBtn {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["primary_top"]}, stop:1 {t["primary_bottom"]}); color: {t["primary_fg"]}; border: 1px solid {t["primary_bottom"]}; border-radius: 10px; padding: 4px 8px; font-size: 14px; font-weight: 600; }}
             #menuPrimaryBtn:hover {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {t["primary_hover_top"]}, stop:1 {t["primary_hover_bottom"]}); }}
-            #menuTray {{ background: {t["tray"]}; border: 1px solid {t["tray_border"]}; border-radius: 11px; }}
-            #menuSectionLabel, #menuControlLabel {{ color: {t["muted"]}; font-size: 10.5px; font-weight: 600; }}
-            #menuChip, #menuSmallBtn, #menuFooterBtn, #menuDangerBtn {{ background: {t["surface"]}; color: {t["ink_secondary"]}; border: 1px solid transparent; border-radius: 8px; padding: 3px 5px; font-size: 11.5px; font-weight: 500; }}
-            #menuChip:hover:enabled, #menuSmallBtn:hover, #menuFooterBtn:hover {{ background: {t["hover"]}; color: {t["ink"]}; }}
+            #menuScroll {{ background: transparent; border: none; }}
+            #menuScroll QScrollBar:vertical {{ background: transparent; width: 4px; }}
+            #menuScroll QScrollBar::handle:vertical {{ background: {t["active_border"]}; min-height: 32px; border-radius: 3px; }}
+            #menuScroll QScrollBar::handle:vertical:hover {{ background: {t["accent"]}; }}
+            #menuScroll QScrollBar::add-line:vertical, #menuScroll QScrollBar::sub-line:vertical {{ height: 0; }}
+            #menuScroll QScrollBar::add-page:vertical, #menuScroll QScrollBar::sub-page:vertical {{ background: transparent; }}
+            #menuTabs {{ background: {t["tray"]}; border-radius: 10px; }}
+            #menuTab {{ color: {t["ink_secondary"]}; background: transparent; border: 1px solid transparent; border-radius: 8px; font-size: 13px; }}
+            #menuTab:hover {{ color: {t["ink"]}; background: {t["hover"]}; }}
+            #menuTab:checked {{ color: {t["ink"]}; background: {t["card"]}; border-color: {t["divider"]}; font-weight: 600; }}
+            #menuCategories {{ background: transparent; }}
+            #menuCategory {{ color: {t["ink"]}; background: transparent; border: none; border-radius: 7px; padding: 0; font-size: 12px; }}
+            #menuCategory:hover {{ color: {t["ink"]}; background: {t["hover"]}; }}
+            #menuCategory:checked {{ color: {_accent_foreground(t["accent"])}; background: {t["accent"]}; font-weight: 600; }}
+            #menuControlLabel {{ color: {t["ink_secondary"]}; font-size: 12px; font-weight: 600; }}
+            #menuChip {{ background: {t["surface"]}; color: {t["ink"]}; border: 1px solid transparent; border-radius: 8px; padding: 3px 5px; font-size: 13px; font-weight: 500; }}
+            #menuTray #menuChip {{ font-size: 12px; padding: 2px 3px; }}
+            #menuWatchBtn {{ background: transparent; border: 1px solid transparent; border-radius: 8px; padding: 0; }}
+            #menuWatchHint {{ background: {t["surface"]}; color: {t["ink"]}; border-radius: 7px; font-size: 12px; }}
+            #menuChip:hover:enabled, #menuWatchBtn:hover, #menuReminder:hover, #menuQuick:hover {{ background: {t["active_bg"]}; color: {t["ink"]}; }}
+            #menuLook:hover, #menuQuick:hover, #menuWatchBtn:hover {{ border-color: {t["active_border"]}; }}
+            #menuLook:hover {{ background: {t["primary_hover"]}; }}
             #menuChip:disabled {{ color: {t["muted"]}; }}
-            #menuChip[active="true"] {{ background: {t["active_bg"]}; border-color: {t["active_border"]}; color: {t["accent"]}; font-weight: 600; }}
+            #menuQuick[active="true"], #menuWatchBtn[active="true"], #menuChip[active="true"] {{ background: {t["active_bg"]}; border-color: {t["active_border"]}; color: {t["accent"]}; font-weight: 600; }}
             #menuStepper, #menuSkinBtn {{ background: {t["surface"]}; border: 1px solid {t["divider"]}; border-radius: 8px; }}
-            #menuSkinBtn {{ color: {t["ink_secondary"]}; font-size: 11.5px; font-weight: 500; }}
+            #menuSkinBtn {{ color: {t["ink_secondary"]}; font-size: 13px; font-weight: 500; }}
             #menuSkinBtn:hover, #menuSkinBtn:pressed {{ background: {t["hover"]}; border-color: {t["active_border"]}; }}
             #menuSkinArrow {{ color: {t["accent"]}; font-size: 17px; font-weight: 600; background: transparent; }}
             #outfitMenu > #menuChip:focus {{ border-color: {t["active_border"]}; }}
             #menuStepperBtn {{ background: transparent; color: {t["ink_secondary"]}; border: none; border-radius: 6px; font-size: 14px; font-weight: 600; }}
             #menuStepperBtn:hover {{ background: {t["hover"]}; color: {t["ink"]}; }}
-            #menuThemeBtn {{ background: transparent; color: {t["ink_secondary"]}; border: 1px solid transparent; border-radius: 6px; padding: 0 4px; font-size: 11px; font-weight: 500; }}
+            #menuThemeBtn {{ background: transparent; color: {t["ink_secondary"]}; border: 1px solid transparent; border-radius: 6px; padding: 0 2px; font-size: 12px; font-weight: 500; }}
             #menuThemeBtn:hover {{ background: {t["hover"]}; color: {t["ink"]}; }}
             #menuThemeBtn[active="true"] {{ background: {t["active_bg"]}; border-color: {t["active_border"]}; color: {t["accent"]}; font-weight: 600; }}
-            #menuSizeLabel {{ color: {t["ink_secondary"]}; font-size: 11px; font-weight: 500; }}
+            #menuSizeLabel {{ color: {t["ink_secondary"]}; font-size: 12px; font-weight: 500; }}
             #menuDivider {{ background: {t["divider"]}; border: none; }}
-            #menuFooterBtn, #menuDangerBtn {{ background: transparent; border: none; color: {t["muted"]}; }}
-            #menuFooterBtn:hover {{ background: {t["surface"]}; color: {t["ink"]}; }}
+            #menuFooterBtn, #menuDangerBtn {{ background: transparent; color: {t["ink"]}; font-size: 12px; border: none; border-radius: 8px; padding: 0; }}
+            #menuFooterBtn:hover, #menuDangerBtn:hover {{ padding-left: 11px; }}
+            #menuFooterBtn:hover {{ background: {t["active_bg"]}; }}
             #menuDangerBtn {{ color: {t["danger"]}; }}
-            #menuDangerBtn:hover {{ background: {t["danger_hover"]}; color: {t["danger"]}; }}
+            #menuDangerBtn:hover {{ background: {t["danger_hover"]}; }}
         """
+
+    def eventFilter(self, watched, event):
+        if watched.objectName() == "menuWatchBtn":
+            if event.type() == QEvent.Type.Enter:
+                self._hovered_watch = watched
+                self.watch_hint.setText(watched.toolTip())
+                self.watch_hint.show()
+            elif event.type() == QEvent.Type.ToolTip:
+                return True
+            elif self._hovered_watch is watched:
+                if event.type() == QEvent.Type.ToolTipChange:
+                    self.watch_hint.setText(watched.toolTip())
+                elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+                    self._hovered_watch = None
+                    self.watch_hint.hide()
+        elif event.type() == QEvent.Type.Enter:
+            watched.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        elif event.type() in (QEvent.Type.Leave, QEvent.Type.Hide):
+            watched.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        return super().eventFilter(watched, event)
 
     def _refresh_style(self, widget: QWidget):
         widget.style().unpolish(widget)
@@ -1318,13 +1607,10 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.close()
         self.owner.conversation_requested.emit()
 
-    def _open_browser(self):
-        browser = getattr(getattr(self.owner, "conversation_window", None), "browser", None)
-        if browser is None:
-            self._open_conversation()
-            return
+    def _open_reminders(self):
+        reminders = self.owner.conversation_window.reminders
         self.close()
-        browser.show_window()
+        reminders.reveal()
 
     def _poll_mood(self):
         if hasattr(self.owner, "request_mood_sync"):
@@ -1333,10 +1619,15 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         for btn in self.mood_buttons.values():
             if btn.isEnabled() != ready:
                 btn.setEnabled(ready)
+        self._sync_life()
 
     def sync_mood(self, mood: str):
         if not isinstance(mood, str) or not mood:
             return
+        # The renderer only sees the current facing, not the whole route.
+        route = getattr(getattr(self.owner, "life", None), "mode", "")
+        if mood in STRIDES and route in TRAVEL:
+            mood = route
         self._active_mood = mood
         self.status_label.setText(self._mood_label(mood))
         for key, btn in self.mood_buttons.items():
@@ -1346,6 +1637,12 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
                 self._refresh_style(btn)
 
     def _pick_mood(self, mood: str):
+        if getattr(self.owner, "form", "") == "chibi" and self.owner.life.choose(mood):
+            if self.owner.chibi_page == "作息" and mood in {"quiet", "movement", "roam"}:
+                self._show_actions("作息")
+            else:
+                self._sync_life()
+            return
         self.owner.set_mood(mood)
         self.sync_mood(mood)
 
@@ -1402,10 +1699,11 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.card.set_theme(self.theme_name, t["accent"], self.firefly_theme)
         self.skin_menu.set_theme(self.theme_name, t["accent"], self.firefly_theme)
         self.shadow.setColor(t["shadow"])
-        self.avatar.setPixmap(_rounded_avatar_pixmap(22, t["ring"], self.firefly_theme))
+        self.avatar.setPixmap(_rounded_avatar_pixmap(self.avatar.width(), t["ring"], self.firefly_theme))
         self.dark_theme_btn.setProperty("active", self.theme_name == "dark")
         self.light_theme_btn.setProperty("active", self.theme_name == "light")
         self.setStyleSheet(self._stylesheet(t))
+        self._update_icons(t)
         self._refresh_style(self.dark_theme_btn)
         self._refresh_style(self.light_theme_btn)
         for btn in self.mirror_buttons.values():
@@ -1432,15 +1730,32 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             self._refresh_style(btn)
 
     def sync_skin(self):
-        current = getattr(self.owner, "skin", "classic")
-        self.skin_btn.setText(SKIN_LABELS.get(current, SKIN_LABELS["classic"]))
-        self.skin_btn.setAccessibleName(f"服装，当前为{self.skin_btn.text()}")
-        available = getattr(self.owner, "state", {}).get("availableSkins", ["classic"])
-        for key, button in self.skin_buttons.items():
-            button.setProperty("active", key == current)
-            button.setEnabled(self.owner.ready and key in available)
-            button.setToolTip("" if key in available else f"{SKIN_LABELS[key]}资源未就绪")
+        form = getattr(self.owner, "form", "live2d")
+        state = getattr(self.owner, "state", {})
+        for key, button in self.form_buttons.items():
+            button.setProperty("active", key == form)
+            button.setEnabled(self.owner.ready and key in state.get("availableForms", ["live2d"]))
             self._refresh_style(button)
+        chibi = form == "chibi"
+        self.size_label.setText(f"{self.owner.width()}px")
+        self.action_picker.setVisible(chibi)
+        self._show_actions(getattr(self.owner, "chibi_page", "动作") if chibi else "动作")
+        current = self.owner.life.outfit if chibi else getattr(self.owner, "skin", "classic")
+        labels = OUTFITS if chibi else SKIN_LABELS
+        self.skin_btn.setText(labels[current])
+        self.skin_btn.setAccessibleName(f"{FORM_LABELS[form]}服装，当前为{labels[current]}")
+        self.current_skin_button = (self.outfit_buttons if chibi else self.skin_buttons)[current]
+        for buttons, visible in ((self.skin_buttons, not chibi), (self.outfit_buttons, chibi)):
+            for key, button in buttons.items():
+                button.setVisible(visible)
+                if visible:
+                    loaded = chibi or key in state.get("availableSkins", ["classic"])
+                    button.setProperty("active", key == current)
+                    button.setEnabled(self.owner.ready and loaded)
+                    button.setToolTip("" if loaded else f"{labels[key]}资源未就绪")
+                    self._refresh_style(button)
+        if self.isVisible():
+            self._position_skin_menu()
 
     def _position_skin_menu(self):
         menu = self.skin_menu
@@ -1456,25 +1771,27 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         )
         x = left if open_left else right
         self.skin_arrow.setText("‹" if open_left else "›")
-        self.skin_arrow.setGeometry(4 if open_left else 94, 0, 18, 25)
-        current = self.skin_buttons.get(getattr(self.owner, "skin", "classic"), self.skin_buttons["classic"])
+        self.skin_arrow.setGeometry(4 if open_left else self.skin_btn.width() - 22, 0, 18, self.skin_btn.height())
+        current = self.current_skin_button
         y = anchor.y() - current.geometry().center().y()
         menu.move(max(screen.left(), min(x, screen.right() - menu.width() + 1)),
                   max(screen.top(), min(y, screen.bottom() - menu.height() + 1)))
-        return current
 
     def _show_skin_menu(self):
         if self.skin_menu.isVisible():
             self.skin_menu.close()
             return
         self.sync_skin()
-        current = self._position_skin_menu()
         self.skin_menu.show()
-        current.setFocus()
+        self.current_skin_button.setFocus()
 
     def _choose_skin(self, skin):
         self.skin_menu.close()
-        self.owner.set_skin(skin)
+        if getattr(self.owner, "form", "live2d") == "chibi":
+            self.owner.set_chibi_outfit(skin)
+        else:
+            self.owner.set_skin(skin)
+        self.sync_skin()
 
     def _set_mirror_mode(self, mode: str):
         if hasattr(self.owner, "set_mirror_mode"):
@@ -1493,8 +1810,11 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         QTimer.singleShot(40, owner.trigger_screen_companion_now)
 
     def _toggle_screen_companion(self):
-        enabled = self.owner.toggle_screen_companion()
-        self.companion_btn.setProperty("active", enabled)
+        self._sync_screen_companion(self.owner.toggle_screen_companion())
+
+    def _sync_screen_companion(self, enabled: bool):
+        self.companion_btn.setProperty("active", bool(enabled))
+        self.companion_btn.setToolTip("屏幕陪伴 · 暂停自动互动" if enabled else "屏幕陪伴 · 开启自动互动")
         self._refresh_style(self.companion_btn)
 
     def _toggle_live_watch(self):
@@ -1505,7 +1825,17 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
 
     def sync_live_watch(self, active: bool):
         self.live_watch_btn.setProperty("active", bool(active))
+        self.live_watch_btn.setText("结束陪看" if active else "实时陪看")
+        self.live_watch_btn.setToolTip("结束陪看 · 停止实时陪看" if active else "实时陪看 · 连续观察屏幕变化")
         self._refresh_style(self.live_watch_btn)
+        visible = getattr(self.owner, "live_watch_bar_visible", True)
+        self.bar_btn.setText("隐藏提示条" if visible else "显示提示条")
+        self.bar_btn.setToolTip(f"{self.bar_btn.text()} · 不影响实时陪看")
+        self.bar_btn.setProperty("active", bool(active and visible))
+        self._refresh_style(self.bar_btn)
+
+    def _toggle_watch_bar(self):
+        self.owner.set_live_watch_bar_visible(not self.owner.live_watch_bar_visible)
 
     def _toggle_voice(self):
         toggle = getattr(self.owner, "toggle_voice_enabled", None)
@@ -1560,15 +1890,20 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         QTimer.singleShot(0, owner.close)
 
     def popup_at(self, global_pos: QPoint):
-        self.adjustSize()
         screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
         geo = screen.availableGeometry()
+        self._opens_up = global_pos.y() > geo.center().y()
+        # Expand the trays away from the pointer, keeping their tabs stationary.
+        direction = QVBoxLayout.Direction.BottomToTop if self._opens_up else QVBoxLayout.Direction.TopToBottom
+        self.content.layout().setDirection(direction)
+        self.action_layout.setDirection(direction)
+        self._fit_menu(screen)
         w, h = self.width(), self.height()
         owner_geo = self.owner.frameGeometry()
         gap = 6
         min_x, max_x = geo.left(), max(geo.left(), geo.right() - w + 1)
         min_y, max_y = geo.top(), max(geo.top(), geo.bottom() - h + 1)
-        outer_left, _, outer_right, _ = self._OUTER_MARGINS
+        outer_left, top, outer_right, bottom = self._OUTER_MARGINS
         right_x = owner_geo.right() - outer_left + gap
         left_x = owner_geo.left() - w + outer_right - gap
         if min_x <= right_x <= max_x:
@@ -1577,9 +1912,15 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
             x = left_x
         else:
             x = global_pos.x() - w // 2
-        y = max(owner_geo.top(), global_pos.y() - 24)
+        # Align the primary row with the pointer and grow away from it.
+        inset = self.avatar.height() + self.content.layout().spacing() + self.primary_btn.height() // 2
+        offset = (h - bottom - self._footer_height - inset if self._opens_up
+                  else top + self.card.layout().contentsMargins().top() + inset)
+        y = global_pos.y() - offset
         self.move(max(min_x, min(x, max_x)), max(min_y, min(y, max_y)))
         self.show()
+        scroll = self.scroll.verticalScrollBar()
+        scroll.setValue(scroll.maximum() if self._opens_up else 0)
         if self._dismiss_timer is None:
             self.activateWindow()
         self.sync_timer.start()
@@ -1645,7 +1986,7 @@ class _BubbleCanvas(QWidget):
         self.update()
 
     def set_tail(self, direction: str, anchor: float):
-        normalized = direction if direction in {"bottom", "left", "right"} else "bottom"
+        normalized = direction if direction in {"bottom", "top", "left", "right"} else "bottom"
         anchor_value = float(anchor)
         if normalized == self.tail_direction and abs(anchor_value - self.tail_anchor) < 0.5:
             return
@@ -1664,7 +2005,7 @@ class _BubbleCanvas(QWidget):
         if right <= left or bottom <= top:
             return QPainterPath()
         radius = min(radius, (right - left) / 2, (bottom - top) / 2)
-        if self.tail_direction == "bottom":
+        if self.tail_direction in {"bottom", "top"}:
             body_left, body_right, body_bottom = left, right, bottom - tail_height
             anchor = self._clamp(self.tail_anchor, body_left + radius + tail_width / 2, body_right - radius - tail_width / 2)
             path = QPainterPath()
@@ -1681,6 +2022,8 @@ class _BubbleCanvas(QWidget):
             path.lineTo(body_left, top + radius)
             path.cubicTo(body_left, top + 0.45 * radius, body_left + 0.45 * radius, top, body_left + radius, top)
             path.closeSubpath()
+            if self.tail_direction == "top":
+                return QTransform(1, 0, 0, -1, 0, height).map(path)
             return path
 
         body_left = left + tail_height if self.tail_direction == "left" else left
@@ -1745,7 +2088,8 @@ class _BubbleCanvas(QWidget):
         radius = min(16.0, (width - 4.0) / 2, (height - 4.0) / 2)
         body_left = 2.0 + (8.0 if self.tail_direction == "left" else 0.0)
         body_right = width - 2.0 - (8.0 if self.tail_direction == "right" else 0.0)
-        painter.drawLine(QPointF(body_left + radius, 2.5), QPointF(body_right - radius, 2.5))
+        if self.tail_direction != "top":
+            painter.drawLine(QPointF(body_left + radius, 2.5), QPointF(body_right - radius, 2.5))
         painter.end()
 
 
@@ -1837,7 +2181,13 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         self.body.setTextFormat(Qt.TextFormat.RichText)
         self.body.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.body.setWordWrap(True)
-        layout.addWidget(self.body)
+        self.body_scroll = QScrollArea(self.card)
+        self.body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.body_scroll.setWidget(self.body)
+        self.body_scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        self.body_scroll.viewport().setAutoFillBackground(False)
+        layout.addWidget(self.body_scroll)
 
         self.quick_replies = QWidget(self.card)
         self.quick_reply_layout = QGridLayout(self.quick_replies)
@@ -1898,8 +2248,9 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         tail = self._TAIL_HEIGHT
         left = 15 + (tail if direction == "left" else 0)
         right = 15 + (tail if direction == "right" else 0)
+        top = 12 + (tail if direction == "top" else 0)
         bottom = 12 + (tail if direction == "bottom" else 0)
-        self._card_layout.setContentsMargins(left, 12, right, bottom)
+        self._card_layout.setContentsMargins(left, top, right, bottom)
         self.card.set_tail(direction, self.card.tail_anchor)
 
     def _sync_interactive_controls(self):
@@ -2024,6 +2375,7 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
             self._fade_animation.stop()
         self._message = message
         self._topic = topic
+        self.body_scroll.verticalScrollBar().setValue(0)
         self.set_live_badge(live_watch)
         self._interactive = interactive
         self._duration_ms = max(2000, int(duration_ms))
@@ -2123,6 +2475,10 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
                 button.setToolTip(text)
                 button.clicked.connect(lambda _checked=False, value=text: self._submit_reply(value))
                 self.quick_reply_layout.addWidget(button, row, column, 1, column_span)
+                # A new child of an already visible widget is otherwise shown
+                # on the next event loop turn, after the bubble was positioned.
+                button.show()
+        self.quick_reply_layout.activate()
 
     def _begin_editing(self, *, activate: bool = True):
         if self._click_through:
@@ -2194,6 +2550,7 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
     def update_reply(self, message: str, *, mood: str = "", quick_replies: list[str] | None = None,
                      user_echo: str = ""):
         self._message = message
+        self.body_scroll.verticalScrollBar().setValue(0)
         self._waiting = False
         self._quick_replies = list(quick_replies or [])[:3]
         echo = f'<div style="color: #92a29f; font-size: 11px;">你：{html.escape(user_echo)}</div>' if user_echo else ""
@@ -2243,6 +2600,7 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         if body_height > 0:
             self.body.setMinimumHeight(body_height)
             self.body.setMaximumHeight(body_height)
+        self.body_scroll.setFixedHeight(max(1, body_height))
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)
         self._card_layout.invalidate()
@@ -2256,6 +2614,18 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
             if total_h <= 0:
                 total_h = outer_layout.sizeHint().height()
             if total_h > 0:
+                # Scroll only the text so input and quick replies stay accessible
+                # on high-DPI screens, even when the message fills the work area.
+                screen = QApplication.screenAt(self.owner.frameGeometry().center()) or QApplication.primaryScreen()
+                self._work_height = screen.availableGeometry().height()
+                limit = self._work_height - 8 + self._OUTER_MARGINS[1] + self._OUTER_MARGINS[3]
+                if total_h > limit:
+                    text_width = body_width - self.body_scroll.verticalScrollBar().sizeHint().width()
+                    self.body.setMaximumHeight(16777215)
+                    self.body.setFixedWidth(text_width)
+                    self.body.setFixedHeight(self.body.heightForWidth(text_width))
+                    self.body_scroll.setFixedHeight(max(24, body_height - (total_h - limit)))
+                    total_h = limit
                 self.setFixedSize(total_w, total_h)
                 return
         self.adjustSize()
@@ -2276,49 +2646,53 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         self._bind_theme_signals()
         owner_geo = self.owner.frameGeometry()
         screen = QApplication.screenAt(owner_geo.center()) or QApplication.primaryScreen()
-        geo = screen.availableGeometry()
-        w, h = self.width(), self.height()
+        if getattr(self, "_work_height", None) != screen.availableGeometry().height():
+            self._fit_height()
+        geo = screen.availableGeometry().adjusted(4, 4, -4, -4)
         outer_left, outer_top, outer_right, outer_bottom = self._OUTER_MARGINS
-        head_ratio = 0.54 if getattr(self.owner, "mirrored", False) else 0.46
+        chibi = getattr(self.owner, "form", None) == "chibi"
+        head_ratio = 0.5 if chibi else (0.54 if getattr(self.owner, "mirrored", False) else 0.46)
         head_x = owner_geo.left() + int(owner_geo.width() * head_ratio)
         head_y = owner_geo.top() + int(owner_geo.height() * 0.24)
-        x = owner_geo.center().x() - w // 2
-        y = owner_geo.top() - h + outer_bottom + min(24, int(owner_geo.height() * 0.09))
-        direction = "bottom"
-        if y < geo.top() + 4:
-            left_x = owner_geo.left() - w + outer_right + 8
-            if left_x >= geo.left() + 4:
-                direction = "right"
-                x = left_x
-            else:
-                direction = "left"
-                x = owner_geo.right() - outer_left - 8
-            y = head_y - int(h * 0.32)
-        prev_direction = self.card.tail_direction
-        if direction != prev_direction:
+        # Position the visible card, not its transparent shadow. Q-version
+        # outfits fill the top of the window, including ears and raised hands.
+        gap = 8 if chibi else -min(24, int(owner_geo.height() * 0.09))
+        above = owner_geo.top() - gap
+        below = owner_geo.bottom() + 1 + 8
+        left = owner_geo.left() - 8
+        right = owner_geo.right() + 1 + 8
+        width = self.width() - outer_left - outer_right
+        height = self.height() - outer_top - outer_bottom
+        if self.card.tail_direction in {"left", "right"}:
+            height += self._TAIL_HEIGHT
+        if above - height >= geo.top():
+            direction = "bottom"
+        elif left - width >= geo.left():
+            direction = "right"
+        elif right + width <= geo.right() + 1:
+            direction = "left"
+        elif below + height <= geo.bottom() + 1:
+            direction = "top"
+        else:
+            # Use the wider side when only the transparent stage margins fit.
+            direction = "right" if left - geo.left() >= geo.right() - right else "left"
+        if direction != self.card.tail_direction:
             self._set_card_margins(direction)
             if self._interactive and self._quick_replies:
                 self._render_quick_replies(self.card.maximumWidth())
             self._fit_height()
-            w, h = self.width(), self.height()
-            if direction == "bottom":
-                x = owner_geo.center().x() - w // 2
-            elif direction == "right":
-                x = owner_geo.left() - w + outer_right + 8
-            else:
-                x = owner_geo.right() - outer_left - 8
-            y = head_y - int(h * 0.32) if direction != "bottom" else (
-                owner_geo.top() - h + outer_bottom + min(24, int(owner_geo.height() * 0.09))
-            )
-        if direction == "bottom":
-            x = owner_geo.center().x() - w // 2
-        x = max(geo.left() - outer_left + 4, min(x, geo.right() - w + outer_right - 4))
-        y = max(geo.top() - outer_top + 4, min(y, geo.bottom() - h + outer_bottom - 4))
-        if direction == "bottom":
-            self.card.set_tail(direction, head_x - (x + outer_left))
+        height = self.height() - outer_top - outer_bottom
+        vertical = direction in {"bottom", "top"}
+        if vertical:
+            x = owner_geo.center().x() - width // 2
+            y = above - height if direction == "bottom" else below
         else:
-            self.card.set_tail(direction, head_y - (y + outer_top))
-        target = QPoint(x, y)
+            x = left - width if direction == "right" else right
+            y = head_y - int(height * 0.32)
+        x = max(geo.left(), min(x, geo.right() + 1 - width))
+        y = max(geo.top(), min(y, geo.bottom() + 1 - height))
+        self.card.set_tail(direction, head_x - x if vertical else head_y - y)
+        target = QPoint(x - outer_left, y - outer_top)
         if self.pos() != target:
             self.move(target)
 
@@ -2531,10 +2905,21 @@ class Live2DWindow(QWidget):
         self.companion_bubble_duration_ms = 11000
         self.restart_requested = False
         self.settings = QSettings(str(data_root / "desktop.ini"), QSettings.Format.IniFormat)
+        self.live_watch_bar_visible = self.settings.value("live_watch_bar_visible", True, type=bool)
+        self.life = ChibiLife(self)
         self._game_detector = GameCompatibility(data_root)
         self.manual_game_mode = not check and self.settings.value("manual_game_mode", False, type=bool)
         self.game_compatibility = False
         saved_skin = "classic" if check else self.settings.value("skin", "classic")
+        # Old desktop.ini stored the Q form as a Live2D skin.
+        saved_form = "live2d" if check else self.settings.value("form", "live2d")
+        if saved_skin == "chibi":
+            saved_form, saved_skin = "chibi", "classic"
+            self.settings.setValue("form", saved_form)
+            self.settings.setValue("skin", saved_skin)
+            self.settings.sync()
+        self.form = saved_form if saved_form in FORM_LABELS else "live2d"
+        self.chibi_page = "动作"
         self.skin = saved_skin if saved_skin in SKIN_LABELS else "classic"
         self.always_on_top = True if check else self.settings.value("always_on_top", True, type=bool)
         saved_fps = normalize_game_fps(self.settings.value("game_fps"))
@@ -2586,7 +2971,12 @@ class Live2DWindow(QWidget):
         self.setMouseTracking(True)
         self.setToolTip("单击互动 · 双击对话 · 左键拖动 · 滚轮缩放 · 右键菜单")
         width = 430 if check else int(self.settings.value("width", 430))
-        self.resize(max(240, min(900, width)), round(max(240, min(900, width)) * 0.7))
+        self._form_widths = {
+            "live2d": max(240, min(900, width)),
+            "chibi": max(120, min(900, width if check else int(self.settings.value("chibi/width", width)))),
+        }
+        width = self._form_widths[self.form]
+        self.resize(width, round(width * 0.7))
         screen = QApplication.primaryScreen().availableGeometry()
         default_position = QPoint(screen.right() - self.width() - 35, screen.bottom() - self.height() - 35)
         position = default_position if check else self.settings.value("position", default_position)
@@ -2613,7 +3003,7 @@ class Live2DWindow(QWidget):
         self.deadline.setSingleShot(True)
         self.deadline.timeout.connect(lambda: self.failed("Live2D 加载超过 60 秒"))
         self.deadline.start(60000)
-        self.view.load(QUrl(url))
+        self.view.load(self._renderer_url(url))
         if not check:
             self.screen_companion = ScreenCompanionController(
                 self,
@@ -2683,11 +3073,19 @@ class Live2DWindow(QWidget):
     def _sync_hit_click_through(self, global_pos: QPoint | None = None) -> bool:
         if not hasattr(self, "width") or not hasattr(self, "height"):
             return Live2DWindow._set_pet_click_through(self, False)
+        is_dragging = getattr(self, "_is_drag_in_progress", None)
+        dragging = bool(getattr(self, "press_position", None) is not None or (is_dragging and is_dragging()))
+        menu_open_fn = getattr(self, "_is_desktop_menu_open", None)
+        menu_open = menu_open_fn() if menu_open_fn else Live2DWindow._is_desktop_menu_open(self)
+        check_mode = bool(getattr(self, "check", False))
+        # In FPS/3D games where the OS cursor is hidden for mouselook, make the
+        # entire pet window click-through so right-click/ADS never triggers the pet menu.
+        if not check_mode and not dragging and not menu_open and _is_system_cursor_hidden_win32():
+            self._set_pet_click_through(True)
+            return True
         pos = global_pos if global_pos is not None else self._cursor_global_pos()
         cursor_inside = self.frameGeometry().contains(pos)
         local = self.mapFromGlobal(pos) if cursor_inside else QPoint(-1, -1)
-        is_dragging = getattr(self, "_is_drag_in_progress", None)
-        menu_open = getattr(self, "_is_desktop_menu_open", None)
         want_ct = should_window_click_through(
             mask=getattr(self, "_hit_mask", None),
             cursor_inside=cursor_inside,
@@ -2697,9 +3095,9 @@ class Live2DWindow(QWidget):
             height=float(self.height()),
             mirrored=bool(getattr(self, "mirrored", False)),
             ready=bool(getattr(self, "ready", False)),
-            dragging=bool(getattr(self, "press_position", None) is not None or (is_dragging and is_dragging())),
-            menu_open=menu_open() if menu_open else Live2DWindow._is_desktop_menu_open(self),
-            check_mode=bool(getattr(self, "check", False)),
+            dragging=dragging,
+            menu_open=menu_open,
+            check_mode=check_mode,
             enabled=True,
         )
         self._set_pet_click_through(want_ct)
@@ -2713,6 +3111,16 @@ class Live2DWindow(QWidget):
         margin = Live2DWindow._HIT_TEST_NEAR_MARGIN
         near_rect = self.frameGeometry().adjusted(-margin, -margin, margin, margin)
         low_load = getattr(self, "_low_load", False)
+        # The resting chibi leans sideways. Only resample its outline while
+        # the pointer is close enough to interact with it.
+        if getattr(self, "form", "") == "chibi" and self.current_mood == "idle":
+            near = near_rect.contains(pos)
+            if near != self._hit_mask_motion_timer.isActive():
+                if near:
+                    self._request_hit_mask(force=True)
+                    self._hit_mask_motion_timer.start()
+                else:
+                    self._hit_mask_motion_timer.stop()
         if near_rect.contains(pos):
             target = 33 if low_load else Live2DWindow._HIT_TEST_FAST_MS
         else:
@@ -2801,7 +3209,8 @@ class Live2DWindow(QWidget):
         if timer is None:
             return
         if (
-            mood in Live2DWindow._FULL_MOTION_MOODS
+            (mood in Live2DWindow._FULL_MOTION_MOODS
+             or (getattr(self, "form", "") == "chibi" and mood != "idle"))
             and getattr(self, "ready", False)
             and not getattr(self, "check", False)
             and self.isVisible()
@@ -2833,6 +3242,12 @@ class Live2DWindow(QWidget):
         self.setToolTip(message)
         if self.check:
             QApplication.instance().exit(1)
+
+    def _renderer_url(self, url):
+        target = QUrl(url)
+        if getattr(self, "form", None) == "chibi":
+            target.setFragment(f"chibi/{self.life.outfit}")
+        return target
 
     def _on_render_process_terminated(self, *_args):
         self._recover_renderer("WebEngine 渲染进程退出", pending_mood=getattr(self, "current_mood", "idle"))
@@ -2879,7 +3294,7 @@ class Live2DWindow(QWidget):
             poll.start()
         url = getattr(self, "_url", "")
         if view is not None and url and hasattr(view, "load"):
-            view.load(QUrl(url))
+            view.load(Live2DWindow._renderer_url(self, url))
         return True
 
     def _probe_renderer_health(self, mood: str) -> None:
@@ -2986,22 +3401,24 @@ class Live2DWindow(QWidget):
     def _fire_pending_tap(self):
         if self.pending_tap is None:
             return
-        x, y = self.pending_tap
+        args = self.pending_tap
         self.pending_tap = None
-        self.tap(x, y)
+        self.tap(*args)
 
-    def tap(self, x: float, y: float):
+    def tap(self, x: float, y: float, held: bool = False):
         if not self.ready:
             return
-        arguments = ", ".join(json.dumps(value, ensure_ascii=True) for value in (x, y))
+        arguments = ", ".join(json.dumps(value, ensure_ascii=True) for value in (x, y, held))
         self.view.page().runJavaScript(
             f"window.fireAgentLive2D.tap({arguments})",
             self._accept_tap,
         )
 
     def _schedule_mood_reset(self, mood: str):
-        if mood in PERSISTENT_MOODS:
+        if mood in PERSISTENT_MOODS or mood == getattr(getattr(self, "life", None), "task", ""):
             self._mood_reset_timer.stop()
+        elif getattr(self, "form", "") == "chibi":
+            self._mood_reset_timer.start(CHIBI_MOOD_RESET_MS)
         else:
             self._mood_reset_timer.start(ACTION_RESET_MS.get(mood, DEFAULT_MOOD_RESET_MS))
 
@@ -3023,6 +3440,8 @@ class Live2DWindow(QWidget):
 
     def _accept_tap(self, mood):
         if isinstance(mood, str) and mood:
+            if getattr(self, "life", None) is not None:
+                self.life.stop()
             self._mood_sync_generation = getattr(self, "_mood_sync_generation", 0) + 1
             self.current_mood = mood
             self._schedule_mood_reset(mood)
@@ -3034,6 +3453,11 @@ class Live2DWindow(QWidget):
             Live2DWindow._refresh_mood_hit_mask(self, mood)
 
     def set_mood(self, mood: str):
+        life = getattr(self, "life", None)
+        if life:
+            life.postpone()
+        if life and life.mode and mood not in STRIDES and mood not in DOCKS | {"sit"}:
+            life.stop()
         self._mood_sync_generation = getattr(self, "_mood_sync_generation", 0) + 1
         self.current_mood = mood
         self._schedule_mood_reset(mood)
@@ -3105,6 +3529,15 @@ class Live2DWindow(QWidget):
             return bool(vc.speak_companion(message, mood=mood, source_id=source_id, on_ready=on_ready))
         return False
 
+    def on_chibi_task(self, mood: str, active: bool):
+        if self.form != "chibi":
+            return
+        self.life.task = mood if active else ""
+        if self.current_mood == "lift":
+            return
+        self.set_mood(mood)
+        self.command("holdTask", self.life.task)
+
     def on_voice_state_changed(self, raw: str):
         try:
             state = json.loads(raw) if isinstance(raw, str) else {}
@@ -3112,6 +3545,16 @@ class Live2DWindow(QWidget):
             return
         if not isinstance(state, dict):
             return
+        if getattr(self, "form", "") == "chibi":
+            self.life.speaking = bool(state.get("speaking"))
+            self.command("setVoice", self.life.speaking)
+            if voice_pose(state, self.current_mood):
+                self.set_mood("talk")
+                self.command("holdTask", "talk")
+                self._mood_reset_timer.stop()
+            elif self.current_mood == "talk" and not state.get("speaking"):
+                self.set_mood(self.life.task or "idle")
+                self.command("holdTask", self.life.task)
         source_id = str(state.get("source_id") or "")
         is_companion = source_id.startswith("companion")
         is_loading_prompt = source_id == "companion:loading"
@@ -3160,12 +3603,19 @@ class Live2DWindow(QWidget):
             pending = getattr(self, "_pending_mood", None)
             self._pending_mood = None
             self._update_auto_mirror(force_sync=True, use_hysteresis=False)
-            if self.skin != "classic":
-                if self.skin in self.state.get("availableSkins", []):
-                    self.command("setSkin", self.skin)
-                else:
-                    logger.warning("%s未能加载，当前使用%s", SKIN_LABELS[self.skin], SKIN_LABELS["classic"])
-                    self.skin = "classic"
+            forms = self.state.get("availableForms", ["live2d"])
+            form = getattr(self, "form", "live2d")
+            if form not in forms:
+                self.form = form = forms[0]
+                if hasattr(self, "_form_widths") and hasattr(self, "set_width"):
+                    self.set_width(self._form_widths[form])
+            if not state.get("loadingLive2D") and self.skin not in state.get("availableSkins", ["classic"]):
+                self.skin = "classic"
+            self.command("setForm", form)
+            if form == "chibi":
+                self.life.configure()
+            elif self.skin != "classic":
+                self.command("setSkin", self.skin)
             if self.desktop_menu is not None:
                 self.desktop_menu.sync_skin()
             sync_follow = getattr(self, "_sync_global_focus_timer", None)
@@ -3192,8 +3642,14 @@ class Live2DWindow(QWidget):
                 self.set_lip_sync_level(0.65)
                 QTimer.singleShot(1800, self.finish_check)
         else:
-            self.poll.stop()
             self.deadline.stop()
+            if state.get("loadingLive2D") or state.get("loadingChibi"):
+                # The Q form is already usable. Refresh the switch once Cubism is ready.
+                self.poll.setInterval(750)
+            else:
+                self.poll.stop()
+                if self.desktop_menu is not None:
+                    self.desktop_menu.sync_skin()
 
     def finish_check(self):
         self.poll.stop()
@@ -3314,10 +3770,21 @@ class Live2DWindow(QWidget):
         hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         if not hwnd:
             return
-        reduced = needs_low_load(get_foreground_context())
+        context = get_foreground_context()
+        reduced = needs_low_load(context)
+        if getattr(self, "form", "") == "chibi":
+            playing = context.process_name.casefold() in self._game_detector.games
+            if (playing and not getattr(self, "_playing_game", False)
+                    and self.current_mood == "idle" and not self.life.quiet):
+                self.set_mood("game")
+            self._playing_game = playing
         switched = reduced != self._low_load
         if switched:
             self._set_game_load(reduced)
+        if reduced or switched:
+            sync_hit = getattr(self, "_sync_hit_click_through", None)
+            if callable(sync_hit):
+                sync_hit()
         if switched or self._display_changed or (reduced and hwnd != self._game_hwnd):
             self._game_hwnd = hwnd if reduced else 0
             self._display_changed = False
@@ -3603,6 +4070,12 @@ class Live2DWindow(QWidget):
         self.settings.sync()
 
     def _ignore_transparent_event(self, event) -> bool:
+        if not getattr(self, "check", False) and _is_system_cursor_hidden_win32():
+            event.ignore()
+            set_ct = getattr(self, "_set_pet_click_through", None)
+            if callable(set_ct):
+                set_ct(True)
+            return True
         hit_test = getattr(self, "_is_local_point_on_pet", None)
         if hit_test is None or not hasattr(event, "position"):
             return False
@@ -3620,6 +4093,8 @@ class Live2DWindow(QWidget):
         if Live2DWindow._ignore_transparent_event(self, event):
             return
         if button == Qt.MouseButton.LeftButton:
+            if getattr(getattr(self, "life", None), "mode", "") not in DOCKS | {""}:
+                self.set_mood("idle")
             self._cancel_pending_focus()
             if not getattr(self, "_system_move_active", False):
                 self._end_drag_optimization()
@@ -3629,6 +4104,7 @@ class Live2DWindow(QWidget):
             self.tap_timer.stop()
             self.pending_tap = None
             self.dragged = False
+            self._press_time = time.monotonic()
             self.press_position = event.globalPosition().toPoint()
             self.window_position = self.pos()
         else:
@@ -3649,13 +4125,23 @@ class Live2DWindow(QWidget):
             delta = current - self.press_position
             if not self.dragged and delta.x() * delta.x() + delta.y() * delta.y() >= 36:
                 self.dragged = True
-                if self._start_system_move():
-                    return
-                begin_opt = getattr(self, "_begin_drag_optimization", None)
-                if begin_opt is not None:
-                    begin_opt()
+                if getattr(self, "form", "") == "chibi":
+                    self.set_mood("lift")
+                else:
+                    if self._start_system_move():
+                        return
+                    begin_opt = getattr(self, "_begin_drag_optimization", None)
+                    if begin_opt is not None:
+                        begin_opt()
             if self.dragged:
                 target = self.window_position + delta
+                if getattr(self, "form", "") == "chibi":
+                    screen = QApplication.screenAt(current) or self.screen()
+                    area = screen.availableGeometry()
+                    half = self.width() // 2
+                    margin = min(self.height() // 3, area.width() // 2)
+                    target.setX(max(area.left()+margin-half, min(area.right()-margin-half, target.x())))
+                    target.setY(max(area.top(), min(area.bottom()+1-self.height(), target.y())))
                 schedule_move = getattr(self, "_schedule_drag_move", None)
                 if schedule_move is not None:
                     schedule_move(target)
@@ -3683,10 +4169,14 @@ class Live2DWindow(QWidget):
                 flush_move = getattr(self, "_flush_pending_drag_move", None)
                 if flush_move is not None:
                     flush_move()
+                if getattr(self, "current_mood", "") == "lift":
+                    self.set_mood(self.life.task or "idle")
+                    self.command("holdTask", self.life.task)
             if self.press_position is not None and not self.dragged:
-                self.pending_tap = (event.position().x(), event.position().y())
+                held = time.monotonic() - getattr(self, "_press_time", time.monotonic()) >= 0.48
+                self.pending_tap = (event.position().x(), event.position().y(), held)
                 interval = max(220, min(280, QApplication.doubleClickInterval()))
-                self.tap_timer.start(interval)
+                self.tap_timer.start(0 if held and getattr(self, "form", "") == "chibi" else interval)
             self.press_position = None
             self.window_position = None
             self.dragged = False
@@ -3734,6 +4224,8 @@ class Live2DWindow(QWidget):
         self._last_polled_cursor_pos = None
         self._last_polled_window_geo = None
         self._system_move_active = False
+        if getattr(self, "current_mood", "") == "lift":
+            self.set_mood("idle")
         self._clear_drag_state()
         self._end_drag_optimization()
         Live2DWindow._stop_hit_testing(self)
@@ -3745,14 +4237,33 @@ class Live2DWindow(QWidget):
         self.scale(1.08 if event.angleDelta().y() > 0 else 1 / 1.08)
 
     def scale(self, factor: float):
-        width = max(240, min(900, round(self.width() * factor)))
-        self.set_width(width)
+        self.set_width(round(self.width() * factor))
+
+    @property
+    def avatar_min_width(self):
+        return 120 if self.form == "chibi" else 240
+
+    @property
+    def _width_key(self):
+        return "chibi/width" if self.form == "chibi" else "width"
 
     def set_width(self, width: int):
+        width = max(self.avatar_min_width, min(900, width))
+        self._form_widths[self.form] = width
+        # Keep the feet in place when changing size near a screen edge.
+        anchor = self.geometry().bottomLeft() + QPoint(self.width() // 2, 0)
         self.resize(width, round(width * 0.7))
+        area = (QApplication.screenAt(anchor) or self.screen()).availableGeometry()
+        self.move(max(area.left(), min(anchor.x() - width // 2, area.right() + 1 - width)),
+                  max(area.top(), min(anchor.y() + 1 - self.height(), area.bottom() + 1 - self.height())))
         self._reposition_live_watch_bar()
+        if self.desktop_menu is not None:
+            self.desktop_menu.size_label.setText(f"{width}px")
+        prefs = getattr(self.conversation_window, "preferences", None)
+        if prefs is not None:
+            prefs.avatarSizeChanged.emit(width, self.avatar_min_width)
         if not self.check:
-            self.settings.setValue("width", width)
+            self.settings.setValue(self._width_key, width)
             self.settings.sync()
 
     def _should_mirror_for_screen(self, *, use_hysteresis: bool = True) -> bool:
@@ -3761,7 +4272,7 @@ class Live2DWindow(QWidget):
         mode = getattr(self, "mirror_mode", "auto")
         if mode == "mirrored":
             return True
-        if mode == "normal":
+        if mode == "normal" or getattr(self, "form", "") == "chibi":
             return False
         app = QApplication.instance()
         if app is None:
@@ -3794,18 +4305,49 @@ class Live2DWindow(QWidget):
                 sync_hit()
         return self.mirrored
 
+    def _appearance_changed(self):
+        self._sync_hit_mask_motion_timer(self.current_mood)
+        self._schedule_hit_mask_refresh(250, force=True)
+        if self.desktop_menu is not None:
+            self.desktop_menu.sync_skin()
+
+    def set_form(self, form: str):
+        if not self.ready or form == self.form or form not in FORM_LABELS:
+            return
+        if form not in self.state.get("availableForms", ["live2d"]):
+            return
+        self._clear_drag_state()
+        if self.form == "chibi":
+            self.life.deactivate()
+        self._form_widths[self.form] = self.width()
+        self.form = form
+        self.set_width(self._form_widths[form])
+        self.command("setForm", form)
+        self._update_auto_mirror()
+        self.set_mood("idle")
+        if form == "chibi":
+            self.life.configure()
+        else:
+            self.command("setSkin", self.skin)
+        self._appearance_changed()
+        if not self.check:
+            self.settings.setValue("form", form)
+            self.settings.sync()
+
+    def set_chibi_outfit(self, outfit: str):
+        if not self.ready or self.form != "chibi" or outfit not in OUTFITS:
+            return
+        self.life.set_outfit(outfit)
+        self._appearance_changed()
+
     def set_skin(self, skin: str):
-        if not self.ready or skin not in SKIN_LABELS:
+        if not self.ready or self.form != "live2d" or skin not in SKIN_LABELS:
             return
         if skin not in self.state.get("availableSkins", ["classic"]):
             return
         self.command("setSkin", skin)
         self.skin = skin
-        schedule = getattr(self, "_schedule_hit_mask_refresh", None)
-        if schedule is not None:
-            schedule(250, force=True)
-        if self.desktop_menu is not None:
-            self.desktop_menu.sync_skin()
+        self._appearance_changed()
         if not self.check:
             self.settings.setValue("skin", skin)
             self.settings.sync()
@@ -4107,6 +4649,17 @@ class Live2DWindow(QWidget):
         method = getattr(self.screen_companion, "set_live_watch_paused", None)
         return bool(method(bool(paused))) if callable(method) else False
 
+    def set_live_watch_bar_visible(self, visible: bool):
+        self.live_watch_bar_visible = visible
+        self.settings.setValue("live_watch_bar_visible", visible)
+        self.settings.sync()
+        if self.live_watch_bar is not None:
+            self.live_watch_bar.update_state(self.live_watch_state())
+        if self.desktop_menu is not None:
+            self.desktop_menu.sync_live_watch(self.is_live_watch_active())
+        if self.conversation_window is not None:
+            self.conversation_window.preferences.notify_live_watch_changed()
+
     def set_live_watch_pace(self, pace: str) -> str:
         method = getattr(self.screen_companion, "set_live_watch_pace", None)
         return str(method(pace)) if callable(method) else pace
@@ -4224,6 +4777,19 @@ class Live2DWindow(QWidget):
             interactive=False,
             duration_ms=3200,
         )
+
+    def show_task_reminder(self, messages: list[str]) -> bool:
+        bubble = self.speech_bubble
+        if bubble is not None and bubble.isVisible() and (bubble._editing or bubble._waiting):
+            return False
+        text = "到时间啦，记得" + messages[0]
+        if len(messages) > 1:
+            text += f"。还有 {len(messages) - 1} 项提醒，记得一起看看。"
+        self.show_speech_bubble(
+            text, topic="任务提醒", interactive=False, duration_ms=12000, live_watch=False,
+            sync_with_voice=False, voice_source_id="companion:reminder",
+        )
+        return True
 
     def show_speech_bubble(self, message: str, *, mood: str = "", topic: str = "",
                            interactive: bool = True, duration_ms: int = 10000,
@@ -4485,7 +5051,8 @@ class Live2DWindow(QWidget):
         if not isinstance(mood, str) or not mood:
             return
         self.current_mood = mood
-        if mood in PERSISTENT_MOODS:
+        life = getattr(self, "life", None)
+        if mood in PERSISTENT_MOODS or (life and (mood == life.task or mood == "talk" and life.speaking)):
             self._mood_reset_timer.stop()
         elif not self._mood_reset_timer.isActive():
             self._schedule_mood_reset(mood)
@@ -4497,6 +5064,11 @@ class Live2DWindow(QWidget):
                 pass
 
     def show_menu(self, position: QPoint):
+        if not getattr(self, "check", False) and _is_system_cursor_hidden_win32():
+            set_ct = getattr(self, "_set_pet_click_through", None)
+            if callable(set_ct):
+                set_ct(True)
+            return
         if self.desktop_menu is not None:
             try:
                 self.desktop_menu.close()
@@ -4594,7 +5166,7 @@ class Live2DWindow(QWidget):
             if getattr(self, "_global_focus_timer", None) is not None:
                 self._global_focus_timer.stop()
             self._persist_position()
-            self.settings.setValue("width", self.width())
+            self.settings.setValue(self._width_key, self.width())
             self.settings.setValue("mirror_mode", self.mirror_mode)
             self.settings.setValue("mouse_follow_range", getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE))
             self.settings.sync()
@@ -4788,11 +5360,110 @@ def _listen_for_activation(window, conv):
     return listener
 
 
+def _wait_for_restart_parent(data_root: Path, timeout_s: float = 15.0) -> bool:
+    """Wait until the previous FireFlyCCW process has exited during an in-app restart."""
+    marker = data_root / "restart-wait.pid"
+    try:
+        raw = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not raw:
+        return False
+    try:
+        pid = int(raw)
+    except ValueError:
+        return False
+    current_pid = int(QCoreApplication.applicationPid()) if hasattr(QCoreApplication, "applicationPid") else 0
+    if pid <= 0 or (current_pid and pid == current_pid):
+        return True
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if handle:
+                try:
+                    kernel32.WaitForSingleObject(handle, int(max(0.5, timeout_s) * 1000))
+                finally:
+                    kernel32.CloseHandle(handle)
+        except OSError:
+            time.sleep(0.5)
+    else:
+        kill = getattr(os, "kill", None)
+        deadline = time.monotonic() + max(0.5, timeout_s)
+        while callable(kill) and time.monotonic() < deadline:
+            try:
+                kill(pid, 0)
+            except OSError:
+                break
+            time.sleep(0.1)
+    return True
+
+
+def _spawn_restart_process(restart_command: list[str], *, cwd: Path, env: dict[str, str], data_root: Path) -> None:
+    """Spawn the replacement FireFlyCCW process detached with dedicated restart logging."""
+    getpid = getattr(os, "getpid", None)
+    pid = getpid() if callable(getpid) else int(QCoreApplication.applicationPid())
+    if pid:
+        try:
+            (data_root / "restart-wait.pid").write_text(str(pid), encoding="utf-8")
+        except OSError:
+            pass
+    log_handle = None
+    try:
+        log_dir = data_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_handle = (log_dir / "restart.log").open("a", encoding="utf-8")
+        log_handle.write(f"\n=== FireFlyCCW Restart ({time.strftime('%Y-%m-%d %H:%M:%S')}) from PID {pid} ===\n")
+        log_handle.flush()
+    except OSError:
+        log_handle = None
+    stdout_target = log_handle if log_handle is not None else subprocess.DEVNULL
+    try:
+        if sys.platform == "win32":
+            base_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+            for flags in ([base_flags | breakaway, base_flags] if breakaway else [base_flags]):
+                try:
+                    subprocess.Popen(
+                        restart_command,
+                        cwd=str(cwd),
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_target,
+                        stderr=subprocess.STDOUT,
+                        close_fds=True,
+                        creationflags=flags,
+                    )
+                    return
+                except OSError:
+                    if flags == base_flags:
+                        raise
+        else:
+            subprocess.Popen(
+                restart_command,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_target,
+                stderr=subprocess.STDOUT,
+                close_fds=True,
+                start_new_session=True,
+            )
+    finally:
+        if log_handle is not None:
+            log_handle.close()
+
+
 def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
     data_root = DATA_ROOT
     data_root.mkdir(parents=True, exist_ok=True)
+    waited_for_restart = _wait_for_restart_parent(data_root) if not check else False
     lock = QLockFile(str(data_root / ("live2d-check.lock" if check else "desktop.lock")))
-    if not lock.tryLock(0):
+    if not lock.tryLock(3000 if waited_for_restart else 0):
         if not check and _activate_desktop(lock):
             return 0
         raise ValueError("FireFlyCCW Live2D 已在运行。")
@@ -4846,7 +5517,16 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
             if window is not None:
                 window.conversation_window = conv
                 window.conversation_requested.connect(conv.reveal)
-                conv.bridge.mood.connect(window.set_mood)
+                conv.bridge.mood.connect(
+                    lambda mood: window.set_mood(mood) if window.form != "chibi" else None
+                )
+                conv.bridge.chibiMood.connect(
+                    lambda mood: window.on_chibi_task(mood, bool(conv.bridge._chibi_task))
+                )
+                conv.bridge.chibiMemory.connect(
+                    lambda mood: window.set_mood(mood) if window.form == "chibi"
+                    and window.current_mood == "idle" and not window.life.task else None
+                )
                 conv.voice_controller.lipSyncLevelChanged.connect(window.apply_voice_lip_sync)
                 conv.voice_controller.stateChanged.connect(window.on_voice_state_changed)
                 conv.preferences.screenCompanionChanged.connect(
@@ -4918,10 +5598,11 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
             environment["FIREFLY_DATA_DIR"] = str(Path(os.environ["FIREFLY_DATA_DIR"]).expanduser().resolve())
         restart_command = _restart_command()
         bundle_root = _packaged_bundle_root()
-        subprocess.Popen(
-            restart_command,
-            cwd=str(bundle_root if (restart_command[0].lower() == "cmd.exe" or restart_command[0].lower().endswith("fireflyccw.exe")) and bundle_root else PROJECT_ROOT),
-            env=environment,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        target_cwd = (
+            bundle_root
+            if (restart_command[0].lower() == "cmd.exe" or restart_command[0].lower().endswith("fireflyccw.exe"))
+            and bundle_root
+            else PROJECT_ROOT
         )
+        _spawn_restart_process(restart_command, cwd=target_cwd, env=environment, data_root=data_root)
     return result

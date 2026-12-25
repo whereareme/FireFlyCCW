@@ -4,7 +4,7 @@ const state = window.fireAgentLive2DState = {
   ready: false, error: "", frames: 0, lastMood: "idle", expressionApplied: false,
   mouth: 0, lastFocus: null, lastTapHit: null, availableMoods: [], webgl: false,
   mirrored: false, contextLost: false, paused: false,
-  skin: "classic", availableSkins: ["classic"], hitMaskVersion: 0,
+  form: "live2d", availableForms: ["live2d"], skin: "classic", availableSkins: ["classic"], hitMaskVersion: 0,
 };
 const moods = {
   idle: ["expression00.exp3", "表情组", "回正"],
@@ -25,14 +25,15 @@ const moods = {
 };
 state.availableMoods = Object.keys(moods);
 state.lastTapHit = null;
-let model, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
+let model, chibi, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
 let defaultEyeBlink = null, activeExpression = null, moodSeq = 0, renderPaused = false, mirrored = false;
 let canvasEl = null, stageEl = null, onContextLost = null, onContextRestored = null;
 let hitMaskCanvas = null, hitMaskCtx = null, cachedHitMask = null, cachedHitMaskBits = null;
 let hitMaskDirty = false, lastHitMaskSampleAt = 0, hitMaskVersion = 0;
 let hitMaskForceRefresh = false, onPostRender = null;
 const outfits = new Map();
-const PERSISTENT_MOODS = new Set(["idle", "thinking", "sunglasses"]);
+const PERSISTENT_MOODS = new Set(["idle", "thinking", "sunglasses", "sit", "sleep", "lift", "perch", "peek", "lean",
+  "walkLeft", "walkRight", "runLeft", "runRight", "walkFront", "walkBack", "runFront", "runBack"]);
 const FULL_MOTION_MOODS = new Set(["ignite", "smile", "watch", "cute"]);
 const CLOSED_EYE_MOODS = new Set(["sad", "angry", "disdain", "cry", "sweat"]);
 const LIP_SYNC_EPSILON = 0.001;
@@ -194,8 +195,11 @@ function resetCoreParametersToDefault() {
 function startIdleTimer() {
   if (disposed || document.hidden || idleTimer != null || typeof setInterval !== "function") return;
   idleTimer = setInterval(() => {
-    if (state.lastMood === "idle") {
-      const actions = ["smile", "watch", "cute"];
+    if (state.form === "chibi" && (state.managed || state.quiet)) return;
+    if (state.lastMood === "idle" && mouthTarget < 0.1) {
+      const actions = state.form === "chibi"
+        ? ["smile", "watch", "stretch", "yawn", "hair", "daydream", "doze", "wave"]
+        : ["smile", "watch", "cute"];
       window.fireAgentLive2D.setMood(actions[Math.floor(Math.random() * actions.length)]);
     }
   }, 60000);
@@ -227,15 +231,16 @@ function mapStageX(x) {
 }
 
 function fit() {
-  if (!model) return;
   const stage = document.querySelector("#stage");
+  chibi?.fit(stage.clientWidth, stage.clientHeight);
+  markHitMaskDirty();
+  if (!model) return;
   model.scale.set(1);
   const bounds = model.getLocalBounds();
   const scale = Math.min(stage.clientWidth / bounds.width, stage.clientHeight / bounds.height) * 0.96;
   model.scale.set(scale);
   model.x = (stage.clientWidth - bounds.width * scale) / 2 - bounds.x * scale;
   model.y = stage.clientHeight - bounds.height * scale - bounds.y * scale;
-  markHitMaskDirty();
 }
 
 window.fireAgentLive2D = {
@@ -262,6 +267,8 @@ window.fireAgentLive2D = {
     outfits.get(state.skin)?.enable(false);
     for (const outfit of outfits.values()) outfit.dispose();
     outfits.clear();
+    chibi?.dispose();
+    chibi = null;
     model?.destroy?.();
     app?.destroy?.();
     resetTimer = idleTimer = resizeObserver = model = app = config = null;
@@ -286,9 +293,25 @@ window.fireAgentLive2D = {
       tickerStarted: app?.ticker ? app.ticker.started !== false : true,
     };
   },
+  setOutfit(key) {
+    if (state.form !== "chibi" || !chibi?.setOutfit(key)) return false;
+    state.outfit = key;
+    markHitMaskDirty();
+    return true;
+  },
+  holdTask(name) { state.task = name; },
+  setVoice(value) { chibi?.setVoice(value); },
+  setQuiet(value) {
+    state.quiet = Boolean(value);
+    state.managed = true;
+    chibi?.setQuiet(state.quiet);
+  },
+  setFirefly(side) { chibi?.setFirefly(side); },
   setLowLoad(enabled, gameFps = 10) {
     if (!app?.ticker || disposed) return;
-    app.ticker.maxFPS = enabled ? gameFps : 30;
+    state.lowLoad = enabled;
+    state.gameFps = gameFps;
+    app.ticker.maxFPS = enabled ? gameFps : state.form === "chibi" ? (chibi?.refreshRate ?? 30) : 30;
   },
   resumeVisible() {
     if (!disposed && state.ready && !renderPaused && !state.contextLost && !document.hidden) {
@@ -313,7 +336,8 @@ window.fireAgentLive2D = {
     return renderPaused;
   },
   setMood(name) {
-    if (!model || !moods[name] || disposed) return false;
+    if ((!model && state.form !== "chibi") || disposed || (!moods[name] &&
+        !(state.form === "chibi" && window.CHIBI_ACTIONS?.includes(name)))) return false;
     markHitMaskDirty();
     clearTimeout(resetTimer);
     const seq = ++moodSeq;
@@ -329,7 +353,15 @@ window.fireAgentLive2D = {
       app.start?.();
       startIdleTimer();
     }
+    if (name !== state.task) state.task = "";
     state.lastMood = name;
+    if (state.form === "chibi") {
+      if (!chibi) return false;
+      chibi.pose(name);
+      state.expressionApplied = true;
+      if (name === "idle") this.resetFocus();
+      return true;
+    }
     const [expression, group, motion] = moods[name];
     const motionManager = model.internalModel?.motionManager;
     const exprManager = motionManager?.expressionManager;
@@ -427,8 +459,25 @@ window.fireAgentLive2D = {
     }
     return true;
   },
+  setForm(name) {
+    if (disposed || !state.ready || !state.availableForms.includes(name) || name === state.form) return false;
+    state.form = name;
+    model.visible = name === "live2d";
+    chibi.root.visible = name === "chibi";
+    chibi.reset();
+    chibi.setVoice(false);
+    state.availableMoods = Object.keys(moods);
+    if (name === "chibi") state.availableMoods = ["idle", ...window.CHIBI_ACTIONS];
+    this.setMood("idle");
+    app.ticker.maxFPS = state.lowLoad ? state.gameFps || 10 : (name === "chibi" ? chibi.refreshRate : 30);
+    markHitMaskDirty();
+    this.resetFocus();
+    this.getHitMask(true);
+    return true;
+  },
   setSkin(name) {
-    if (disposed || !state.ready || (name !== "classic" && !outfits.has(name))) return false;
+    if (name === "chibi" || state.form !== "live2d") return false;
+    if (disposed || !state.ready || !state.availableSkins.includes(name)) return false;
     if (name !== state.skin) {
       outfits.get(state.skin)?.enable(false);
       outfits.get(name)?.enable(true);
@@ -444,9 +493,16 @@ window.fireAgentLive2D = {
     applyMirror();
     return mirrored;
   },
-  tap(x, y) {
-    if (!model) return "";
+  tap(x, y, held = false) {
+    if (!model && state.form !== "chibi") return "";
     x = mapStageX(x);
+    if (state.form === "chibi") {
+      if (cachedHitMask && !hitMaskContains(x, y)) return "";
+      const head = chibi.isHead(y);
+      state.lastTapHit = head ? "头部" : "身体";
+      const mood = state.lastMood === "sleep" ? "idle" : chibi.touch(x, y, held);
+      return this.setMood(mood) ? mood : "";
+    }
     let hits = [];
     try {
       hits = model.hitTest(x, y) || [];
@@ -486,9 +542,9 @@ window.fireAgentLive2D = {
     return this.setMood(mood) ? mood : "";
   },
   focus(x, y) {
-    if (!model) return false;
+    if (!model && state.form !== "chibi") return false;
     x = mapStageX(x);
-    model.focus(x, y);
+    if (state.form !== "chibi") model.focus(x, y);
     state.lastFocus = { x, y };
     return true;
   },
@@ -560,16 +616,77 @@ async function start() {
   app.ticker.maxFPS = 30;
   // Drive model updates on app.ticker (autoUpdate: false) so PIXI.Ticker.shared cannot desync
   // or accumulate huge deltaTime spikes while paused/hidden.
-  model = await PIXI.live2d.Live2DModel.from(config.modelUrl, { autoInteract: false, autoUpdate: false });
-  await Promise.all([preloadMenuAssets(), preloadOutfits()]);
+  // The saved Q outfit can be interactive while Cubism and its costumes load.
+  const saved = window.location?.hash?.match(/^#chibi\/(\w+)$/);
+  if (saved) await preloadChibi();
   if (disposed) return;
-  model.interactive = false;
-  defaultEyeBlink = model?.internalModel?.eyeBlink ?? null;
-  app.stage.addChild(model);
+  if (chibi) {
+    state.form = "chibi";
+    state.loadingLive2D = true;
+    state.availableForms = ["chibi"];
+    state.availableMoods = ["idle", ...window.CHIBI_ACTIONS];
+    state.outfit = chibi.setOutfit(saved[1]) ? saved[1] : "default";
+    chibi.root.visible = true;
+  } else {
+    await loadLive2D();
+    if (disposed) return;
+    if (!saved) {
+      state.loadingChibi = true;
+      preloadChibi().finally(() => { state.loadingChibi = false; });
+    }
+  }
   fit();
   applyMirror();
   resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null;
   resizeObserver?.observe?.(stageEl);
+  app.ticker.add(() => {
+    const rawDelta = Number(app?.ticker?.deltaMS);
+    const dt = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(rawDelta, 100) : 16.67;
+    if (state.form === "chibi") {
+      state.mouth += (mouthTarget - state.mouth) * (1 - Math.exp(-dt/77));
+      if (state.mouth < LIP_SYNC_EPSILON) state.mouth = 0;
+      const current = chibi.update(dt, state.lastFocus, state.mouth);
+      if (!state.lowLoad && app.ticker.maxFPS !== chibi.refreshRate) app.ticker.maxFPS = chibi.refreshRate;
+      if (current === "idle" && !PERSISTENT_MOODS.has(state.lastMood)) {
+        if (state.task === state.lastMood) chibi.pose(state.task);
+        else window.fireAgentLive2D.setMood("idle");
+      }
+    } else {
+      model?.update?.(dt);
+    }
+    state.frames += 1;
+  });
+  state.webgl = Boolean(app.renderer.gl);
+  state.modelName = config.modelName;
+  state.ready = true;
+  markHitMaskDirty();
+  window.fireAgentLive2D.setMood("idle");
+  document.querySelector("#status").textContent = "";
+  startIdleTimer();
+  if (state.loadingLive2D) {
+    try {
+      await loadLive2D();
+      if (disposed) return;
+      fit();
+      state.availableForms.unshift("live2d");
+    } catch (error) {
+      console.warn("Cubism preload failed", error);
+    } finally {
+      state.loadingLive2D = false;
+    }
+  }
+}
+
+async function loadLive2D() {
+  const live = await PIXI.live2d.Live2DModel.from(config.modelUrl, { autoInteract: false, autoUpdate: false });
+  if (disposed) return live.destroy?.();
+  model = live;
+  await Promise.all([preloadMenuAssets(), preloadOutfits()]);
+  if (disposed) return;
+  model.interactive = false;
+  model.visible = state.form === "live2d";
+  defaultEyeBlink = model.internalModel?.eyeBlink ?? null;
+  app.stage.addChild(model);
   // Apply lip sync before Cubism updates its render data, without overriding expression mouth poses when silent.
   model.internalModel.on("beforeModelUpdate", () => {
     if (mouthTarget <= LIP_SYNC_EPSILON && state.mouth <= LIP_SYNC_EPSILON) {
@@ -583,19 +700,23 @@ async function start() {
     }
     model.internalModel.coreModel.setParameterValueById("ParamMouthOpenY", state.mouth);
   });
-  app.ticker.add(() => {
-    const rawDelta = Number(app?.ticker?.deltaMS);
-    const dt = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(rawDelta, 100) : 16.67;
-    model?.update?.(dt);
-    state.frames += 1;
-  });
-  state.webgl = Boolean(app.renderer.gl);
-  state.modelName = config.modelName;
-  state.ready = true;
-  markHitMaskDirty();
-  window.fireAgentLive2D.setMood("idle");
-  document.querySelector("#status").textContent = "";
-  startIdleTimer();
+}
+
+async function preloadChibi() {
+  if (!window.createChibi) return;
+  try {
+    const rig = await window.createChibi();
+    if (disposed) return rig.dispose();
+    // Live2D-first startup finishes fit() before the background rig is ready.
+    // Attach and size it before exposing the form to the desktop menu.
+    app.stage.addChild(rig.root);
+    rig.fit(stageEl.clientWidth, stageEl.clientHeight);
+    rig.setQuiet(state.quiet);
+    chibi = rig;
+    state.availableForms.push("chibi");
+  } catch (error) {
+    console.warn("Q版常服加载失败", error);
+  }
 }
 
 async function preloadOutfits() {

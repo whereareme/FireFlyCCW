@@ -71,18 +71,18 @@ def main() -> int:
                 reconfigure(encoding="utf-8", errors="replace")
             except (OSError, ValueError):
                 pass
-    parser = argparse.ArgumentParser(description="FireFlyCCW：Deep Agents 聊天 / 写作 / 编程底座")
+    parser = argparse.ArgumentParser(description="FireFlyCCW：Deep Agents 聊天 / 编程底座")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="离线验证工具执行、checkpoint 和模式隔离，不请求模型 API")
     desktop = commands.add_parser("desktop", help="启动透明 Live2D 桌面窗口，无需 API Key")
     desktop.add_argument("--check", action="store_true", help="验证真实 WebGL 渲染后退出")
     desktop.add_argument("--screenshot", type=Path, help="--check 成功时保存 PNG 截图")
     desktop.add_argument("--data-dir", type=Path, help="指定 FireFlyCCW 数据目录")
-    for mode in ("chat", "writing", "code"):
+    for mode in ("chat", "code"):
         command = commands.add_parser(mode)
         command.add_argument("--session", default="default", help="会话名，重复使用可继续该会话")
-        command.add_argument("--project", required=mode in {"writing", "code"}, help="项目名")
-        if mode in {"writing", "code"}:
+        command.add_argument("--project", required=mode == "code", help="项目名")
+        if mode == "code":
             command.add_argument("--workspace", type=Path, help="本地项目文件夹")
         command.add_argument("--message", help="发送一次消息后退出；不传则进入交互模式")
     args = parser.parse_args()
@@ -110,7 +110,7 @@ def main() -> int:
             for package in ("deepagents", "langgraph", "langchain-openai", "langgraph-checkpoint-sqlite"):
                 print(f"{package} {version(package)}")
             run_check()
-            print("离线检查通过；未调用真实模型，未验证长期记忆、桌面界面或完整写作功能。")
+            print("离线检查通过；未调用真实模型，未验证长期记忆或桌面界面。")
             return 0
         workspace = {"workspace_dir": args.workspace} if getattr(args, "workspace", None) is not None else {}
         with runtime.open_agent(args.command, session=args.session, project=args.project, **workspace) as (agent, config):

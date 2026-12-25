@@ -25,7 +25,7 @@ function applyFireflyTheme(themeId) {
   window.dispatchEvent(new CustomEvent("firefly:theme-changed", {detail: {fireflyTheme: normalized}}));
   return normalized;
 }
-const isProjectMode = mode => window.FireflyCode?.isProjectMode ? window.FireflyCode.isProjectMode(mode) : (mode === "writing" || mode === "code");
+const isProjectMode = mode => window.FireflyCode?.isProjectMode ? window.FireflyCode.isProjectMode(mode) : (mode === "code");
 const parseBridgePayload = (raw, fallback = null) => window.FireflyBridgeUtils
   ? window.FireflyBridgeUtils.parseBridgeJson(raw, fallback)
   : (() => {
@@ -1309,7 +1309,7 @@ function setArchivedSelection(mode, id, checked, shiftKey = false) {
 function bindArchivedToolbars() {
   if (archivedToolbarsBound) return;
   archivedToolbarsBound = true;
-  for (const mode of ["chat", "writing", "code"]) {
+  for (const mode of ["chat", "code"]) {
     $(`${mode}-archived-select-all`).onchange = event => {
       const selected = archivedSelected[mode];
       selected.clear();
@@ -1588,59 +1588,6 @@ function messageBlock(item, mode, enter) {
   }
   return block;
 }
-function renderReadingMode() {
-  const writing = state?.mode === "writing";
-  const novel = state?.writing_track === "novel";
-  $("reading-mode-bar").hidden = !writing;
-  for (const button of document.querySelectorAll("[data-writing-track]")) {
-    const active = button.dataset.writingTrack === (novel ? "novel" : "academic");
-    button.setAttribute("aria-checked", String(active));
-    button.classList.toggle("active", active);
-    button.tabIndex = active ? 0 : -1;
-  }
-  $("input").placeholder = state?.mode === "code" ? window.FireflyCode.copy.placeholder
-    : !writing ? "和流萤说点什么…"
-    : novel ? "说说故事想法，或贴入章节，让流萤推演情节、续写或润色…"
-    : "输入写作要求，或上传论文，让流萤读图表、核对论据或修改文稿…";
-}
-
-function bindReadingModes() {
-  const buttons = [...document.querySelectorAll("[data-writing-track]")];
-  buttons.forEach((button, index) => {
-    button.addEventListener("click", () => {
-      if (state?.mode !== "writing") return;
-      state.writing_track = button.dataset.writingTrack;
-      renderReadingMode();
-      window.FireflyReading?.context(state);
-      window.FireflyNovel?.context(state);
-      window.FireflyLibrary?.context?.(state);
-      bridge?.setWritingTrack(state.writing_track);
-    });
-    button.addEventListener("keydown", event => {
-      let next;
-      if (["ArrowRight", "ArrowDown"].includes(event.key)) next = (index + 1) % buttons.length;
-      if (["ArrowLeft", "ArrowUp"].includes(event.key)) next = (index + buttons.length - 1) % buttons.length;
-      if (event.key === "Home") next = 0;
-      if (event.key === "End") next = buttons.length - 1;
-      if (next === undefined) return;
-      event.preventDefault();
-      buttons[next].click();
-      buttons[next].focus();
-    });
-  });
-}
-
-// Sidebar shortcuts prepare an editable request for this turn only.
-window.insertWritingRequest = prompt => {
-  const input = $("input");
-  const draft = input.value || "";
-  if (!draft.trimEnd().endsWith(prompt)) {
-    input.value = draft.trim() ? draft + "\n\n" + prompt : prompt;
-    input.dispatchEvent(new Event("input", {bubbles: true}));
-  }
-  input.focus();
-};
-
 function render(raw) {
   flushPendingStreamRender();
   const next = parseBridgePayload(raw);
@@ -1665,9 +1612,6 @@ function render(raw) {
   window.workspaceUI?.context(state);
   window.reviewUI?.context(state);
   window.FireflyMemory?.context(state);
-  window.FireflyReading?.context(state);
-  window.FireflyNovel?.context(state);
-  window.FireflyLibrary?.context?.(state);
   const project = isProjectMode(state.mode), key = draftKey(state);
   const live = state.live?.conversation_id === state.active ? state.live : null;
   document.querySelector("main").classList.toggle("empty", !state.messages.length && !live && !isCurrentCompacting(state));
@@ -1676,7 +1620,7 @@ function render(raw) {
     el.setAttribute("aria-selected", String(selected));
     el.tabIndex = selected ? 0 : -1;
   });
-  renderReadingMode();
+  $("input").placeholder = state.mode === "code" ? window.FireflyCode.copy.placeholder : "和流萤说点什么…";
   $("input").value = drafts.get(key) || "";
   $("list-heading").textContent = state.mode === "code" ? window.FireflyCode.copy.heading : project ? "写作项目" : "聊天记录";
   $("new").querySelector("span").textContent = project ? "新会话" : "新对话";
@@ -1803,7 +1747,6 @@ function render(raw) {
     : `已排队 ${queued} 条，当前任务完成后依次执行`;
   if (pill.textContent !== status) pill.textContent = status;
   syncArchivedToolbar("chat");
-  syncArchivedToolbar("writing");
   window.fireflyUIState = state;
 }
 $("messages").addEventListener("animationend", event => {
@@ -1813,6 +1756,7 @@ $("messages").addEventListener("animationend", event => {
 
 const PASTE_MAX_SIZE = 50 * 1024 * 1024;
 function pasteTargetAllowed(event) {
+  if (document.body.classList.contains("pa-active")) return false;
   if (document.body.classList.contains("reviewing") ||
       $("review-workspace")?.contains(event.target) ||
       [...document.querySelectorAll("dialog")].some(dialog => dialog.open)) {
@@ -1944,7 +1888,6 @@ const emojiPicker = window.FireflyEmojiPicker?.init?.({
     return true;
   },
 });
-bindReadingModes();
 $("attach").onclick = () => bridge?.selectFiles();
 $("composer").addEventListener("submit", event => {
   event.preventDefault();
@@ -2173,6 +2116,7 @@ function applyPreferences(raw) {
   if ($("pref-code-rubric")) $("pref-code-rubric").checked = Boolean(preferencesState.code_rubric_enabled);
   if ($("pref-code-load-agents-md")) $("pref-code-load-agents-md").checked = Boolean(preferencesState.code_load_agents_md);
   if ($("pref-code-discover-skills")) $("pref-code-discover-skills").checked = preferencesState.code_discover_workspace_skills !== false;
+  $("avatar-size").min = preferencesState.avatar_min_width ?? 240;
   $("avatar-size").value = preferencesState.avatar_width;
   $("avatar-size-value").textContent = `${preferencesState.avatar_width} px`;
   const gameMode = preferencesState.live_watch_state?.game_compatibility === true;
@@ -2545,6 +2489,7 @@ function startHotUpdate() {
     }
   });
 }
+if ($("open-reminders")) $("open-reminders").onclick = () => preferencesBridge.openReminders();
 if ($("launch-at-startup")) {
   $("launch-at-startup").onchange = () => preferencesBridge.setLaunchAtStartup($("launch-at-startup").checked, preferenceResult);
 }
@@ -3178,6 +3123,11 @@ function renderLiveWatchState(state = liveWatchState()) {
   const status = $("avatar-live-watch-status");
   const toggle = $("avatar-live-watch-toggle");
   const pause = $("avatar-live-watch-pause");
+  const bar = $("avatar-live-watch-bar");
+  if (bar) {
+    bar.checked = state?.bar_visible !== false;
+    bar.disabled = preferencesState.desktop_available !== true;
+  }
   if (!dot || !status || !toggle || !pause) {
     window.FireflyAvatarSettings?.syncSummaries?.(preferencesState, state);
     return;
@@ -3287,6 +3237,9 @@ if ($("avatar-live-watch-target")) $("avatar-live-watch-target").onchange = () =
 if ($("avatar-live-watch-pause")) $("avatar-live-watch-pause").onclick = () => {
   const state = liveWatchState();
   preferencesBridge?.setLiveWatchPaused?.(!state.paused, preferenceResult);
+};
+if ($("avatar-live-watch-bar")) $("avatar-live-watch-bar").onchange = event => {
+  preferencesBridge.setLiveWatchBarVisible(event.target.checked, preferenceResult);
 };
 if ($("avatar-live-watch-pace")) $("avatar-live-watch-pace").onchange = saveScreenCompanion;
 if ($("avatar-live-watch-fullscreen")) $("avatar-live-watch-fullscreen").onchange = saveScreenCompanion;
@@ -3796,7 +3749,7 @@ function renderProviders() {
     add.disabled = settingsBusy; add.onclick = () => openApiEditor("");
     empty.append(add); list.append(empty); return;
   }
-  const usages = {chat: "聊天", writing: "写作", code: "编程", image: "生图", companion: "桌面互动"};
+  const usages = {chat: "聊天", code: "编程", image: "生图", companion: "桌面互动"};
   for (const profile of profiles) {
     const card = document.createElement("article");
     card.className = "provider-card"; card.dataset.id = profile.id;
@@ -3883,7 +3836,7 @@ function removeApiProfile(id) {
 }
 function openSettings(section = "general") {
   saveDraft();
-  for (const mode of ["chat", "writing", "code"]) refreshArchived(mode);
+  for (const mode of ["chat", "code"]) refreshArchived(mode);
   settingsBridge.snapshot(raw => {
     apiDrafts.clear();
     $("settings-form").hidden = true;
@@ -4239,7 +4192,7 @@ function bindComponents(bridge, browser) {
       badge.textContent = busy ? "处理中" : item.installed ? "已安装" : item.partial ? "不完整" : "未安装";
       const bytes = item.disk ? "占用 " + mib(item.disk) : "";
       const size = !item.installed && item.size ? "下载 " + mib(item.size) : "";
-      const description = key === "pdf" ? "用于聊天附件、文献库和审阅中的 PDF。" : "";
+      const description = key === "pdf" ? "用于聊天和编程中的 PDF 附件。" : "";
       row.querySelector("p").textContent = description + [bytes, size].filter(Boolean).join(" · ");
       const actions = row.querySelector(".update-actions");
       const mode = !state.managed ? "readonly" : item.installed ? "remove" : "install";
@@ -4314,6 +4267,7 @@ function bindVideoRuntime(browser) {
   browser.videoRuntimeChanged.connect(renderVideoRuntime);
   browser.videoRuntimeState(renderVideoRuntime);
 }
+
 function bindBrowser(browserBridge) {
   const button = $("browser-window-toggle");
   const badge = $("browser-status-badge");
@@ -4371,14 +4325,19 @@ new QWebChannel(qt.webChannelTransport, channel => {
   bindComponents(channel.objects.components, channel.objects.browser);
   window.FireflyMemory?.init(channel.objects.memory, bridge);
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
-  window.FireflyReading?.init(channel.objects.reading, bridge);
-  window.FireflyLibrary?.init?.(channel.objects.library, bridge);
-  window.FireflyNovel?.init(channel.objects.novel, bridge);
   window.FireflyVoice?.init(channel.objects.voice);
   window.usageUI?.bind(channel.objects.usage);
   window.reviewUI.bind(channel.objects.review);
   window.workspaceUI?.bind(bridge, channel.objects.review);
   preferencesBridge.changed.connect(applyPreferences);
+  preferencesBridge.avatarSizeChanged?.connect((width, minimum) => {
+    preferencesState.avatar_width = width;
+    preferencesState.avatar_min_width = minimum;
+    $("avatar-size").min = minimum;
+    $("avatar-size").value = width;
+    $("avatar-size-value").textContent = `${width} px`;
+    window.FireflyAvatarSettings?.syncSummaries?.();
+  });
   if (preferencesBridge?.liveWatchChanged) {
     preferencesBridge.liveWatchChanged.connect(raw => {
       const liveState = parseBridgePayload(raw, null);
@@ -4470,7 +4429,7 @@ new QWebChannel(qt.webChannelTransport, channel => {
   });
   bridge.changed.connect(raw => {
     render(raw);
-    for (const mode of ["chat", "writing", "code"]) refreshArchived(mode);
+    for (const mode of ["chat", "code"]) refreshArchived(mode);
   });
   bridge.approvalRequested?.connect(raw => window.FireflyCode?.onApproval?.(raw));
   bridge.terminalUpdated?.connect(raw => window.FireflyCode?.onTerminal?.(raw));
@@ -4501,11 +4460,11 @@ new QWebChannel(qt.webChannelTransport, channel => {
   document.addEventListener("keydown", event => {
     if (event.ctrlKey && event.key.toLowerCase() === "n" && !$("settings-dialog").open && !$("model-picker").open) {
       event.preventDefault();
-      window.FireflyLibrary?.setLibraryOpen?.(false);
       bridge.newConversation(); $("input").focus();
     }
   });
   $("input").focus();
+  window.__fireflyReadyDetail = channel.objects;
   window.dispatchEvent(new CustomEvent("firefly:ready", {detail: channel.objects}));
 });
 (function initSidebarResizer() {

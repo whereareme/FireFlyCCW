@@ -14,8 +14,8 @@ def share_notice(report: object) -> str | None:
         ):
             return ""
         if state.startswith(("未确认送达", "会话中出现本账号的新卡片")):
-            notice = ("我在会话里看到了自己发的新卡片，但没核对到视频编号。"
-                      if state.startswith("会话中出现") else "上次分享的视频还没确认送达，我没有重发。")
+            notice = ("我在会话里看到了自己发的新卡片，但还没对上视频编号。"
+                      if state.startswith("会话中出现") else "上次分享还没确认送到，我先没重发。")
             if "理由尚未发送" in state:
                 return notice + "点评还没发。"
             if "理由已确认" in state:
@@ -36,7 +36,7 @@ def share_notice(report: object) -> str | None:
     elif head.startswith("已确认视频分享成功。"):
         if head == "已确认视频分享成功。" or head.startswith("已确认视频分享成功。已在目标会话确认发出分享理由。"):
             return ""
-        notice = "视频卡片已确认送达。"
+        notice = "视频卡片已经送到会话里啦。"
     elif head.startswith("页面提示视频分享失败"):
         return "页面提示分享失败，点评也没发。"
     elif head.startswith("该视频已向同一对象尝试分享"):

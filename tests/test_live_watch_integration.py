@@ -11,9 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QLineEdit, QWidget
 from langchain_core.messages import AIMessage
 
 from fireflyccw import live_watch as lw
@@ -317,7 +317,16 @@ class IntegrationTests(unittest.TestCase):
             bubble.open_live_ask(locked_label="Bilibili")
         self.assertTrue(focus.called); self.assertTrue(bubble.live_badge.isVisible()); self.assertTrue(bubble.quick_replies.isVisible()); self.assertTrue(bubble.reply_input.isEnabled())
         bubble.owner.screen_companion = SimpleNamespace(session=DesktopInteractionSession(jpeg_bytes=b"x", frame_jpegs=[{"jpeg_bytes": b"x"}])); bubble.hide(); self.assertEqual(bubble.owner.screen_companion.session.jpeg_bytes, b"")
-        menu = FireflyDesktopMenu(owner); self.assertEqual(menu.live_watch_btn.text(), "实时陪看"); self.assertTrue(any("锁窗陪看" in button.text() for button in menu.findChildren(QPushButton))); menu.sync_live_watch(True); self.assertTrue(menu.live_watch_btn.property("active"))
+        menu = FireflyDesktopMenu(owner)
+        self.assertEqual(menu.live_watch_btn.text(), "实时陪看")
+        self.assertEqual(menu.lock_window_btn.text(), "锁窗陪看")
+        for button in (menu.live_watch_btn, menu.lock_window_btn, menu.companion_btn, menu.bar_btn):
+            self.assertEqual(button.toolButtonStyle(), Qt.ToolButtonStyle.ToolButtonIconOnly)
+            self.assertFalse(button.icon().isNull())
+            self.assertIn(button.text(), button.toolTip())
+        menu.sync_live_watch(True)
+        self.assertTrue(menu.live_watch_btn.property("active"))
+        self.assertIn("结束陪看", menu.live_watch_btn.toolTip())
 
     def test_preferences_and_conversation_context(self):
         class Desktop:

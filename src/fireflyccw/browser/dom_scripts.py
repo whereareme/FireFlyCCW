@@ -222,11 +222,18 @@ _COMMENTS_JS = r"""
     for (const item of list?.querySelectorAll('[data-e2e="comment-item"]') || []) {
       if (item.parentElement.closest('[data-e2e="comment-item"]') || !visible(item)) continue;
       const info = item.querySelector('.comment-item-info-wrap');
-      const author = norm(info?.querySelector('a[href*="/user/"]')?.innerText);
-      const text = norm(info?.nextElementSibling?.querySelector(':scope > span')?.innerText);
+      const link = info?.querySelector('a[href*="/user/"]');
+      const author = norm(link?.innerText);
+      const body = info?.nextElementSibling;
+      const text = norm(body?.querySelector(':scope > span')?.innerText || body?.innerText ||
+                        body?.querySelector('img')?.alt);
       if (!author || !text) continue;
       const mine = [...info.querySelectorAll('span')].some(el => norm(el.innerText) === '我' && !el.closest('a'));
-      rows.push({author:author.slice(0,60), text:text.slice(0,500), mine});
+      const id = info.querySelector('[data-e2e="video-comment-more"] [id^="tooltip_"]')?.id.match(/^tooltip_(\d+)$/)?.[1];
+      const videoAuthor = link.origin===location.origin && /^\/user\/[\w-]+$/.test(link.pathname) &&
+        [...commentRoot.querySelectorAll('a[data-e2e="video-avatar"]')].some(a =>
+          a.origin===link.origin && a.pathname===link.pathname && !a.closest('[data-e2e="comment-item"]'));
+      rows.push({author:author.slice(0,60), text:text.slice(0,500), mine, id, videoAuthor});
       if (rows.length >= 12) break;
     }
     return rows;
@@ -608,6 +615,8 @@ def build_snapshot_js(*, max_chars: int = 8000, max_elements: int = 80) -> str:
 
 
 _TARGET_JS = _REF_JS + r"""
+  if (location.hostname === 'creator.douyin.com')
+    return {ok:false,error:'创作者中心请使用作品授权流程或由用户接管。'};
   const nodes = /^e\d+$/.test(ref) ? document.querySelectorAll('[data-ff-ref="'+ref+'"]') : [];
   const el = nodes.length === 1 ? nodes[0] : null;
   const valid = () => el && el.isConnected && refs.get(el)?.ref === ref && refs.get(el).key === identity(el);

@@ -20,7 +20,7 @@ def data_root():
         yield Path(root)
 
 
-@pytest.mark.parametrize("mode", ["chat", "writing", "code"])
+@pytest.mark.parametrize("mode", ["chat", "code"])
 @pytest.mark.parametrize(
     "with_controller, enable_web_search",
     [(True, True), (False, True), (True, False)],
@@ -56,7 +56,7 @@ def test_open_agent_browser_tools(data_root, monkeypatch, mode, with_controller,
             "browser_scroll", "browser_back", "browser_tabs", "browser_close", "browser_switch_tab",
             "browser_screenshot", "browser_request_takeover",
         }
-        assert prompt.endswith(BROWSER_TOOL_GUIDANCE)
+        assert BROWSER_TOOL_GUIDANCE in prompt
         controller.ai_open.return_value = {"ok": True, "url": "https://example.com"}
         by_name["browser_open"].invoke({"url": "https://example.com"})
         controller.ai_open.assert_called_once()

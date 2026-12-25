@@ -327,7 +327,20 @@
     ["dream","想得美"],
     ["note","记你一笔"],
   ]);
+  const TSUNDERE_STICKERS = voiceStickers("tsundere", "傲娇", [
+    ["deny","才没有"],
+    ["proud","那当然"],
+    ["look","看好了"],
+    ["casual","顺手而已"],
+    ["shy","不许笑"],
+    ["wait","等一下"],
+    ["praise","再夸一句"],
+    ["happy","有点开心"],
+    ["stay","陪陪我"],
+    ["miss","想你了"],
+  ]);
   const ALL_STICKERS = [
+    ...TSUNDERE_STICKERS,
     ...CLING_STICKERS,
     ...SHARP_STICKERS,
     ...FIREFLY_MOOD_STICKERS,
@@ -357,6 +370,7 @@
     { id: "recent", label: "最近", layout: "emoji", items: [] },
     { id: "stickers", label: "流萤常服", layout: "sticker", items: STICKER_ITEMS },
     { id: "stickers_mood", label: "流萤·斗嘴", layout: "sticker", items: toStickerItems(FIREFLY_MOOD_STICKERS) },
+    { id: "stickers_tsundere", label: "傲娇流萤", layout: "sticker", items: toStickerItems(TSUNDERE_STICKERS) },
     { id: "stickers_cling", label: "病娇流萤", layout: "sticker", items: toStickerItems(CLING_STICKERS) },
     { id: "stickers_sharp", label: "毒舌流萤", layout: "sticker", items: toStickerItems(SHARP_STICKERS) },
     { id: "stickers_moguang", label: "流萤·末光", layout: "sticker", items: MOGUANG_STICKER_ITEMS },

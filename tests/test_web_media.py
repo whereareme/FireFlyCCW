@@ -21,6 +21,7 @@ from fireflyccw.web_media import (
     WebMediaError,
     image_bytes_to_png,
     parse_bing_image_results,
+    _search_bing_images,
     search_web_image_candidates,
     web_media_tools,
     workspace_image_tool,
@@ -145,6 +146,26 @@ class WebMediaTests(unittest.TestCase):
         self.assertFalse(disabled["ok"])
         self.assertIn("关闭", disabled["error"])
 
+    def test_bing_search_falls_back_to_cn_when_www_is_empty(self):
+        bing_meta = html.escape(json.dumps({
+            "murl": "https://cdn.example.com/firefly.png",
+            "t": "Firefly",
+            "purl": "https://example.com",
+        }))
+        calls = []
+
+        def opener(req, timeout=0):
+            calls.append(req.full_url)
+            if "www.bing.com" in req.full_url:
+                return _FakeResponse(b"<html></html>", url=req.full_url, content_type="text/html")
+            return _FakeResponse(f'<a class="iusc" m="{bing_meta}"></a>'.encode(),
+                                 url=req.full_url, content_type="text/html")
+
+        results = _search_bing_images("Firefly", opener=opener)
+        self.assertEqual(results[0]["image_url"], "https://cdn.example.com/firefly.png")
+        self.assertIn("www.bing.com/images/search", calls[0])
+        self.assertIn("cn.bing.com/images/search", calls[1])
+
     def test_parse_bing_image_results_deduplicates(self):
         entry = html.escape(json.dumps({"murl": "https://example.com/a.png", "t": "Icon A", "purl": "https://example.com"}))
         parsed = parse_bing_image_results(f'<a m="{entry}"></a><a m="{entry}"></a>', max_results=5)
@@ -228,6 +249,35 @@ class WebMediaTests(unittest.TestCase):
         self.assertIn("只读", ro_res["save_warning"])
         self.assertFalse((self.workspace / "assets/readonly.svg").exists())
 
+
+    def test_fetch_web_image_vision_returns_text_and_thumbnail_blocks(self):
+        def opener(req, timeout=0):
+            return _FakeResponse(SAMPLE_SVG, url=req.full_url, content_type="image/svg+xml")
+
+        tools = {
+            t.name: t
+            for t in web_media_tools(
+                figures_dir=self.figures_dir,
+                opener=opener,
+                vision=True,
+            )
+        }
+        result = tools["fetch_web_image"].invoke({"url": "https://example.com/firefly.svg"})
+        self.assertIsInstance(result, list)
+        self.assertEqual([block["type"] for block in result], ["text", "image"])
+        payload = json.loads(result[0]["text"])
+        self.assertTrue(payload["ok"])
+        self.assertIn("figure_id", payload)
+        self.assertEqual(result[1]["mime_type"], "image/jpeg")
+        self.assertTrue(result[1]["base64"])
+
+        plain = {
+            t.name: t
+            for t in web_media_tools(figures_dir=self.figures_dir, opener=opener)
+        }["fetch_web_image"].invoke({"url": "https://example.com/firefly.svg"})
+        self.assertIsInstance(plain, str)
+        self.assertIn("figure_id", json.loads(plain))
+
     def test_show_workspace_image_and_traversal_guard(self):
         icon = self.workspace / "logo.svg"
         icon.write_bytes(SAMPLE_SVG)
@@ -282,15 +332,6 @@ class WebMediaTests(unittest.TestCase):
             agent.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
             self.assertNotIn("generate_image", code_plan.bound_tools)
             self.assertIn("fetch_web_image", code_plan.bound_tools)
-
-        # Writing mode
-        writing_model = OfflineModel()
-        with open_agent("writing", project="media-write", session="s4", data_root=self.root,
-                        workspace_dir=self.workspace, model=writing_model, search_settings=settings) as (agent, config):
-            agent.invoke({"messages": [{"role": "user", "content": "hi"}]}, config)
-            self.assertTrue({
-                "search_web_images", "fetch_web_image", "show_workspace_image"
-            } <= writing_model.bound_tools)
 
         # Prompts mention the new workflow
         self.assertIn("search_web_images", PROMPTS["code"])

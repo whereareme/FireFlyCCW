@@ -396,10 +396,12 @@ class _UpdateWorker(QThread):
 
 class PreferencesBridge(QObject):
     changed = Signal(str)
+    avatarSizeChanged = Signal(int, int)
     themeChanged = Signal(str)
     paletteChanged = Signal(str)
     screenCompanionChanged = Signal(str)
     liveWatchChanged = Signal(str)
+    remindersRequested = Signal()
     updateProgress = Signal(str)
     updateCompleted = Signal(str)
 
@@ -427,6 +429,7 @@ class PreferencesBridge(QObject):
             )
         fallback = {
             "active": False,
+            "bar_visible": getattr(self.desktop, "live_watch_bar_visible", True),
             "paused": False,
             "pace": pace,
             "scope": "screen",
@@ -467,7 +470,7 @@ class PreferencesBridge(QObject):
 
     def current(self):
         start_mode = self.settings.value("start_mode", "chat")
-        if not isinstance(start_mode, str) or start_mode not in {"chat", "writing", "code"}:
+        if not isinstance(start_mode, str) or start_mode not in {"chat", "code"}:
             start_mode = "chat"
         rendering_mode = self.settings.value("rendering_mode", DEFAULT_RENDERING_MODE)
         if rendering_mode not in RENDERING_MODES:
@@ -617,6 +620,7 @@ class PreferencesBridge(QObject):
             "font_size": font_size,
             "desktop_available": self.desktop is not None,
             "avatar_width": avatar_width,
+            "avatar_min_width": getattr(self.desktop, "avatar_min_width", 240),
             "avatar_on_top": getattr(self.desktop, "always_on_top", True) if self.desktop else True,
             "avatar_game_fps": getattr(self.desktop, "game_fps", DEFAULT_GAME_FPS),
             "avatar_manual_game_mode": getattr(self.desktop, "manual_game_mode", False),
@@ -726,7 +730,7 @@ class PreferencesBridge(QObject):
                 return self.result(False, "设置值无效。")
         else:
             allowed = {
-                "start_mode": {"chat", "writing", "code"},
+                "start_mode": {"chat", "code"},
                 "chat_expression_frequency": set(CHAT_EXPRESSION_FREQUENCIES),
                 "send_key": {"enter", "ctrl_enter"},
                 "followup_mode": {"queue", "steer"},
@@ -1161,8 +1165,9 @@ class PreferencesBridge(QObject):
     def resizeAvatar(self, width):
         if self.desktop is None:
             return self.result(False, "桌面角色尚未启动。")
-        if not 240 <= width <= 900:
-            return self.result(False, "角色宽度应在 240–900 像素之间。")
+        minimum = getattr(self.desktop, "avatar_min_width", 240)
+        if not minimum <= width <= 900:
+            return self.result(False, f"角色宽度应在 {minimum}–900 像素之间。")
         self.desktop.set_width(width)
         return self.desktop_result()
 
@@ -1500,6 +1505,18 @@ class PreferencesBridge(QObject):
             return self.result(False, "实时陪看切换失败。")
         self.notify_live_watch_changed()
         return self.result(True, "已开启实时陪看，流萤会持续留意画面前后变化。" if active else "已结束实时陪看。")
+
+    @Slot(bool, result=str)
+    def setLiveWatchBarVisible(self, visible: bool):
+        setter = getattr(self.desktop, "set_live_watch_bar_visible", None)
+        if not callable(setter):
+            return self.result(False, "桌面角色尚未启动。")
+        setter(visible)
+        return self.result(True, "已显示陪看提示条。" if visible else "已隐藏陪看提示条。")
+
+    @Slot()
+    def openReminders(self):
+        self.remindersRequested.emit()
 
     @Slot(bool, result=str)
     def setLiveWatchPaused(self, paused: bool):

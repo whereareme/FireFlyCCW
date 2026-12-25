@@ -16,8 +16,8 @@ from fireflyccw.storage_cache import FIGURE_REF_RE, clean_figures, read_cache_po
 
 
 MAX_ATTACHMENT_SIZE = 50 * 1024 * 1024
-MODES = ("chat", "writing", "code")
-PROJECT_MODES = frozenset({"writing", "code"})
+MODES = ("chat", "code")
+PROJECT_MODES = frozenset({"code"})
 DESKTOP_COMPANION_KIND = "desktop_companion"
 DESKTOP_COMPANION_TITLE = "桌面互动"
 
@@ -104,7 +104,7 @@ class ConversationStore:
     def recover_interrupted(self):
         """Called once by the desktop bridge at startup, not by read-only stores."""
         with self.db:
-            self.db.execute("UPDATE messages SET status='failed' WHERE role='user' AND status='sending'")
+            self.db.execute("UPDATE messages SET status='failed' WHERE role='user' AND status='sending' AND conversation_id IN (SELECT id FROM conversations WHERE mode IN ('chat','code'))")
 
     @staticmethod
     def validate_workspace_dir(path: str | Path) -> Path:
@@ -113,12 +113,12 @@ class ConversationStore:
             raise ValueError("请选择有效的本地项目文件夹。")
         resolved = Path(raw).expanduser().resolve()
         if resolved == resolved.parent:
-            raise ValueError("不能直接将磁盘根目录作为写作项目文件夹，请创建或选择子文件夹。")
+            raise ValueError("不能直接将磁盘根目录作为代码项目文件夹，请创建或选择子文件夹。")
         if not resolved.exists() or not resolved.is_dir():
             raise ValueError("所选项目文件夹不存在或不是有效目录。")
         return resolved
 
-    def create_project(self, *, name=None, workspace_path=None, mode="writing") -> dict:
+    def create_project(self, *, name=None, workspace_path=None, mode="code") -> dict:
         if mode not in PROJECT_MODES:
             raise ValueError("未知模式")
         workspace = ""
@@ -137,22 +137,20 @@ class ConversationStore:
         return self.get_project(key)
 
     def get_project(self, project_id: str) -> dict:
-        row = self.db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+        row = self.db.execute("SELECT * FROM projects WHERE mode='code' AND id=?", (project_id,)).fetchone()
         if row is None:
             raise ValueError("项目不存在")
         return dict(row)
 
-    def list_projects(self, *, archived=False, mode="writing") -> list[dict]:
+    def list_projects(self, *, archived=False, mode="code") -> list[dict]:
         if mode is not None and mode not in PROJECT_MODES:
             raise ValueError("未知模式")
         return [dict(row) for row in self.db.execute(
-            "SELECT * FROM projects WHERE archived=?"
-            + (" AND mode=?" if mode is not None else "")
-            + " ORDER BY updated_at DESC, rowid DESC",
-            (int(archived), mode) if mode is not None else (int(archived),),
+            "SELECT * FROM projects WHERE mode='code' AND archived=? ORDER BY updated_at DESC, rowid DESC",
+            (int(archived),),
         )]
 
-    def find_project_by_workspace(self, workspace_path, *, mode="writing") -> dict | None:
+    def find_project_by_workspace(self, workspace_path, *, mode="code") -> dict | None:
         resolved = os.path.normcase(str(Path(workspace_path).expanduser().resolve()))
         for item in self.list_projects(mode=mode):
             if item["workspace_path"]:
@@ -230,7 +228,7 @@ class ConversationStore:
             project_id, workspace = project["id"], project["workspace_path"]
         else:
             if workspace_path is not None:
-                raise ValueError("仅写作模式支持绑定本地项目文件夹。")
+                raise ValueError("仅编程模式支持绑定本地项目文件夹。")
             project_id = ""
         key = uuid4().hex
         label = " ".join(str(title or "").split()).strip()[:36] or (
@@ -249,11 +247,11 @@ class ConversationStore:
     def set_workspace(self, key: str, workspace_path: str | Path, *, rename: bool = True) -> dict:
         item = self.get(key)
         if item["mode"] not in PROJECT_MODES:
-            raise ValueError("仅写作模式支持绑定本地项目文件夹。")
+            raise ValueError("仅编程模式支持绑定本地项目文件夹。")
         self.set_project_workspace(item["project_id"], workspace_path, rename=rename)
         return self.get(key)
 
-    def find_by_workspace(self, workspace_path: str | Path, *, mode="writing") -> dict | None:
+    def find_by_workspace(self, workspace_path: str | Path, *, mode="code") -> dict | None:
         project = self.find_project_by_workspace(workspace_path, mode=mode)
         items = self.list_project_conversations(project["id"]) if project else []
         return items[0] if items else None
@@ -268,7 +266,7 @@ class ConversationStore:
         return Path(raw).expanduser().resolve()
 
     def get(self, key: str) -> dict:
-        row = self.db.execute("SELECT * FROM conversations WHERE id=?", (key,)).fetchone()
+        row = self.db.execute("SELECT * FROM conversations WHERE mode IN ('chat','code') AND id=?", (key,)).fetchone()
         if row is None:
             raise ValueError("会话不存在")
         return dict(row)
@@ -276,7 +274,7 @@ class ConversationStore:
     def save_workflow(self, key: str, values: dict) -> None:
         with self.db:
             self.db.execute(
-                "UPDATE conversations SET workflow_json=? WHERE id=? AND mode IN ('writing','code')",
+                "UPDATE conversations SET workflow_json=? WHERE id=? AND mode='code'",
                 (json.dumps(values), key),
             )
 
@@ -308,7 +306,7 @@ class ConversationStore:
         )
 
     def list(self, mode: str | None = None, archived: bool = False) -> list[dict]:
-        clauses = ["archived=?"]
+        clauses = ["archived=?", "mode IN ('chat','code')"]
         params: list[object] = [int(archived)]
         if mode is not None:
             if mode not in MODES:

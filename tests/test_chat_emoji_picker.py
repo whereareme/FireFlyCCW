@@ -208,7 +208,7 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
       document.querySelector('#emoji-tabs [data-emoji-tab="stickers_mood"]')?.click();
       const moodStickerCount = document.querySelectorAll('#emoji-grid .emoji-item[data-sticker-id^="mood_"]').length;
       const moodPreview = window.FireflyStickers.formatPreview('[[sticker:mood_littlefish]]');
-      const voiceCounts = ['cling','sharp'].map(voice => {
+      const voiceCounts = ['cling','sharp','tsundere'].map(voice => {
         document.querySelector('#emoji-tabs [data-emoji-tab="stickers_' + voice + '"]')?.click();
         return document.querySelectorAll('#emoji-grid .emoji-item[data-sticker-id^="' + voice + '_"]').length;
       });
@@ -303,8 +303,8 @@ def test_emoji_and_firefly_stickers_end_to_end_in_conversation_window(tmp_path: 
     assert data["samStickerCount"] == 8
     assert data["moodStickerCount"] == 12
     assert "杂鱼" in data["moodPreview"]
-    assert data["voiceCounts"] == [10, 10]
-    assert data["totalStickers"] == 72
+    assert data["voiceCounts"] == [10, 10, 10]
+    assert data["totalStickers"] == 82
     assert data["valueAfterStickerInsert"] == "一起吃 [[sticker:cake]]"
     assert data["searchStickerFound"] is True
     assert data["searchSamCakeFound"] is True

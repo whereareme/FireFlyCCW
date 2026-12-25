@@ -1,7 +1,7 @@
 "use strict";
 
 window.FireflyCode = (() => {
-  const isProjectMode = mode => mode === "writing" || mode === "code";
+  const isProjectMode = mode => mode === "code";
   const copy = {
     brand: "编程工作台",
     heading: "代码仓库",

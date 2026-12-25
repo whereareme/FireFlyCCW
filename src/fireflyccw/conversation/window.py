@@ -18,8 +18,7 @@ from importlib.metadata import entry_points
 from dataclasses import dataclass, field
 from collections import Counter, defaultdict, OrderedDict
 from pathlib import Path
-from threading import Event
-from threading import Lock
+from threading import Event, Lock, Thread
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -44,8 +43,9 @@ from fireflyccw.conversation.store import MAX_ATTACHMENT_SIZE, MODES, PROJECT_MO
 from fireflyccw.conversation.attachments import message_content
 from fireflyccw.conversation.thumbnails import attachment_full_image, attachment_preview
 from fireflyccw.runtime import (
-    DATA_ROOT, DEFAULT_CONTEXT_WINDOW, STEERING_PREFIX, EmptyWritingReply, make_model, open_agent,
+    DATA_ROOT, DEFAULT_CONTEXT_WINDOW, STEERING_PREFIX, make_model, open_agent,
 )
+from fireflyccw.chibi_events import memory_pose, task_pose
 from fireflyccw.coding.background import BackgroundProcessManager
 from fireflyccw.coding.permissions import PERMISSION_MODES, SessionPermissionState
 from fireflyccw.coding.shell import DEFAULT_TIMEOUT, redact_sensitive_text, shell_tool
@@ -66,6 +66,7 @@ from fireflyccw.settings import (
     sanitize_error_detail,
 )
 from fireflyccw.preferences import PreferencesBridge
+from fireflyccw.reminders import ReminderDialog
 from fireflyccw.review.bridge import ReviewBridge, summarize_review
 from fireflyccw.context import ContextCompactionError, compact_context, read_context
 from fireflyccw.thinking import (
@@ -75,21 +76,14 @@ from fireflyccw.usage import TokenUsageStore, UsageBridge
 from fireflyccw.voice import VoiceBridge, VoiceController, VoiceSettings
 from fireflyccw.voice.player import infer_voice_mood
 from fireflyccw.memory import (
-    MemoryBridge, MemoryJobQueue, collect_modified_documents, extract_chat_turn, extract_writing_turn,
+    MemoryBridge, MemoryJobQueue, extract_chat_turn,
 )
 from fireflyccw.memory.middleware import message_text
-from fireflyccw.writing.reading_bridge import ReadingBridge
-from fireflyccw.writing.novel_bridge import NovelBridge
-from fireflyccw.writing.library_bridge import LibraryBridge, open_library_path
-from fireflyccw.writing.templates import apply_academic_template, list_academic_templates
 from fireflyccw.live2d.model import infer_chat_mood
 
 WEB = Path(__file__).resolve().parent / "web"
 REVIEW_WRITE_TOOLS = {"write_file", "edit_file", "move_file", "copy_file", "delete",
                       "draft_document", "revise_document", "run_command"}
-READING_MODES = {"", "map", "deconstruct", "critique", "figure", "polish"}
-WRITING_TRACKS = {"academic", "novel"}
-NOVEL_MODES = {"draft", "outline", "bible", "polish"}
 logger = logging.getLogger(__name__)
 
 
@@ -121,48 +115,6 @@ def _reveal_local_path(target: Path) -> bool:
         return bool(QProcess.startDetached("open", ["-R", str(target)]))
     directory = target if target.is_dir() else target.parent
     return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))))
-
-
-def reading_mode_directive(mode: str) -> str:
-    if mode not in READING_MODES or not mode:
-        return ""
-    if mode == "figure":
-        return (
-            "\n\n本轮文献阅读模式：figure（图表分析）。请读取 "
-            "/skills/academic-writing/references/reading-mode-figure.md。只要存在可读 PDF（项目本地 PDF、"
-            "会话 PDF 附件 attachment:<id> 或在线 OA PDF），分析每个目标图/表前必须先调用 view_pdf_page "
-            "渲染对应页（先 region=full，必要时用 top/middle/bottom 聚焦），并在对应分析小节中单独成段原样嵌入 "
-            "![图注](firefly-figure://...) 让用户在对话区直接看到原图。"
-            "已有可读 PDF 时禁止跳过 view_pdf_page 后声称“未核实视觉细节”；仅当没有可读 PDF，或放大渲染后局部仍模糊不清时才标记“未核实”。"
-            "逐图核查坐标轴、单位、对照、样本量、误差棒、统计口径、多 Panel 逻辑链与正文主张是否一致；"
-            "使用真实 PDF 页序 (p.X)，不编造未读清的数字，不输出 raw mermaid 代码块。"
-        )
-    if mode == "polish":
-        return (
-            "\n\n本轮学术写作模式：polish（润色降重）。请读取 "
-            "/skills/academic-writing/references/reading-mode-polish.md 和 "
-            "/skills/academic-writing/references/natural-academic-prose.md；"
-            "涉及公式或论断边界时按需配合 latex-preservation.md / claim-evidence-boundaries.md。"
-            "执行学术润色与去 AI 痕迹改写，严格保护数字、单位、比较方向、统计量、术语、引文和 LaTeX 命令；"
-            "区分仅给建议与修改对照、以及直接修改项目文档（先 inspect_document，再 revise_document）。"
-            "绝不捏造实验数据，也不宣称通过某个具体 AIGC 检测器或百分比；不要输出 raw mermaid 代码块。"
-        )
-    reference = f"reading-mode-{mode}.md"
-    return (
-        f"\n\n本轮文献阅读模式：{mode}。请读取 /skills/academic-writing/references/{reference}，"
-        "严格按该模式输出；不要逐节平铺复述，不要输出 raw mermaid 代码块。"
-    )
-
-
-def novel_mode_directive(mode: str) -> str:
-    if mode not in NOVEL_MODES:
-        return ""
-    return (
-        f"\n\n本轮小说创作模式：{mode}。请读取 /skills/academic-writing/references/novel-writing.md"
-        f" 和 /skills/academic-writing/references/novel-mode-{mode}.md。"
-        "切换为文学/叙事思维，覆盖学术腔与论文结构约束；不主动调用学术文献搜索工具，"
-        "不要输出 raw mermaid 代码块；动笔前用 query_novel_bible 核对人物状态、知情边界、世界观铁律与待回收伏笔。"
-    )
 
 
 def _safe_external_url(url: str | QUrl) -> QUrl | None:
@@ -274,9 +226,6 @@ class AttachmentWebView(QWebEngineView):
 class RequestWorker(QThread):
     completed = Signal(str, int, str, str)
     composeCompleted = Signal(str, str)
-    readingUpdated = Signal(str)
-    novelUpdated = Signal(str)
-    libraryUpdated = Signal(str)
     memoryUpdated = Signal(str)
     progressed = Signal(str, int, object, bool)
     codeContextPrepared = Signal(str, int, object)
@@ -290,9 +239,8 @@ class RequestWorker(QThread):
                  message_id: int, attachments: list[dict], context_window: int = DEFAULT_CONTEXT_WINDOW,
                  compose: bool = False, documents: list[dict] | None = None, is_retry: bool = False,
                  workspace_dir: Path | None = None, review_store=None, search_settings=None,
-                 literature_settings=None, image_settings_provider=None, browser_controller=None,
-                 project_name: str = "", memory_queue=None, reading_mode: str = "",
-                 writing_track: str = "academic", novel_mode: str = "",
+                 literature_settings=None, image_settings_provider=None, browser_controller=None, reminders=None,
+                 project_name: str = "", memory_queue=None,
                  conversation_attachments: list[dict] | None = None,
                  image_references: dict[str, list[Path]] | None = None,
                  desktop_context: dict | None = None,
@@ -323,12 +271,10 @@ class RequestWorker(QThread):
         self.literature_settings = literature_settings
         self.image_settings_provider = image_settings_provider
         self.browser_controller = browser_controller
+        self.reminders = reminders
         self.project_name = project_name
         self.usage_store = usage_store or TokenUsageStore(root)
         self.memory_queue = memory_queue
-        self.reading_mode = reading_mode if reading_mode in READING_MODES else ""
-        self.writing_track = writing_track if writing_track in WRITING_TRACKS else "academic"
-        self.novel_mode = novel_mode if novel_mode in NOVEL_MODES else ""
         self._scanned_tools = set()
         self.permission_state = permission_state
         self.background_manager = background_manager
@@ -446,11 +392,6 @@ class RequestWorker(QThread):
                 if item["mode"] == "chat":
                     extract_chat_turn(self.root, item["id"], message_id,
                                       message_text(user), assistant, model=self.model)
-                else:
-                    extract_writing_turn(
-                        self.root, item.get("project_id") or item["id"], item["id"], message_id,
-                        message_text(user), assistant, model=self.model,
-                    )
 
             for message in messages:
                 if isinstance(message, HumanMessage):
@@ -555,14 +496,14 @@ class RequestWorker(QThread):
         run_id = None
         store = self.review_store
         project = item.get("project_id") or item["id"]
-        label = "编程请求" if item["mode"] == "code" else "写作请求"
+        label = "编程请求"
         try:
             if store is not None and not self.isInterruptionRequested():
                 try:
                     run_id = store.begin_run(label)
                     self.reviewStarted.emit(project, run_id, store.snapshot_truncated)
                 except (OSError, ValueError, sqlite3.Error) as error:
-                    kind = "编程" if item["mode"] == "code" else "写作"
+                    kind = "编程"
                     self.completed.emit(item["id"], self.message_id, "", f"{kind}文件准备失败：{error}")
                     return
             text, error = self._request(run_id)
@@ -610,14 +551,6 @@ class RequestWorker(QThread):
             content = message_content(
                 self.message, self.attachments, self.root / "attachments" / item["id"],
             )
-            if item["mode"] == "writing" and not self.compose:
-                directive = (novel_mode_directive(self.novel_mode) if self.writing_track == "novel"
-                             else reading_mode_directive(self.reading_mode))
-                if directive:
-                    if isinstance(content, str):
-                        content += directive
-                    else:
-                        content.append({"type": "text", "text": directive})
             if item["mode"] == "code" and not self.compose:
                 directive = code_mode_directive(self.code_mode)
                 if directive:
@@ -676,9 +609,9 @@ class RequestWorker(QThread):
                 "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
                 "model": self.model, "context_window": self.context_window, "data_root": self.root,
                 "workspace_dir": self.workspace_dir,
-                "writing_track": self.writing_track if item["mode"] == "writing" else "academic",
                 "search_settings": self.search_settings,
                 "browser_controller": self.browser_controller,
+                "reminders": self.reminders,
                 "literature_settings": self.literature_settings,
                 "image_settings_provider": self.image_settings_provider,
                 "image_references": self.image_references,
@@ -708,10 +641,6 @@ class RequestWorker(QThread):
                         trace.consume("updates", {"todos": saved["todos"]})
                         progress(force=True)
                 else:
-                    # Reusing the ID would replace the earlier user message in place
-                    # and leave a later turn as the active request in the checkpoint.
-                    if item["mode"] == "writing" and self.is_retry:
-                        human_id += "-retry-" + uuid4().hex
                     if item["mode"] == "code" and self.code_context_refs:
                         context_text = self._render_code_refs(self.message_id, self.code_context_refs)
                         if isinstance(content, str):
@@ -812,14 +741,6 @@ class RequestWorker(QThread):
                 error = "请求已取消。"
             if not error:
                 names = {step.get("tool") for step in trace.steps.values()}
-                if names & {"save_domain_map", "save_paper_note", "promote_note_to_writing_memory"}:
-                    self.readingUpdated.emit("reading")
-                if names & {"save_story_bible", "save_character", "save_plot_thread", "save_chapter_card"}:
-                    self.novelUpdated.emit("novel")
-                if names & {"add_library_item"}:
-                    self.libraryUpdated.emit("library")
-                if "promote_note_to_writing_memory" in names:
-                    self.memoryUpdated.emit("writing")
                 if "save_chat_memory" in names:
                     self.memoryUpdated.emit("chat")
                 if "save_code_memory" in names:
@@ -829,8 +750,6 @@ class RequestWorker(QThread):
         except Exception as exception:
             if self.isInterruptionRequested() or self.cancel_event.is_set():
                 error = "请求已取消。"
-            elif isinstance(exception, EmptyWritingReply):
-                error = str(exception)
             else:
                 logger.warning(
                     "RequestWorker failed (%s, mode=%s): %s",
@@ -843,8 +762,6 @@ class RequestWorker(QThread):
                 )
         trace.finish(failed=bool(error))
         progress(force=True)
-        if not error and item["mode"] == "writing" and not trace.content.strip():
-            error = "模型没有返回正文，请点击重试。"
         return ("" if error else trace.content.strip() or "本轮没有生成文字回复。"), error
 
     @staticmethod
@@ -992,12 +909,11 @@ class ConversationBridge(QObject):
     changed = Signal(str)
     accepted = Signal(str, str)
     mood = Signal(str)
+    chibiMood = Signal(str)
+    chibiMemory = Signal(str)
     dropState = Signal(bool)
     streamUpdated = Signal(str)
     memoryUpdated = Signal(str)
-    readingUpdated = Signal(str)
-    novelUpdated = Signal(str)
-    libraryUpdated = Signal(str)
     thinkingTranslated = Signal(str, int, object)
     approvalRequested = Signal(str)
     terminalUpdated = Signal(str)
@@ -1007,6 +923,7 @@ class ConversationBridge(QObject):
         super().__init__(parent)
         self.open_external_url = open_external_url or QDesktopServices.openUrl
         self.browser_controller = None
+        self.reminders = None
         self.root = root
         self.store = ConversationStore(root)
         self.store.recover_interrupted()
@@ -1023,17 +940,15 @@ class ConversationBridge(QObject):
         self.api_profiles = None
         self.search_settings = None
         self.literature_settings = None
-        self.active = {"chat": None, "writing": None, "code": None}
-        self.active_projects = {"writing": None, "code": None}
+        self.active = {"chat": None, "code": None}
+        self.active_projects = {"code": None}
         self.preferences = None
         self.preferences_bridge = None
         self._review_context = None
         self._desktop_contexts: dict[str, dict] = {}
         self.mode = "chat"
-        self.reading_mode = ""
-        self.writing_track = "academic"
-        self.novel_mode = ""
         self._runs: dict[str, SessionRun] = {}
+        self._chibi_task: tuple[str, int, str] | None = None
         self._legacy_worker = None
         self._legacy_busy_id = None
         self._legacy_busy_message_id = None
@@ -1074,11 +989,12 @@ class ConversationBridge(QObject):
 
     @property
     def active_project(self) -> str | None:
-        return self.active_projects.get(self.mode if self.mode in PROJECT_MODES else "writing")
+        return self.active_projects.get(self.mode)
 
     @active_project.setter
     def active_project(self, value):
-        self.active_projects[self.mode if self.mode in PROJECT_MODES else "writing"] = value
+        if self.mode in PROJECT_MODES:
+            self.active_projects[self.mode] = value
 
     @Slot()
     def stop_memory(self):
@@ -1598,11 +1514,13 @@ class ConversationBridge(QObject):
             return
         self._apply_translated_thinking(key, message_id, thinking)
 
-    @Slot(str)
-    def _emit_memory_updated(self, kind: str):
+    @Slot(str, str, str)
+    def _emit_memory_updated(self, kind: str, key: str, pose: str):
         if self._shutting_down:
             return
         self.memoryUpdated.emit(kind)
+        if pose and key == self.active.get(self.mode) and key not in self._runs:
+            self.chibiMemory.emit(pose)
 
     @Slot(str, int, object)
     def _apply_translated_thinking(self, key: str, message_id: int, thinking: dict):
@@ -1643,26 +1561,16 @@ class ConversationBridge(QObject):
             if model is None and item["mode"] == "chat":
                 return
             if item["mode"] == "chat":
-                extract_chat_turn(
+                kind = "chat"
+                result = extract_chat_turn(
                     self.root, item["id"], message_id, user_text, assistant_text,
                     model=model, fallback_model=fallback,
                 )
-                if isValid(self):
-                    QMetaObject.invokeMethod(
-                        self, "_emit_memory_updated", Qt.ConnectionType.QueuedConnection, Q_ARG(str, "chat"),
-                    )
-            else:
-                project = item.get("project_id") or item["id"]
-                documents = collect_modified_documents(files_root, changed_paths)
-                extract_writing_turn(
-                    self.root, project, item["id"], message_id, user_text, assistant_text,
-                    model=model, fallback_model=fallback, modified_files=documents,
+            if isValid(self):
+                QMetaObject.invokeMethod(
+                    self, "_emit_memory_updated", Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, kind), Q_ARG(str, item["id"]), Q_ARG(str, memory_pose(result) or ""),
                 )
-                if isValid(self):
-                    QMetaObject.invokeMethod(
-                        self, "_emit_memory_updated", Qt.ConnectionType.QueuedConnection,
-                        Q_ARG(str, f"writing:{project}"),
-                    )
         except Exception:
             logger.exception("Background memory update skipped")
 
@@ -1801,7 +1709,7 @@ class ConversationBridge(QObject):
             "busy_ids": self.busy_ids, "current_busy": self.is_conversation_busy(key),
             "current_cancelling": bool(current and current.cancelling),
             "current_accepts_followups": bool(current and current.accepts_followups),
-            "running_writing_track": current.worker.writing_track if current and current.mode == "writing" and current.live else None,
+
             "running_code_workflow": {
                 "mode": current.worker.code_mode, "web_search": current.worker.code_web_search,
             } if current and current.mode == "code" and current.live else None,
@@ -1834,9 +1742,6 @@ class ConversationBridge(QObject):
             "compacting": current.compose if current else compacting and (not key or key == self._legacy_busy_id),
             "live": live if live and live.get("conversation_id") == key else None,
             "code_changes": current.code_changes if current and current.mode == "code" else None,
-            "reading_mode": self.reading_mode,
-            "writing_track": self.writing_track,
-            "novel_mode": self.novel_mode,
             "code_mode": self.code_mode,
             "code_web_search": self.code_web_search,
             "code_context_refs": list(self._code_context_refs.get(code_ref_key, []))
@@ -1847,6 +1752,7 @@ class ConversationBridge(QObject):
         if self._shutting_down:
             return
         self.changed.emit(json.dumps(self.payload(), ensure_ascii=False))
+        self._sync_chibi_task()
         context = (self.mode, self.active_project)
         if context != self._review_context:
             self._review_context = context
@@ -1854,6 +1760,33 @@ class ConversationBridge(QObject):
                 self.review_bridge.context_changed()
             if self.memory_bridge:
                 self.memory_bridge.context_changed()
+
+    def _sync_chibi_task(self):
+        """Follow the selected conversation, including switches between running tasks."""
+        key = self.active.get(self.mode)
+        run = self._runs.get(key)
+        if not run or run.cancelling or run.succeeded is not None:
+            if self._chibi_task:
+                self._chibi_task = None
+                self.chibiMood.emit("idle")
+            return
+        pose = task_pose(run.mode, steps=(run.live or {}).get("steps") or (),
+                         user_text=run.bundled_user_texts[-1] if run.bundled_user_texts else "",
+                         reading_mode=getattr(run.worker, "reading_mode", ""))
+        task = key, run.message_id, pose
+        if task != self._chibi_task:
+            self._chibi_task = task
+            self.chibiMood.emit(pose)
+
+    def _finish_chibi_task(self, key, error, chat_mood=""):
+        if not self._chibi_task or self._chibi_task[0] != key:
+            return
+        self._chibi_task = None
+        run = self._runs.get(key)
+        if run and not run.cancelling and key == self.active.get(self.mode):
+            self.chibiMood.emit(task_pose(run.mode, completed=True, error=error, chat_mood=chat_mood))
+        else:
+            self.chibiMood.emit("idle")
 
     def _permission_state(self, key: str) -> SessionPermissionState:
         state = self._permission_states.get(key)
@@ -1935,9 +1868,7 @@ class ConversationBridge(QObject):
     def _save_workflow(self):
         if self.mode not in PROJECT_MODES:
             return
-        values = ({"mode": self.code_mode, "web_search": self.code_web_search}
-                  if self.mode == "code" else
-                  {"track": self.writing_track})
+        values = {"mode": self.code_mode, "web_search": self.code_web_search}
         key = self.active[self.mode]
         if key:
             self.store.save_workflow(key, values)
@@ -1968,11 +1899,6 @@ class ConversationBridge(QObject):
                 self.code_mode = values["mode"]
             if isinstance(values.get("web_search"), bool):
                 self.code_web_search = values["web_search"]
-        else:
-            self.writing_track = "novel" if values.get("track") == "novel" else "academic"
-            # Old conversations persisted the last task (e.g. figure or outline).
-            # Only the writing direction should carry over to the next request.
-            self.reading_mode = self.novel_mode = ""
 
     def _adopt_project_draft(self, mode, project, key):
         values = self._workflow_drafts.pop((mode, project), None)
@@ -2161,6 +2087,10 @@ class ConversationBridge(QObject):
         if self._shutting_down or not run or not isinstance(run.worker, TerminalWorker) or self._is_stale_worker(key):
             return
         run.succeeded = not error
+        # The worker itself can succeed even when the shell exits nonzero.
+        status = next((log["status"] for log in reversed(self._terminal_logs.get(key, []))
+                       if log.get("terminal_id") == run.worker.terminal_id), "")
+        self._finish_chibi_task(key, error or (status if status in {"failed", "denied", "timeout"} else ""))
         if not error:
             return
         # Preparation failures and cancelled interrupts have no final shell event.
@@ -2300,6 +2230,7 @@ class ConversationBridge(QObject):
                 return
             run.cancelling = True
             run.stream_dirty = False
+            self._sync_chibi_task()
             self._stop_voice(run)
             self._fail_items(key, run.queued_followups)
             if run.pending_approval:
@@ -2363,34 +2294,6 @@ class ConversationBridge(QObject):
         return json.dumps(self.payload(), ensure_ascii=False)
 
     @Slot(str)
-    def setReadingMode(self, mode):
-        mode = str(mode or "")
-        if mode not in READING_MODES:
-            return
-        self.reading_mode = mode
-        self._save_workflow()
-        self.readingUpdated.emit(self.snapshot())
-        self.publish()
-
-    @Slot(str)
-    def setWritingTrack(self, track):
-        if track not in WRITING_TRACKS:
-            return
-        self.writing_track = track
-        self.reading_mode = self.novel_mode = ""
-        self._save_workflow()
-        self.publish()
-
-    @Slot(str)
-    def setNovelMode(self, mode):
-        if mode not in NOVEL_MODES:
-            return
-        self.novel_mode = mode
-        self.writing_track = "novel"
-        self._save_workflow()
-        self.publish()
-
-    @Slot(str)
     def switchMode(self, mode):
         if mode in self.active:
             self.mode = mode
@@ -2447,8 +2350,6 @@ class ConversationBridge(QObject):
         key = self.store.create(self.mode, project_id=self.active_project if self.mode in PROJECT_MODES else None)
         if self.mode in PROJECT_MODES and not self.active[self.mode]:
             self._adopt_project_draft(self.mode, self.active_project, key)
-        elif self.mode == "writing":
-            self.store.save_workflow(key, {"track": self.writing_track})
         self.active[self.mode] = key
         if self.mode in PROJECT_MODES:
             self.active_project = self.store.get(key)["project_id"]
@@ -2460,7 +2361,7 @@ class ConversationBridge(QObject):
         try:
             proj = self.store.get_project(project_id)
             items = self.store.list_project_conversations(project_id, archived=self.show_archived)
-            self.mode = proj.get("mode") or "writing"
+            self.mode = proj.get("mode") or "code"
             self.active_projects[self.mode] = project_id
             self.active[self.mode] = items[0]["id"] if items else None
             self.notice = ""
@@ -2471,19 +2372,9 @@ class ConversationBridge(QObject):
     @Slot(str)
     def newProjectConversation(self, project_id):
         try:
-            mode = self.store.get_project(project_id).get("mode") or "writing"
-            track = None
-            if mode == "writing":
-                if self.mode == "writing" and project_id == self.active_project:
-                    track = self.writing_track
-                elif (mode, project_id) not in self._workflow_drafts:
-                    items = self.store.list_project_conversations(project_id)
-                    if items:
-                        track = self._workflow_values(items[0]["workflow_json"]).get("track")
+            mode = self.store.get_project(project_id)["mode"]
             key = self.store.create(mode, project_id=project_id)
             self._adopt_project_draft(mode, project_id, key)
-            if track in ("academic", "novel"):
-                self.store.save_workflow(key, {"track": track})
             self.mode, self.active_project = mode, project_id
             self.active[mode] = key
             self.show_archived = False
@@ -2499,7 +2390,7 @@ class ConversationBridge(QObject):
             self.publish()
             return
         try:
-            mode = self.store.get_project(project_id).get("mode") or "writing"
+            mode = self.store.get_project(project_id)["mode"]
             self.store.delete_project(project_id)
             self._invalidate_context_cache(project=project_id)
             if self.review_bridge:
@@ -2512,16 +2403,14 @@ class ConversationBridge(QObject):
             self.notice = str(error)
         self.publish()
 
-    def _open_project(self, project, *, novel=False):
-        self.mode, self.show_archived = project.get("mode") or "writing", False
+    def _open_project(self, project):
+        self.mode, self.show_archived = project.get("mode") or "code", False
         self.active_project = project["id"]
         items = self.store.list_project_conversations(project["id"])
         self.active[self.mode] = items[0]["id"] if items else self.store.create(
             self.mode, project_id=project["id"])
         if not items and self.mode == "code":
             self._adopt_project_draft("code", project["id"], self.active["code"])
-        if novel and not items and self.mode == "writing":
-            self.store.save_workflow(self.active[self.mode], {"track": "novel"})
         self.notice = ""
         self.publish()
 
@@ -2544,15 +2433,15 @@ class ConversationBridge(QObject):
         if not self.folder_picker:
             return json.dumps({"ok": False, "error": "当前环境不支持选择本地文件夹。"}, ensure_ascii=False)
         chosen = self.folder_picker(
-            "打开本地代码仓库" if self.mode == "code" else "打开本地写作项目文件夹",
+            "打开本地代码仓库",
             self.defaultProjectsParent()) or ""
         if not chosen:
             return json.dumps({"ok": False, "cancelled": True}, ensure_ascii=False)
         try:
             resolved = self.store.validate_workspace_dir(chosen)
             project = self.store.create_project(
-                workspace_path=resolved, mode=self.mode if self.mode in PROJECT_MODES else "writing")
-            self._open_project(project, novel=self.mode == "writing" and self.writing_track == "novel")
+                workspace_path=resolved, mode="code")
+            self._open_project(project)
             return json.dumps({"ok": True, "project_id": project["id"], "workspace_path": str(resolved)}, ensure_ascii=False)
         except (ValueError, OSError) as error:
             self.notice = str(error)
@@ -2573,7 +2462,7 @@ class ConversationBridge(QObject):
             return json.dumps({"ok": False, "cancelled": True}, ensure_ascii=False)
         try:
             resolved = self.store.validate_workspace_dir(chosen)
-            self.mode = self.mode if self.mode in PROJECT_MODES else "writing"
+            self.mode = "code"
             self.show_archived = False
             if not key:
                 project = self.store.create_project(workspace_path=resolved, mode=self.mode)
@@ -2611,14 +2500,9 @@ class ConversationBridge(QObject):
             if target.exists() and not target.is_dir():
                 raise ValueError("目标位置已存在同名文件，请换一个项目名称。")
             target.mkdir(parents=True, exist_ok=True)
-            if self.mode == "code":
-                template_id = "none"
-            result = apply_academic_template(target, template_id, title=name)
-            project = self.store.create_project(
-                name=name, workspace_path=target, mode=self.mode if self.mode in PROJECT_MODES else "writing")
-            self._open_project(project, novel=template_id == "novel" or (
-                template_id == "none" and self.mode == "writing" and self.writing_track == "novel"))
-            return {"ok": True, "project_id": project["id"], "workspace_path": str(target), "template": result}
+            project = self.store.create_project(name=name, workspace_path=target, mode="code")
+            self._open_project(project)
+            return {"ok": True, "project_id": project["id"], "workspace_path": str(target), "template": None}
         except (ValueError, OSError) as error:
             return {"ok": False, "error": str(error)}
 
@@ -2628,8 +2512,7 @@ class ConversationBridge(QObject):
 
     @Slot(result=str)
     def listAcademicTemplates(self):
-        novel = self.mode == "writing" and self.writing_track == "novel"
-        return json.dumps(list_academic_templates(novel=novel), ensure_ascii=False)
+        return "[]"
 
     @Slot(str, str, str, result=str)
     def createProjectFolderWithTemplate(self, parent_dir, folder_name, template_id="basic"):
@@ -3131,8 +3014,6 @@ class ConversationBridge(QObject):
         if followup:
             refs = self._code_context_refs.pop(key, []) if mode == "code" else []
             steer = steer and run.succeeded is None and not self._has_draft_attachments(key)
-            if mode == "writing" and run.worker.writing_track != self.writing_track:
-                steer = False
             if code_workflow and (run.worker.code_mode != self.code_mode
                                   or run.worker.code_web_search != self.code_web_search):
                 steer = False
@@ -3173,8 +3054,7 @@ class ConversationBridge(QObject):
         return True
 
     def _request_workflow(self):
-        return dict(reading_mode=self.reading_mode, writing_track=self.writing_track,
-                    novel_mode=self.novel_mode, code_mode=self.code_mode, code_web_search=self.code_web_search)
+        return dict(code_mode=self.code_mode, code_web_search=self.code_web_search)
 
     @Slot(int)
     def retry(self, message_id):
@@ -3258,11 +3138,9 @@ class ConversationBridge(QObject):
         if mode in PROJECT_MODES and self.review_bridge and not compose:
             try:
                 project_key = project or key
-                if mode == "writing":
-                    documents = self.review_bridge.prepare_attachments(project_key, attachments)
                 review_store = self.review_bridge.store(project_key)
             except (OSError, ValueError, sqlite3.Error) as error:
-                label = "编程" if mode == "code" else "写作"
+                label = "编程"
                 self.store.set_message_status(key, message_id, "failed")
                 if superseded_error:
                     self.notice = f"{label}文件准备失败：{error}"
@@ -3287,6 +3165,7 @@ class ConversationBridge(QObject):
             review_store=review_store,
             search_settings=self.search_settings,
             browser_controller=self.browser_controller,
+            reminders=self.reminders if mode == "chat" else None,
             literature_settings=self.literature_settings,
             image_settings_provider=(
                 (lambda profiles=self.api_profiles: profiles.image_model_settings())
@@ -3322,9 +3201,6 @@ class ConversationBridge(QObject):
         worker.progressed.connect(self.progress)
         worker.codeContextPrepared.connect(self._code_context_prepared)
         worker.composeCompleted.connect(self.compose_result)
-        worker.readingUpdated.connect(self.readingUpdated, Qt.ConnectionType.QueuedConnection)
-        worker.novelUpdated.connect(self.novelUpdated, Qt.ConnectionType.QueuedConnection)
-        worker.libraryUpdated.connect(self.libraryUpdated, Qt.ConnectionType.QueuedConnection)
         worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
         if mode == "chat":
             self.mood.emit("thinking")
@@ -3374,6 +3250,8 @@ class ConversationBridge(QObject):
             return
         run.live = {**value, "conversation_id": key, "message_id": message_id, "mode": run.mode}
         run.stream_dirty = True
+        if immediate and key == self.active.get(self.mode):
+            self._sync_chibi_task()
         if self.voice_controller is not None and key == self._voice_conversation_id:
             self.voice_controller.feed_chat_stream(
                 f"turn:{key}:{message_id}", str(run.live.get("content") or ""),
@@ -3533,11 +3411,6 @@ class ConversationBridge(QObject):
                     logger.debug("Thinking translation submission skipped", exc_info=True)
             try:
                 files_root, changed_paths = None, []
-                if mode == "writing":
-                    project = item.get("project_id") or key
-                    files_root = self.store.workspace_dir(key) or self.root / "writing" / project / "files"
-                    changed_paths = [change["path"] for change in (review or {}).get("files", [])
-                                     if change.get("path") and change.get("status") != "rejected"]
                 if message_id and mode != "code":
                     self.memory_queue.submit(self.extract_memory_turn, dict(item), message_id,
                                              user_text, text, files_root, changed_paths)
@@ -3550,7 +3423,9 @@ class ConversationBridge(QObject):
             self.live = None
         if mode == "chat":
             if self._show_chat_mood(key):
-                self.mood.emit(infer_chat_mood(user_text, text, error=bool(error)))
+                chat_mood = infer_chat_mood(user_text, text, error=bool(error))
+                self.mood.emit(chat_mood)
+                self._finish_chibi_task(key, error, chat_mood)
             if run and key == self._voice_conversation_id:
                 if error:
                     self._stop_voice(run)
@@ -3561,6 +3436,8 @@ class ConversationBridge(QObject):
                             f"turn:{key}:{message_id}", text,
                             mood=infer_voice_mood(user_text, text), final_source_id=str(assistant_id),
                         )
+        else:
+            self._finish_chibi_task(key, error)
         self.publish()
 
     def _fail_unfinished(self, run):
@@ -3692,6 +3569,9 @@ class ConversationWindow(QMainWindow):
         self.view.drag_state = self.bridge.dropState.emit
         self.settings = SettingsBridge(self, path=settings_path, environ=settings_environ)
         self.preferences = PreferencesBridge(self, root=root, desktop=desktop)
+        self.reminders = ReminderDialog(root, desktop=desktop)
+        self.bridge.reminders = self.reminders
+        self.preferences.remindersRequested.connect(self.reminders.reveal)
         self.bridge.preferences = self.preferences
         self.bridge.preferences_bridge = self.preferences
         self.bridge.apply_code_preferences()
@@ -3736,26 +3616,9 @@ class ConversationWindow(QMainWindow):
         self.bridge.memory_bridge = self.memory
         self.bridge.memoryUpdated.connect(self.memory.notify_updated, Qt.ConnectionType.QueuedConnection)
         self.channel.registerObject("memory", self.memory)
-        self.reading = ReadingBridge(self.bridge, self)
-        self.bridge.readingUpdated.connect(self.reading.notify_updated, Qt.ConnectionType.QueuedConnection)
-        self.channel.registerObject("reading", self.reading)
-        self.novel = NovelBridge(self.bridge, self)
-        self.bridge.novelUpdated.connect(self.novel.notify_updated, Qt.ConnectionType.QueuedConnection)
         self._freeze_timer = QTimer(self)
         self._freeze_timer.setSingleShot(True)
         self._freeze_timer.timeout.connect(self._freeze_if_hidden)
-        self.channel.registerObject("novel", self.novel)
-        self.library = LibraryBridge(
-            self.bridge, self,
-            attachment_file_picker=lambda name, flt: QFileDialog.getSaveFileName(self, "附件另存为", name, flt)[0],
-            card_file_picker=lambda name, flt: QFileDialog.getSaveFileName(self, "导出精读笔记", name, flt)[0],
-            file_picker=lambda title, start, flt: QFileDialog.getOpenFileName(self, title, start, flt)[0],
-            folder_picker=self.bridge.folder_picker,
-            open_path=open_library_path,
-            reveal_path=lambda target: _reveal_local_path(Path(target)),
-        )
-        self.bridge.libraryUpdated.connect(self.library.notify_updated, Qt.ConnectionType.QueuedConnection)
-        self.channel.registerObject("library", self.library)
         self.voice_controller = VoiceController(
             settings=VoiceSettings(path=root / "voice-settings.json", environ=settings_environ),
             parent=self,
@@ -3958,6 +3821,9 @@ class ConversationWindow(QMainWindow):
         if getattr(self, "_shutdown_done", False):
             return
         self._shutdown_done = True
+        reminders = getattr(self, "reminders", None)
+        if reminders is not None:
+            reminders.shutdown()
         self._set_window_dragging(False)
         self._freeze_timer.stop()
         self.bridge._shutting_down = True
@@ -4028,11 +3894,7 @@ class ConversationWindow(QMainWindow):
         QCoreApplication.processEvents()
         if not self.bridge.stop_memory():
             logger.warning("ConversationBridge background queues did not stop cleanly before shutdown")
-        self.library.stop_tasks()
         for signal, slot in (
-            (self.bridge.libraryUpdated, self.library.notify_updated),
-            (self.bridge.novelUpdated, self.novel.notify_updated),
-            (self.bridge.readingUpdated, self.reading.notify_updated),
             (self.bridge.memoryUpdated, self.memory.notify_updated),
             (self.settings.saved, self.bridge.publish),
             (self.preferences.themeChanged, self._apply_window_theme),
@@ -4063,7 +3925,7 @@ class ConversationWindow(QMainWindow):
         for name in (
             "file_picker", "folder_picker", "save_file_picker",
             "model_factory", "context_window_factory", "preferences",
-            "preferences_bridge", "review_bridge", "memory_bridge", "usage_bridge", "browser_controller",
+            "preferences_bridge", "review_bridge", "memory_bridge", "usage_bridge", "browser_controller", "reminders",
         ):
             setattr(self.bridge, name, None)
         if app is not None:
