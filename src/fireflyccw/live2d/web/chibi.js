@@ -75,6 +75,24 @@ window.createChibi = async function () {
       root.scale.set(scale);root.position.set((w-width*scale)/2,h-height*scale);
       if(targetDensity!==buffers[activeIndex].density)update(0,null);
     },
+    drawToCanvas(targetCtx,targetW,targetH,stageWidth,stageHeight,mirrored=false){
+      if(disposed||!targetCtx||stageWidth<=0||stageHeight<=0||targetW<=0||targetH<=0)return false;
+      const front=buffers[activeIndex];
+      const dx=root.x*targetW/stageWidth;
+      const dy=root.y*targetH/stageHeight;
+      const dw=width*root.scale.x*targetW/stageWidth;
+      const dh=height*root.scale.y*targetH/stageHeight;
+      targetCtx.save?.();
+      targetCtx.setTransform?.(1,0,0,1,0,0);
+      targetCtx.clearRect(0,0,targetW,targetH);
+      if(mirrored){
+        targetCtx.translate(targetW,0);
+        targetCtx.scale(-1,1);
+      }
+      targetCtx.drawImage(front.canvas,dx,dy,dw,dh);
+      targetCtx.restore?.();
+      return true;
+    },
     drawHitMask(targetCtx,cols,rows,stageWidth,stageHeight){
       if(disposed||!targetCtx||stageWidth<=0||stageHeight<=0||cols<=0||rows<=0)return false;
       const front=buffers[activeIndex];

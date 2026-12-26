@@ -31,6 +31,9 @@ let canvasEl = null, stageEl = null, onContextLost = null, onContextRestored = n
 let hitMaskCanvas = null, hitMaskCtx = null, cachedHitMask = null, cachedHitMaskBits = null;
 let hitMaskDirty = false, lastHitMaskSampleAt = 0, hitMaskVersion = 0;
 let hitMaskForceRefresh = false, onPostRender = null;
+let chibiStreamCanvas = null, chibiStreamCtx = null;
+let chibiStreamId = 0, chibiStreamWidth = 0, chibiStreamHeight = 0;
+let chibiStreamInFlight = false, chibiStreamUploadSeq = 0;
 const outfits = new Map();
 const PERSISTENT_MOODS = new Set(["idle", "thinking", "sunglasses", "sit", "sleep", "lift", "perch", "peek", "lean",
   "walkLeft", "walkRight", "runLeft", "runRight", "walkFront", "walkBack", "runFront", "runBack"]);
@@ -70,6 +73,46 @@ function encodeHitMaskBase64(bytes) {
 
 function canDrawChibiHitMask() {
   return state.form === "chibi" && typeof chibi?.drawHitMask === "function";
+}
+
+function pushChibiStreamFrame() {
+  if (disposed || !state.ready || state.form !== "chibi" || chibiStreamId <= 0 || chibiStreamInFlight
+    || !stageEl || typeof chibi?.drawToCanvas !== "function" || typeof fetch !== "function") return false;
+  const token = config?.chibiFrameToken;
+  if (!token) return false;
+  const stageWidth = Math.round(Number(stageEl.clientWidth) || 0);
+  const stageHeight = Math.round(Number(stageEl.clientHeight) || 0);
+  if (stageWidth <= 0 || stageHeight <= 0) return false;
+  try {
+    if (!chibiStreamCanvas) chibiStreamCanvas = document.createElement?.("canvas");
+    if (!chibiStreamCanvas) return false;
+    if (!chibiStreamCtx) chibiStreamCtx = chibiStreamCanvas.getContext?.("2d", { willReadFrequently: true });
+    if (!chibiStreamCtx) return false;
+    if (chibiStreamCanvas.width !== chibiStreamWidth || chibiStreamCanvas.height !== chibiStreamHeight) {
+      chibiStreamCanvas.width = chibiStreamWidth;
+      chibiStreamCanvas.height = chibiStreamHeight;
+    }
+    const drew = chibi.drawToCanvas(chibiStreamCtx, chibiStreamWidth, chibiStreamHeight,
+      stageWidth, stageHeight, mirrored);
+    if (!drew) return false;
+    const imageData = chibiStreamCtx.getImageData(0, 0, chibiStreamWidth, chibiStreamHeight);
+    const data = imageData?.data;
+    if (!data || data.byteLength !== chibiStreamWidth * chibiStreamHeight * 4) return false;
+    const body = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
+      ? data.buffer : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    const streamId = chibiStreamId, w = chibiStreamWidth, h = chibiStreamHeight;
+    const uploadSeq = ++chibiStreamUploadSeq;
+    chibiStreamInFlight = true;
+    Promise.resolve(fetch(`/api/chibi/frame?stream=${streamId}&w=${w}&h=${h}&token=${encodeURIComponent(token)}`, {
+      method: "POST", body, headers: { "Content-Type": "application/octet-stream" },
+    })).catch(() => {}).finally(() => {
+      if (chibiStreamUploadSeq === uploadSeq) chibiStreamInFlight = false;
+    });
+    return true;
+  } catch {
+    chibiStreamInFlight = false;
+    return false;
+  }
 }
 
 function sampleHitMaskFromCanvas() {
@@ -266,6 +309,9 @@ window.fireAgentLive2D = {
     if (onPostRender) app?.renderer?.off?.("postrender", onPostRender);
     canvasEl = stageEl = onContextLost = onContextRestored = onPostRender = null;
     hitMaskCanvas = hitMaskCtx = cachedHitMask = cachedHitMaskBits = null;
+    chibiStreamCanvas = chibiStreamCtx = null;
+    chibiStreamId = chibiStreamWidth = chibiStreamHeight = 0;
+    chibiStreamInFlight = false;
     hitMaskDirty = hitMaskForceRefresh = false;
     lastHitMaskSampleAt = hitMaskVersion = state.hitMaskVersion = 0;
     app?.ticker?.stop?.();
@@ -471,6 +517,12 @@ window.fireAgentLive2D = {
     return true;
   },
   setForm(name) {
+    if (name !== "chibi") {
+      chibiStreamId = 0;
+      chibiStreamWidth = 0;
+      chibiStreamHeight = 0;
+      chibiStreamInFlight = false;
+    }
     if (disposed || !state.ready || !state.availableForms.includes(name) || name === state.form) return false;
     state.form = name;
     model.visible = name === "live2d";
@@ -484,6 +536,29 @@ window.fireAgentLive2D = {
     markHitMaskDirty();
     this.resetFocus();
     this.getHitMask(true);
+    return true;
+  },
+  setChibiFrameStream(streamId, targetWidth = 0, targetHeight = 0) {
+    const id = Math.max(0, Math.floor(Number(streamId) || 0));
+    if (id === 0 || disposed || state.form !== "chibi") {
+      chibiStreamId = 0;
+      chibiStreamWidth = 0;
+      chibiStreamHeight = 0;
+      chibiStreamInFlight = false;
+      return false;
+    }
+    const w = Math.max(1, Math.min(1280, Math.round(Number(targetWidth) || 0)));
+    const h = Math.max(1, Math.min(1280, Math.round(Number(targetHeight) || 0)));
+    chibiStreamId = id;
+    chibiStreamWidth = w;
+    chibiStreamHeight = h;
+    chibiStreamInFlight = false;
+    if (!disposed && state.ready && !renderPaused && !state.contextLost
+      && app?.ticker && app.ticker.started === false) {
+      app.ticker.start?.();
+      app.start?.();
+    }
+    pushChibiStreamFrame();
     return true;
   },
   setSkin(name) {
@@ -623,7 +698,7 @@ async function start() {
   }
   app = new PIXI.Application({
     view: canvasEl, resizeTo: stageEl,
-    backgroundAlpha: 0, antialias: true, autoStart: true,
+    backgroundAlpha: 0, antialias: true, autoStart: true, preserveDrawingBuffer: true,
   });
   installHitMaskPostRender();
   app.ticker.maxFPS = 30;
@@ -664,6 +739,7 @@ async function start() {
         if (state.task === state.lastMood) chibi.pose(state.task);
         else window.fireAgentLive2D.setMood("idle");
       }
+      if (chibiStreamId > 0) pushChibiStreamFrame();
     } else {
       model?.update?.(dt);
     }

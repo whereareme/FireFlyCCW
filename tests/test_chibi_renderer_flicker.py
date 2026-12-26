@@ -37,7 +37,10 @@ class Canvas {
   get height() { return this.h; }
   getContext(type, options) {
     assert.equal(type, "2d");
-    if (options?.willReadFrequently) return maskCtx;
+    if (options?.willReadFrequently) {
+      maskCtx.canvas = this;
+      return maskCtx;
+    }
     return {
       canvas: this,
       setTransform(...args) { this.transform = args; },
@@ -131,13 +134,26 @@ load("chibi.js");
 
 
 RENDERER = r"""
-let renders = 0, reads = 0, rig, tick;
+let renders = 0, reads = 0, rig, tick, applicationOptions;
+const frameFetches = [], pendingFetches = [];
 const frame = new Uint8ClampedArray(80 * 56 * 4);
 for (let i = 0; i < 80; i++) frame[4 * i + 3] = 255;
 const maskCtx = {
+  save() {},
+  restore() {},
+  setTransform() {},
+  translate() {},
+  scale() {},
   clearRect() {},
   drawImage(...args) { draws.push(args); },
-  getImageData() { reads++; return {data: frame}; },
+  getImageData() {
+    reads++;
+    const size = (this.canvas?.width || 80) * (this.canvas?.height || 56) * 4;
+    if (size === frame.length) return {data: frame};
+    const data = new Uint8ClampedArray(size);
+    for (let i = 3; i < size; i += 4) data[i] = 255;
+    return {data};
+  },
 };
 const model = {
   scale: {set() {}}, internalModel: {motionManager: {}, on() {}},
@@ -153,9 +169,19 @@ const app = {
   render() { renders++; this.renderer.emit("postrender"); },
 };
 PIXI.live2d = {config: {}, Live2DModel: {from: async () => model}};
-PIXI.Application = function() { return app; };
+PIXI.Application = function(options) { applicationOptions = options; return app; };
+function fetchStub(url, options) {
+  if (url === "/api/live2d/config") {
+    return Promise.resolve({ok: true, json: async () => ({
+      enabled: true, motionGroups: {}, chibiFrameToken: "frame token",
+    })});
+  }
+  frameFetches.push({url, options});
+  return new Promise(resolve => pendingFetches.push(resolve));
+}
 const createChibi = window.createChibi;
 window.createChibi = async () => (rig = await createChibi());
+context.fetch = fetchStub;
 load("renderer.js");
 await new Promise(resolve => setImmediate(resolve));
 const api = window.fireAgentLive2D, state = window.fireAgentLive2DState;
@@ -242,6 +268,69 @@ fitAt(.739, 1, 3, 4);
 rig.update(16, null);
 for (const s of [.79, .77, .78, .80]) fitAt(s, 1, 4, 5);
 fitAt(.801, 2, 5, 6);
+""")
+
+    def test_draw_to_canvas_uses_completed_front_frame_and_mirroring(self):
+        run_node(r"""
+const rig = await window.createChibi();
+rig.fit(280, 312);
+const operations = [];
+const target = {
+  save() { operations.push(["save"]); },
+  setTransform(...args) { operations.push(["setTransform", ...args]); },
+  clearRect(...args) { operations.push(["clearRect", ...args]); },
+  translate(...args) { operations.push(["translate", ...args]); },
+  scale(...args) { operations.push(["scale", ...args]); },
+  drawImage(...args) { operations.push(["drawImage", ...args]); },
+  restore() { operations.push(["restore"]); },
+};
+assert.equal(rig.drawToCanvas(target, 320, 224, 280, 312), true);
+assert.deepEqual(operations, [
+  ["save"], ["setTransform", 1, 0, 0, 1, 0, 0], ["clearRect", 0, 0, 320, 224],
+  ["drawImage", sprite.texture.canvas, 0, 56, 320, 168], ["restore"],
+]);
+operations.length = 0;
+assert.equal(rig.drawToCanvas(target, 320, 224, 280, 312, true), true);
+assert.deepEqual(operations, [
+  ["save"], ["setTransform", 1, 0, 0, 1, 0, 0], ["clearRect", 0, 0, 320, 224],
+  ["translate", 320, 0], ["scale", -1, 1],
+  ["drawImage", sprite.texture.canvas, 0, 56, 320, 168], ["restore"],
+]);
+rig.dispose();
+assert.equal(rig.drawToCanvas(target, 320, 224, 280, 312), false);
+""")
+
+    def test_renderer_preserves_drawing_buffer(self):
+        run_node(RENDERER + r"""
+assert.equal(applicationOptions.preserveDrawingBuffer, true);
+""")
+
+    def test_chibi_frame_stream_is_immediate_single_flight_and_stoppable(self):
+        run_node(RENDERER + r"""
+assert.equal(frameFetches.length, 0);
+assert.equal(api.setChibiFrameStream(42, 320, 224), true);
+assert.equal(frameFetches.length, 1);
+assert.equal(frameFetches[0].url,
+  "/api/chibi/frame?stream=42&w=320&h=224&token=frame%20token");
+assert.equal(frameFetches[0].options.method, "POST");
+assert.equal(frameFetches[0].options.headers["Content-Type"], "application/octet-stream");
+assert.equal(frameFetches[0].options.body.byteLength, 320 * 224 * 4);
+tick();
+assert.equal(frameFetches.length, 1, "an unresolved upload blocks the next tick");
+pendingFetches.shift()({ok: true});
+await new Promise(resolve => setImmediate(resolve));
+tick();
+assert.equal(frameFetches.length, 2, "the next completed tick uploads after resolution");
+assert.equal(frameFetches[1].options.body.byteLength, 320 * 224 * 4);
+assert.equal(api.setChibiFrameStream(0), false);
+tick();
+assert.equal(frameFetches.length, 2);
+assert.equal(api.setForm("live2d"), true);
+tick();
+assert.equal(frameFetches.length, 2);
+api.dispose();
+assert.equal(api.setChibiFrameStream(42, 320, 224), false);
+assert.equal(frameFetches.length, 2);
 """)
 
     def test_form_switch_and_forced_masks_use_current_2d_frame(self):

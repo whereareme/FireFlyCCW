@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, Thread
-from urllib.parse import unquote, urlsplit
+from threading import BoundedSemaphore, Lock, Thread
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from fireflyccw.live2d.model import Live2DModule
 
@@ -56,10 +57,15 @@ class AssetServer:
             self.config["message"] = "Live2D runtime assets are missing"
         self.enabled = bool(self.config.get("enabled")) and not missing
         self.config["enabled"] = self.enabled
+        self.chibi_frame_token = secrets.token_urlsafe(16)
+        self.config["chibiFrameToken"] = self.chibi_frame_token
+        self._chibi_frame_lock = Lock()
+        self._chibi_frame_handler = None
         if not self.enabled:
             logger.warning("Live2D disabled: %s", self.config.get("message"))
         config = self.config
         asset_root_value, web_root_value = self.asset_root, self.web_root
+        asset_server = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -143,6 +149,92 @@ class AssetServer:
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
+            def _safe_send_error(self, status):
+                try:
+                    self.send_error(status)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def do_POST(self):
+                self.close_connection = True
+                if not self._allowed():
+                    return
+                parsed = urlsplit(self.path)
+                path = unquote(parsed.path)
+                if path != "/api/chibi/frame":
+                    self._safe_send_error(404)
+                    return
+
+                params = parse_qs(parsed.query, keep_blank_values=False)
+                token = (params.get("token") or [""])[0]
+                if not secrets.compare_digest(token, asset_server.chibi_frame_token):
+                    self._safe_send_error(403)
+                    return
+
+                def parse_integer(name, minimum, maximum=None):
+                    values = params.get(name)
+                    if not values:
+                        return None
+                    try:
+                        value = int(values[0])
+                    except (TypeError, ValueError):
+                        return None
+                    if value < minimum or (maximum is not None and value > maximum):
+                        return None
+                    return value
+
+                stream_id = parse_integer("stream", 1)
+                width = parse_integer("w", 1, 1280)
+                height = parse_integer("h", 1, 1280)
+                if stream_id is None or width is None or height is None:
+                    self._safe_send_error(400)
+                    return
+
+                expected = width * height * 4
+                maximum = 1280 * 1280 * 4
+                try:
+                    content_length = int(self.headers.get("Content-Length", ""))
+                except (TypeError, ValueError):
+                    self._safe_send_error(400)
+                    return
+                if content_length > maximum:
+                    self._safe_send_error(413)
+                    return
+                if content_length <= 0 or content_length != expected:
+                    self._safe_send_error(400)
+                    return
+
+                chunks = []
+                remaining = content_length
+                while remaining:
+                    try:
+                        chunk = self.rfile.read(remaining)
+                    except (OSError, ValueError):
+                        self._safe_send_error(400)
+                        return
+                    if not chunk:
+                        self._safe_send_error(400)
+                        return
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw_bytes = b"".join(chunks)
+
+                with asset_server._chibi_frame_lock:
+                    handler = asset_server._chibi_frame_handler
+                if callable(handler):
+                    try:
+                        handler(stream_id, width, height, raw_bytes)
+                    except Exception:
+                        logger.warning("Chibi frame handler failed", exc_info=True)
+
+                try:
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
         self.httpd = _BoundedHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
         self.thread = Thread(target=self.httpd.serve_forever, daemon=True)
@@ -156,10 +248,16 @@ class AssetServer:
         if not self.thread.is_alive():
             self.thread.start()
 
+    def set_chibi_frame_handler(self, handler) -> None:
+        with self._chibi_frame_lock:
+            self._chibi_frame_handler = handler
+
     def close(self):
         if self._closed:
             return
         self._closed = True
+        with self._chibi_frame_lock:
+            self._chibi_frame_handler = None
         self.httpd.shutdown()
         self.httpd.server_close()
         self.thread.join(timeout=3)

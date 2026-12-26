@@ -253,7 +253,11 @@ class ChibiLife(QObject):
         else:
             self.owner.move(target)
 
-    def stop(self):
+    def _pet_pos(self):
+        pos_fn = getattr(self.owner, "_chibi_visual_pos", None)
+        return pos_fn() if callable(pos_fn) else self.owner.pos()
+
+    def stop(self, *, end_motion_surface: bool = True):
         mode = self.mode
         self.timer.stop()
         if self._peek_flipped:
@@ -264,8 +268,14 @@ class ChibiLife(QObject):
         self.mode = ""
         self.facing = ""
         if mode in TRAVEL or mode in DOCKS:
+            handled_motion = False
+            if mode in TRAVEL and end_motion_surface:
+                end = getattr(self.owner, "_end_chibi_motion_surface", None)
+                if callable(end):
+                    end(self._pet_pos())
+                    handled_motion = True
             schedule = getattr(self.owner, "_schedule_hit_mask_refresh", None)
-            if callable(schedule):
+            if callable(schedule) and not handled_motion:
                 schedule(150, force=True)
 
     def dock(self, mode):
@@ -374,10 +384,14 @@ class ChibiLife(QObject):
         self.stop()
         pet = self.owner
         self.mode = mode
+        begin = getattr(pet, "_begin_chibi_motion_surface", None)
+        if callable(begin):
+            begin("travel")
         self.area = pet.screen().availableGeometry()
         self.size = pet.size()
-        self.position = QPointF(pet.pos())
-        self._placed_target = QPoint(pet.pos())
+        current_pos = self._pet_pos()
+        self.position = QPointF(current_pos)
+        self._placed_target = QPoint(current_pos)
         self._previous_placed = self._placed_target
         # Clamp the window and the user-selected roaming range on both axes.
         self.bounds = QRect(self.area.left(), self.area.top(),
@@ -490,10 +504,17 @@ class ChibiLife(QObject):
             self.align()
             return
         now = time.monotonic()
+        current_pos = self._pet_pos()
         placed = (getattr(self, "_placed_target", None), getattr(self, "_previous_placed", None))
+        expected = self.position.toPoint()
+        close_to_expected = max(abs(current_pos.x() - expected.x()), abs(current_pos.y() - expected.y())) <= 1
+        close_to_placed = any(
+            p is not None and max(abs(current_pos.x() - p.x()), abs(current_pos.y() - p.y())) <= 1
+            for p in placed
+        )
         if (now-self.started >= 7.5 or self.size != pet.size()
                 or self.area != pet.screen().availableGeometry()
-                or (self.position.toPoint() != pet.pos() and pet.pos() not in placed)):
+                or (not close_to_expected and not close_to_placed)):
             # A resize or external move establishes a new anchor. Never snap back.
             pet.set_mood("idle")
             return

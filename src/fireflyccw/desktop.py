@@ -26,7 +26,6 @@ _WS_EX_LAYERED = 0x00080000
 _WS_EX_NOACTIVATE = 0x08000000
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
-_SWP_NOREDRAW = 0x0008
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
@@ -124,7 +123,7 @@ def _apply_click_through_win32(widget, enabled: bool) -> None:
                 0,
                 0,
                 0,
-                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED | _SWP_NOREDRAW,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
             )
     except Exception:
         pass
@@ -202,6 +201,7 @@ from PySide6.QtGui import (
     QCursor,
     QFontMetrics,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -900,11 +900,12 @@ class FireflyLiveWatchBar(_ThemedDesktopWidget):
             _raise_topmost_noactivate(self)
 
     def reposition(self):
-        screen = QApplication.screenAt(self.owner.frameGeometry().center()) or QApplication.primaryScreen()
+        owner_geometry = getattr(self.owner, "_visual_geometry", None)
+        owner_geo = owner_geometry() if callable(owner_geometry) else self.owner.frameGeometry()
+        screen = QApplication.screenAt(owner_geo.center()) or QApplication.primaryScreen()
         if screen is None:
             return
         geo = screen.availableGeometry()
-        owner_geo = self.owner.frameGeometry()
         x = owner_geo.center().x() - self.width() // 2
         y = owner_geo.bottom() + 6
         if y + self.height() > geo.bottom():
@@ -1900,7 +1901,8 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.action_layout.setDirection(direction)
         self._fit_menu(screen)
         w, h = self.width(), self.height()
-        owner_geo = self.owner.frameGeometry()
+        owner_geometry = getattr(self.owner, "_visual_geometry", None)
+        owner_geo = owner_geometry() if callable(owner_geometry) else self.owner.frameGeometry()
         gap = 6
         min_x, max_x = geo.left(), max(geo.left(), geo.right() - w + 1)
         min_y, max_y = geo.top(), max(geo.top(), geo.bottom() - h + 1)
@@ -2645,7 +2647,8 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         if not self.owner:
             return
         self._bind_theme_signals()
-        owner_geo = self.owner.frameGeometry()
+        owner_geometry = getattr(self.owner, "_visual_geometry", None)
+        owner_geo = owner_geometry() if callable(owner_geometry) else self.owner.frameGeometry()
         screen = QApplication.screenAt(owner_geo.center()) or QApplication.primaryScreen()
         if getattr(self, "_work_height", None) != screen.availableGeometry().height():
             self._fit_height()
@@ -2787,8 +2790,219 @@ class Live2DPage(QWebEnginePage):
             print(f"Live2D JavaScript: {message} ({source}:{line})", flush=True)
 
 
+class _ChibiMotionOverlay(QWidget):
+    """Pure raster surface used while the WebEngine avatar stays stationary."""
+
+    def __init__(self, owner: "Live2DWindow"):
+        super().__init__(None)
+        self.owner = owner
+        self._frame: QImage | None = None
+        self._mode = ""
+        self._click_through = False
+        self._press_pos: QPoint | None = None
+        self._win_pos: QPoint | None = None
+        self._dragged = False
+        self._press_time = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.set_interaction_mode("")
+        self.set_always_on_top(bool(getattr(owner, "always_on_top", True)))
+
+    def set_frame(self, image: QImage):
+        self._frame = image
+        self.update()
+
+    def paintEvent(self, event):
+        if self._frame is None or self._frame.isNull():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawImage(self.rect(), self._frame)
+
+    def set_always_on_top(self, enabled: bool):
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        if enabled:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        if self._click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
+        visible = self.isVisible()
+        if flags != self.windowFlags():
+            self.setWindowFlags(flags)
+            if visible:
+                self.show()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        if self.isVisible():
+            _apply_click_through_win32(self, self._click_through)
+
+    def set_interaction_mode(self, mode: str):
+        self._mode = mode if mode in {"drag", "travel"} else ""
+        self._click_through = self._mode == "drag"
+        visible = self.isVisible()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        has_flag = bool(self.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+        if has_flag != self._click_through:
+            self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, self._click_through)
+            if visible:
+                self.show()
+        _apply_click_through_win32(self, self._click_through)
+
+    def is_local_point_opaque(self, x: float, y: float) -> bool:
+        frame = self._frame
+        if frame is None or frame.isNull():
+            return True
+        width, height = self.width(), self.height()
+        if width <= 0 or height <= 0:
+            return True
+        fx = float(x) * frame.width() / width
+        fy = float(y) * frame.height() / height
+        ix, iy = round(fx), round(fy)
+        for yy in range(max(0, iy - 1), min(frame.height(), iy + 2)):
+            for xx in range(max(0, ix - 1), min(frame.width(), ix + 2)):
+                if frame.pixelColor(xx, yy).alpha() >= 20:
+                    return True
+        return False
+
+    def _event_is_opaque(self, event) -> bool:
+        if self._mode != "travel" or self._dragged:
+            return True
+        pos = event.position()
+        if self.is_local_point_opaque(pos.x(), pos.y()):
+            return True
+        event.ignore()
+        return False
+
+    def _stop_travel_for_interaction(self):
+        pause = getattr(self.owner, "_pause_travel_for_overlay_interaction", None)
+        if callable(pause):
+            pause()
+        else:
+            life = getattr(self.owner, "life", None)
+            stop = getattr(life, "stop", None)
+            if callable(stop):
+                stop(end_motion_surface=False)
+
+    def mousePressEvent(self, event):
+        if not self._event_is_opaque(event):
+            return
+        if self._mode != "travel":
+            event.ignore()
+            return
+        life = getattr(self.owner, "life", None)
+        if getattr(life, "mode", "") not in TRAVEL:
+            event.ignore()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._stop_travel_for_interaction()
+            self._press_pos = event.globalPosition().toPoint()
+            self._win_pos = QPoint(self.pos())
+            self._dragged = False
+            self._press_time = time.monotonic()
+            event.accept()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self._stop_travel_for_interaction()
+            end = getattr(self.owner, "_end_chibi_motion_surface", None)
+            if callable(end):
+                end(self.pos(), immediate=True)
+            menu = getattr(self.owner, "show_menu", None)
+            if callable(menu):
+                menu(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._mode != "travel" or self._press_pos is None:
+            event.ignore()
+            return
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            event.ignore()
+            return
+        current = event.globalPosition().toPoint()
+        delta = current - self._press_pos
+        if not self._dragged and delta.x() * delta.x() + delta.y() * delta.y() >= 36:
+            self._dragged = True
+            set_mood = getattr(self.owner, "set_mood", None)
+            if callable(set_mood):
+                set_mood("lift")
+        if self._dragged and self._win_pos is not None:
+            target = self._win_pos + delta
+            screen = QApplication.screenAt(current) or self.owner.screen()
+            area = screen.availableGeometry()
+            half = self.width() // 2
+            margin = min(self.height() // 3, area.width() // 2)
+            target.setX(max(area.left() + margin - half, min(area.right() - margin - half, target.x())))
+            target.setY(max(area.top(), min(area.bottom() + 1 - self.height(), target.y())))
+            self.move(target)
+            schedule = getattr(self.owner, "_schedule_bubble_reposition", None)
+            if callable(schedule):
+                schedule(immediate=False)
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._mode != "travel" or event.button() != Qt.MouseButton.LeftButton or self._press_pos is None:
+            event.ignore()
+            return
+        if not self._dragged and not self._event_is_opaque(event):
+            return
+        end = getattr(self.owner, "_end_chibi_motion_surface", None)
+        target = QPoint(self.pos())
+        if callable(end):
+            end(target)
+        if self._dragged:
+            set_mood = getattr(self.owner, "set_mood", None)
+            life = getattr(self.owner, "life", None)
+            if callable(set_mood):
+                set_mood(getattr(life, "task", "") or "idle")
+            command = getattr(self.owner, "command", None)
+            if callable(command):
+                command("holdTask", getattr(life, "task", ""))
+        else:
+            tap = getattr(self.owner, "tap", None)
+            if callable(tap):
+                pos = event.position()
+                tap(pos.x(), pos.y(), time.monotonic() - self._press_time >= 0.48)
+        self._press_pos = None
+        self._win_pos = None
+        self._dragged = False
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if not self._event_is_opaque(event) or event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._stop_travel_for_interaction()
+        end = getattr(self.owner, "_end_chibi_motion_surface", None)
+        if callable(end):
+            end(self.pos(), immediate=True)
+        signal = getattr(self.owner, "conversation_requested", None)
+        if signal is not None:
+            signal.emit()
+        event.accept()
+
+    def wheelEvent(self, event):
+        if not self._event_is_opaque(event):
+            return
+        self._stop_travel_for_interaction()
+        end = getattr(self.owner, "_end_chibi_motion_surface", None)
+        if callable(end):
+            end(self.pos(), immediate=True)
+        scale = getattr(self.owner, "scale", None)
+        if callable(scale):
+            scale(1.08 if event.angleDelta().y() > 0 else 1 / 1.08)
+        event.accept()
+
+    def moveEvent(self, event):
+        schedule = getattr(self.owner, "_schedule_bubble_reposition", None)
+        if callable(schedule):
+            schedule(immediate=False)
+        super().moveEvent(event)
+
+
 class Live2DWindow(QWidget):
     conversation_requested = Signal()
+    _chibi_frame_received = Signal(int, int, int, bytes)
 
     _WM_ENTERSIZEMOVE = 0x0231
     _WM_EXITSIZEMOVE = 0x0232
@@ -2809,9 +3023,11 @@ class Live2DWindow(QWidget):
     _HIT_MASK_MOTION_REFRESH_MS = 500
     _FULL_MOTION_MOODS = frozenset({"ignite", "smile", "watch", "cute"})
 
-    def __init__(self, url: str, *, check: bool = False, screenshot: Path | None = None, data_root: Path = DATA_ROOT):
+    def __init__(self, url: str, *, check: bool = False, screenshot: Path | None = None,
+                 data_root: Path = DATA_ROOT, asset_server=None):
         super().__init__()
         self._url = url
+        self._asset_server = asset_server
         self.check = check
         self.screenshot = screenshot
         self.ready = False
@@ -2886,6 +3102,16 @@ class Live2DWindow(QWidget):
         self._system_move_guard_timer.setInterval(self._SYSTEM_MOVE_GUARD_MS)
         self._system_move_guard_timer.timeout.connect(self._clear_system_move_pending)
         self._drag_optimizing = False
+        self._chibi_motion_overlay: _ChibiMotionOverlay | None = None
+        self._chibi_motion_active = False
+        self._chibi_motion_mode = ""
+        self._chibi_stream_id = 0
+        self._chibi_stream_seq = 0
+        self._chibi_motion_final_pos: QPoint | None = None
+        self._chibi_motion_settle_timer = QTimer(self)
+        self._chibi_motion_settle_timer.setSingleShot(True)
+        self._chibi_motion_settle_timer.setInterval(60)
+        self._chibi_motion_settle_timer.timeout.connect(self._finish_chibi_motion_handoff)
         self._mood_sync_generation = 0
         self.state = {}
         self.current_mood = "idle"
@@ -2942,6 +3168,13 @@ class Live2DWindow(QWidget):
         self.overlay_toggle_hotkey = ""
         self._registered_hotkey_hwnd = 0
         self._registered_hotkey_spec = ""
+        self._chibi_frame_received.connect(self._apply_chibi_stream_frame)
+        set_frame_handler = getattr(asset_server, "set_chibi_frame_handler", None)
+        if callable(set_frame_handler):
+            try:
+                set_frame_handler(self._on_chibi_frame_from_server)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
         if not check:
             prefs_ini = QSettings(str(data_root / "preferences.ini"), QSettings.Format.IniFormat)
             raw_ct = prefs_ini.value("overlay_click_through", False)
@@ -3053,6 +3286,146 @@ class Live2DWindow(QWidget):
         _apply_click_through_win32(self, next_state)
         return next_state
 
+    def _on_chibi_frame_from_server(self, stream_id: int, width: int, height: int, data: bytes):
+        if stream_id == getattr(self, "_chibi_stream_id", 0):
+            self._chibi_frame_received.emit(stream_id, width, height, data)
+
+    def _chibi_motion_overlay_available(self) -> bool:
+        return getattr(self, "_asset_server", None) is not None and not getattr(self, "check", False)
+
+    def _is_chibi_motion_overlay_active(self) -> bool:
+        return bool(getattr(self, "_chibi_motion_active", False))
+
+    def _chibi_visual_pos(self) -> QPoint:
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if Live2DWindow._is_chibi_motion_overlay_active(self) and overlay is not None:
+            return QPoint(overlay.pos())
+        return QPoint(self.pos())
+
+    def _visual_geometry(self) -> QRect:
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if self._is_chibi_motion_overlay_active() and overlay is not None and overlay.isVisible():
+            return overlay.frameGeometry()
+        return self.frameGeometry()
+
+    def _chibi_stream_pixel_size(self) -> tuple[int, int]:
+        try:
+            dpr = float(self.devicePixelRatioF() or 1.0)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            dpr = 1.0
+        w = max(1, round(self.width() * dpr))
+        h = max(1, round(self.height() * dpr))
+        long_edge = max(w, h)
+        if long_edge > 640:
+            scale = 640 / long_edge
+            w = max(1, round(w * scale))
+            h = max(1, round(h * scale))
+        return w, h
+
+    def _begin_chibi_motion_surface(self, mode: str) -> bool:
+        if (getattr(self, "form", "") != "chibi" or not getattr(self, "ready", False)
+                or not self._chibi_motion_overlay_available()):
+            return False
+        timer = getattr(self, "_chibi_motion_settle_timer", None)
+        if timer is not None:
+            timer.stop()
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if self._is_chibi_motion_overlay_active() and overlay is not None:
+            self._chibi_motion_mode = mode
+            overlay.set_interaction_mode(mode)
+            return True
+        if overlay is None:
+            overlay = _ChibiMotionOverlay(self)
+            self._chibi_motion_overlay = overlay
+        overlay.set_always_on_top(bool(getattr(self, "always_on_top", True)))
+        overlay.setGeometry(self.geometry())
+        overlay.set_interaction_mode(mode)
+        try:
+            frame = self.view.grab().toImage()
+            if frame is not None and not frame.isNull():
+                overlay.set_frame(frame)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        overlay.show()
+        overlay.repaint()
+        self._chibi_stream_seq = max(0, int(getattr(self, "_chibi_stream_seq", 0))) + 1
+        self._chibi_stream_id = self._chibi_stream_seq
+        pw, ph = self._chibi_stream_pixel_size()
+        self.command("setChibiFrameStream", self._chibi_stream_id, pw, ph)
+        self._chibi_motion_active = True
+        self._chibi_motion_mode = mode
+        for name in ("_hit_test_timer", "_hit_mask_motion_timer", "_health_check_timer"):
+            motion_timer = getattr(self, name, None)
+            if motion_timer is not None:
+                motion_timer.stop()
+        if mode == "travel":
+            self._set_pet_click_through(True)
+        self.setWindowOpacity(0.0)
+        return True
+
+    def _apply_chibi_stream_frame(self, stream_id: int, width: int, height: int, data: bytes):
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if (not self._is_chibi_motion_overlay_active() or stream_id != getattr(self, "_chibi_stream_id", 0)
+                or overlay is None or width <= 0 or height <= 0 or len(data) != width * height * 4):
+            return
+        image = QImage(data, width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+        overlay.set_frame(image)
+
+    def _pause_travel_for_overlay_interaction(self):
+        life = getattr(self, "life", None)
+        stop = getattr(life, "stop", None)
+        if callable(stop):
+            stop(end_motion_surface=False)
+
+    def _end_chibi_motion_surface(self, final_pos: QPoint | None = None, *, immediate: bool = False) -> None:
+        timer = getattr(self, "_chibi_motion_settle_timer", None)
+        if not self._is_chibi_motion_overlay_active() and (timer is None or not timer.isActive()):
+            return
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        target = QPoint(final_pos) if final_pos is not None else (
+            QPoint(overlay.pos()) if overlay is not None else QPoint(self.pos())
+        )
+        self._chibi_stream_id = 0
+        self.command("setChibiFrameStream", 0, 0, 0)
+        self._chibi_motion_active = False
+        self._chibi_motion_mode = ""
+        self._chibi_motion_final_pos = target
+        self.setWindowOpacity(0.0)
+        if self.pos() != target:
+            self.move(target)
+        if immediate:
+            self._finish_chibi_motion_handoff()
+        elif timer is not None:
+            timer.start(60)
+
+    def _finish_chibi_motion_handoff(self):
+        if self._is_chibi_motion_overlay_active():
+            return
+        timer = getattr(self, "_chibi_motion_settle_timer", None)
+        if timer is not None:
+            timer.stop()
+        self.setWindowOpacity(1.0)
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if overlay is not None:
+            overlay.hide()
+        sync_timer = getattr(self, "_sync_hit_test_timer", None)
+        if callable(sync_timer):
+            sync_timer()
+        sync_click = getattr(self, "_sync_hit_click_through", None)
+        if callable(sync_click):
+            sync_click()
+        sync_motion = getattr(self, "_sync_hit_mask_motion_timer", None)
+        if callable(sync_motion):
+            sync_motion(getattr(self, "current_mood", "idle"))
+        refresh = getattr(self, "_schedule_hit_mask_refresh", None)
+        if callable(refresh):
+            refresh(150, force=True)
+        self._schedule_bubble_reposition(immediate=True)
+        if getattr(self, "isVisible", lambda: False)() and not getattr(self, "check", False):
+            timer = getattr(self, "_position_save_timer", None)
+            if timer is not None:
+                timer.start()
+
     def _is_desktop_menu_open(self) -> bool:
         menu = getattr(self, "desktop_menu", None)
         if not _is_qt_alive(menu):
@@ -3106,7 +3479,9 @@ class Live2DWindow(QWidget):
         return want_ct
 
     def _poll_hit_region(self) -> None:
-        if getattr(self, "check", False) or not self.isVisible():
+        if (getattr(self, "check", False) or not self.isVisible()
+                or Live2DWindow._is_chibi_moving(self)
+                or Live2DWindow._is_chibi_motion_overlay_active(self)):
             return
         pos = self._cursor_global_pos()
         self._sync_hit_click_through(pos)
@@ -3267,6 +3642,8 @@ class Live2DWindow(QWidget):
         self._recover_renderer("WebEngine 渲染进程退出", pending_mood=getattr(self, "current_mood", "idle"))
 
     def _recover_renderer(self, reason: str, *, pending_mood: str | None = None) -> bool:
+        if Live2DWindow._is_chibi_motion_overlay_active(self):
+            self._end_chibi_motion_surface(immediate=True)
         self._hit_mask = None
         Live2DWindow._stop_hit_testing(self)
         if getattr(self, "check", False):
@@ -3312,7 +3689,9 @@ class Live2DWindow(QWidget):
         return True
 
     def _probe_renderer_health(self, mood: str) -> None:
-        if getattr(self, "check", False) or getattr(self, "_recovering", False):
+        if (getattr(self, "check", False) or getattr(self, "_recovering", False)
+                or Live2DWindow._is_chibi_moving(self)
+                or Live2DWindow._is_chibi_motion_overlay_active(self)):
             return
         view = getattr(self, "view", None)
         page = view.page() if view is not None and callable(getattr(view, "page", None)) else None
@@ -3333,7 +3712,9 @@ class Live2DWindow(QWidget):
         )
 
     def _on_health_probe(self, raw, *, seq: int, mood: str) -> None:
-        if seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False) or getattr(self, "check", False):
+        if (seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False)
+                or getattr(self, "check", False) or Live2DWindow._is_chibi_moving(self)
+                or Live2DWindow._is_chibi_motion_overlay_active(self)):
             return
         if not isinstance(raw, str) or not raw:
             self._recover_renderer("Live2D 渲染脚本无响应", pending_mood=mood)
@@ -3364,6 +3745,8 @@ class Live2DWindow(QWidget):
             or getattr(self, "check", False)
             or not self.isVisible()
             or self._is_drag_in_progress()
+            or Live2DWindow._is_chibi_moving(self)
+            or Live2DWindow._is_chibi_motion_overlay_active(self)
         ):
             return
         before = getattr(self, "_health_check_frames", None)
@@ -3385,7 +3768,9 @@ class Live2DWindow(QWidget):
         )
 
     def _on_frame_progress(self, raw, *, seq: int, before: int, mood: str) -> None:
-        if seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False) or getattr(self, "check", False):
+        if (seq != getattr(self, "_health_check_seq", 0) or getattr(self, "_recovering", False)
+                or getattr(self, "check", False) or Live2DWindow._is_chibi_moving(self)
+                or Live2DWindow._is_chibi_motion_overlay_active(self)):
             return
         if not self.isVisible() or self._is_drag_in_progress():
             return
@@ -3814,12 +4199,22 @@ class Live2DWindow(QWidget):
         if self._game_hwnd and self._game_hwnd != ctypes.windll.user32.GetForegroundWindow():
             return
         # A resolution or monitor change can leave the avatar outside the desktop.
-        if not any(s.geometry().contains(self.frameGeometry().center()) for s in QApplication.screens()):
+        visual_geo = self._visual_geometry()
+        if not any(s.geometry().contains(visual_geo.center()) for s in QApplication.screens()):
             area = QApplication.primaryScreen().availableGeometry()
-            self.move(max(area.left(), area.right() - self.width() - 35),
-                      max(area.top(), area.bottom() - self.height() - 35))
+            target = QPoint(max(area.left(), area.right() - self.width() - 35),
+                            max(area.top(), area.bottom() - self.height() - 35))
+            if self._is_chibi_motion_overlay_active() and self._chibi_motion_overlay is not None:
+                self._chibi_motion_overlay.move(target)
+            else:
+                self.move(target)
         if self.always_on_top and not self.game_compatibility:
-            for widget in (self, self.speech_bubble, self.live_watch_bar):
+            widgets = (
+                self._chibi_motion_overlay if self._is_chibi_motion_overlay_active() else self,
+                self.speech_bubble,
+                self.live_watch_bar,
+            )
+            for widget in widgets:
                 _raise_topmost_noactivate(widget)
         if self.ready:
             self.view.update()
@@ -3998,57 +4393,13 @@ class Live2DWindow(QWidget):
             if getattr(self, "_hit_mask_force_refresh", False):
                 self._schedule_hit_mask_refresh(0, force=True)
 
-    def _logical_to_native_pos(self, target: QPoint) -> tuple[int, int] | None:
-        """Scale monitor-local offsets only. Let Qt handle a change of DPI."""
-        current_screen = self.screen() if callable(getattr(self, "screen", None)) else None
-        target_screen = None
-        if QApplication.instance() is not None:
-            screen_at = getattr(QApplication, "screenAt", None)
-            if callable(screen_at):
-                center = target
-                if callable(getattr(self, "width", None)) and callable(getattr(self, "height", None)):
-                    center = target + QPoint(self.width() // 2, self.height() // 2)
-                target_screen = screen_at(center)
-            target_screen = target_screen or current_screen or QApplication.primaryScreen()
-        else:
-            target_screen = current_screen
-        if target_screen is None:
-            return target.x(), target.y()
-        ratio = float(target_screen.devicePixelRatio() or 1.0)
-        if current_screen is not None and current_screen is not target_screen:
-            if abs(float(current_screen.devicePixelRatio() or 1.0) - ratio) > 1e-3:
-                return None
-        origin = target_screen.geometry().topLeft()
-        return (origin.x() + round((target.x() - origin.x()) * ratio),
-                origin.y() + round((target.y() - origin.y()) * ratio))
-
     def _move_chibi_window(self, target: QPoint) -> None:
-        """Move the animated chibi window without forcing the transparent
-        WebEngine surface through a redraw on every step. Some GPUs otherwise
-        flash the whole window while the animation keeps rendering."""
         target = QPoint(target)
-        if sys.platform == "win32" and ctypes is not None:
-            try:
-                native = self._logical_to_native_pos(target)
-                hwnd = int(self.winId())
-                if hwnd and native is not None:
-                    set_pos = ctypes.windll.user32.SetWindowPos
-                    wintypes = getattr(ctypes, "wintypes", None)
-                    if wintypes is not None:
-                        _configure_win32_fn(
-                            set_pos,
-                            [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                             ctypes.c_int, ctypes.c_int, wintypes.UINT],
-                            wintypes.BOOL,
-                        )
-                    set_pos(
-                        hwnd, 0, native[0], native[1], 0, 0,
-                        _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_NOREDRAW,
-                    )
-                    return
-            except Exception:
-                pass
-        self.move(target)
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if Live2DWindow._is_chibi_motion_overlay_active(self) and overlay is not None:
+            overlay.move(target)
+        else:
+            self.move(target)
 
     def _move_drag_window(self, target: QPoint) -> None:
         if getattr(self, "form", "") == "chibi":
@@ -4180,6 +4531,9 @@ class Live2DWindow(QWidget):
         button = event.button()
         if button not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             return
+        settle_timer = getattr(self, "_chibi_motion_settle_timer", None)
+        if settle_timer is not None and settle_timer.isActive():
+            self._finish_chibi_motion_handoff()
         if Live2DWindow._ignore_transparent_event(self, event):
             return
         if button == Qt.MouseButton.LeftButton:
@@ -4217,6 +4571,12 @@ class Live2DWindow(QWidget):
                 self.dragged = True
                 if getattr(self, "form", "") == "chibi":
                     self.set_mood("lift")
+                    begin_surface = getattr(self, "_begin_chibi_motion_surface", None)
+                    started_overlay = bool(begin_surface("drag")) if callable(begin_surface) else False
+                    if not started_overlay:
+                        begin_opt = getattr(self, "_begin_drag_optimization", None)
+                        if begin_opt is not None:
+                            begin_opt()
                 else:
                     if self._start_system_move():
                         return
@@ -4256,10 +4616,13 @@ class Live2DWindow(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             chibi_drag = self.dragged and getattr(self, "form", "") == "chibi"
+            final_pos = None
             if self.dragged:
                 flush_move = getattr(self, "_flush_pending_drag_move", None)
                 if flush_move is not None:
                     flush_move()
+                if chibi_drag:
+                    final_pos = self._chibi_visual_pos()
                 if getattr(self, "current_mood", "") == "lift":
                     self.set_mood(self.life.task or "idle")
                     self.command("holdTask", self.life.task)
@@ -4272,8 +4635,11 @@ class Live2DWindow(QWidget):
             self.window_position = None
             self.dragged = False
             if chibi_drag:
-                self._sync_hit_mask_motion_timer(self.current_mood)
-                self._schedule_hit_mask_refresh(150, force=True)
+                if self._is_chibi_motion_overlay_active():
+                    self._end_chibi_motion_surface(final_pos)
+                else:
+                    self._sync_hit_mask_motion_timer(self.current_mood)
+                    self._schedule_hit_mask_refresh(150, force=True)
             if not getattr(self, "_system_move_active", False):
                 end_opt = getattr(self, "_end_drag_optimization", None)
                 if end_opt is not None:
@@ -4308,6 +4674,9 @@ class Live2DWindow(QWidget):
         super().leaveEvent(event)
 
     def hideEvent(self, event):
+        settle_timer = getattr(self, "_chibi_motion_settle_timer", None)
+        if self._is_chibi_motion_overlay_active() or (settle_timer is not None and settle_timer.isActive()):
+            self._end_chibi_motion_surface(immediate=True)
         if hasattr(self, "_overlay_retry"):
             self._overlay_retry.stop()
             self._game_hwnd = 0
@@ -4411,6 +4780,8 @@ class Live2DWindow(QWidget):
         if form not in self.state.get("availableForms", ["live2d"]):
             return
         self._clear_drag_state()
+        if self._is_chibi_motion_overlay_active() or self._chibi_motion_settle_timer.isActive():
+            self._end_chibi_motion_surface(immediate=True)
         if self.form == "chibi":
             self.life.deactivate()
         self._form_widths[self.form] = self.width()
@@ -4477,6 +4848,9 @@ class Live2DWindow(QWidget):
             self.speech_bubble.set_always_on_top(enabled)
         if self.live_watch_bar is not None:
             self.live_watch_bar.set_always_on_top(enabled)
+        overlay = getattr(self, "_chibi_motion_overlay", None)
+        if overlay is not None:
+            overlay.set_always_on_top(bool(enabled))
         self.settings.setValue("always_on_top", enabled)
         self.settings.sync()
 
@@ -5592,7 +5966,10 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
     try:
         if live2d_enabled:
             try:
-                window = Live2DWindow(server.url, check=check, screenshot=screenshot, data_root=data_root)
+                window = Live2DWindow(
+                    server.url, check=check, screenshot=screenshot, data_root=data_root,
+                    asset_server=server,
+                )
             except (ValueError, OSError):
                 if check:
                     raise
@@ -5648,6 +6025,8 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         if window is not None:
             window.conversation_window = None
             try:
+                if getattr(window, "_chibi_motion_overlay", None) is not None:
+                    window._chibi_motion_overlay.close()
                 window._foreground_timer.stop()
                 if window.screen_companion is not None:
                     window.screen_companion.stop()
@@ -5680,6 +6059,12 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         del conv, window
         gc.collect()
         if server is not None:
+            clear_handler = getattr(server, "set_chibi_frame_handler", None)
+            if callable(clear_handler):
+                try:
+                    clear_handler(None)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
             if server_started:
                 server.close()
             else:

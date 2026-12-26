@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QImage, QMouseEvent
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -19,6 +19,7 @@ from fireflyccw.conversation.window import ConversationWindow
 from fireflyccw.desktop import (
     FireflySpeechBubble,
     Live2DWindow,
+    _ChibiMotionOverlay,
     _BubbleCanvas,
     _apply_click_through_win32,
     _configure_webengine_memory,
@@ -516,8 +517,12 @@ def test_chibi_drag_keeps_rendering_while_moving():
         owner._schedule_drag_move(QPoint(122, 122))
 
     assert owner.dragged is True
-    assert owner._drag_optimizing is False
-    assert events == [("command", "setMood", ("lift",))]
+    assert owner._drag_optimizing is True
+    assert events == [
+        ("command", "setMood", ("lift",)),
+        ("updates", False),
+        ("command", "setPaused", (True,)),
+    ]
     view.update.assert_not_called()
     assert not owner._hit_mask_motion_timer.isActive()
     owner._schedule_hit_mask_refresh.assert_not_called()
@@ -555,46 +560,34 @@ def test_chibi_release_schedules_one_settled_mask():
     assert window._hit_mask_force_refresh
 
 
-def test_chibi_window_move_skips_redraw_on_windows():
-    if sys.platform != "win32":
-        return
-    set_pos = Mock(return_value=1)
-    owner = SimpleNamespace(
-        winId=lambda: 4242,
-        move=Mock(),
-    )
-    _bind_live2d_methods(owner, "_move_chibi_window", "_logical_to_native_pos")
-    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=SimpleNamespace(SetWindowPos=set_pos)))
-    with patch("fireflyccw.desktop.ctypes", fake_ctypes), patch.object(QApplication, "instance", return_value=None):
-        owner._move_chibi_window(QPoint(321, 123))
-    args = set_pos.call_args.args
-    assert args[0] == 4242
-    assert args[2:6] == (321, 123, 0, 0)
-    assert args[6] & 0x0008  # SWP_NOREDRAW
-    owner.move.assert_not_called()
+def test_chibi_motion_overlay_is_raster_and_paints_frames():
+    app = _app()
+    owner = QWidget()
+    owner.always_on_top = True
+    overlay = _ChibiMotionOverlay(owner)
+    try:
+        overlay.resize(32, 24)
+        image = QImage(8, 6, QImage.Format.Format_RGBA8888)
+        image.fill(0xFF336699)
+        overlay.set_frame(image)
+        overlay.show()
+        app.processEvents()
+        assert overlay.windowHandle().surfaceType().name == "RasterSurface"
+        assert not overlay.findChildren(type(overlay))
+    finally:
+        overlay.close()
+        owner.close()
 
 
-def test_chibi_move_scales_monitor_offsets_and_uses_qt_for_dpi_change():
-    _app()
-    screen = SimpleNamespace(geometry=lambda: QRect(-1920, 240, 1280, 720), devicePixelRatio=lambda: 1.5)
-    owner = SimpleNamespace(
-        winId=lambda: 4242, move=Mock(), screen=lambda: screen, width=lambda: 240, height=lambda: 168,
-    )
-    _bind_live2d_methods(owner, "_move_chibi_window", "_logical_to_native_pos")
-    set_pos = Mock(return_value=1)
-    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=SimpleNamespace(SetWindowPos=set_pos)))
-    with patch("fireflyccw.desktop.sys.platform", "win32"), patch("fireflyccw.desktop.ctypes", fake_ctypes), \
-            patch.object(QApplication, "screenAt", return_value=screen) as screen_at:
-        owner._move_chibi_window(QPoint(-1720, 320))
-        screen_at.assert_called_once_with(QPoint(-1600, 404))
-        set_pos.assert_called_once_with(4242, 0, -1620, 360, 0, 0, 0x001D)
-        owner.move.assert_not_called()
-
-        screen_at.return_value = SimpleNamespace(devicePixelRatio=lambda: 1.0, geometry=lambda: QRect(0, 0, 1920, 1080))
-        owner._move_chibi_window(QPoint(-60, 320))
-        assert screen_at.call_args.args == (QPoint(60, 404),)
-        assert set_pos.call_count == 1
-        owner.move.assert_called_once_with(QPoint(-60, 320))
+def test_chibi_motion_move_uses_overlay_and_qt_fallback():
+    overlay = Mock()
+    owner = SimpleNamespace(_chibi_motion_overlay=overlay, _chibi_motion_active=True, move=Mock())
+    _bind_live2d_methods(owner, "_move_chibi_window")
+    owner._move_chibi_window(QPoint(321, 123))
+    overlay.move.assert_called_once_with(QPoint(321, 123))
+    owner._chibi_motion_active = False
+    owner._move_chibi_window(QPoint(10, 20))
+    owner.move.assert_called_once_with(QPoint(10, 20))
 
 
 def test_click_through_frame_change_suppresses_redraw():
@@ -604,7 +597,7 @@ def test_click_through_frame_change_suppresses_redraw():
         _apply_click_through_win32(SimpleNamespace(winId=lambda: 4242), True)
     flags = user32.SetWindowPos.call_args.args[-1]
     assert flags & 0x0020  # SWP_FRAMECHANGED
-    assert flags & 0x0008  # SWP_NOREDRAW
+    assert not flags & 0x0008  # SWP_NOREDRAW
 
 
 def test_chibi_life_places_window_through_shared_mover():
@@ -704,7 +697,7 @@ def test_live2d_move_event_throttles_bubble_reposition():
 
 
 def test_live2d_native_sizemove_pauses_and_resumes_view_updates():
-    if sys.platform != "win32":
+    if sys.platform != "win32" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         return
     import ctypes.wintypes
 
