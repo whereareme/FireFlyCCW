@@ -26,6 +26,7 @@ _WS_EX_LAYERED = 0x00080000
 _WS_EX_NOACTIVATE = 0x08000000
 _SWP_NOSIZE = 0x0001
 _SWP_NOMOVE = 0x0002
+_SWP_NOREDRAW = 0x0008
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _SWP_FRAMECHANGED = 0x0020
@@ -123,7 +124,7 @@ def _apply_click_through_win32(widget, enabled: bool) -> None:
                 0,
                 0,
                 0,
-                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_FRAMECHANGED | _SWP_NOREDRAW,
             )
     except Exception:
         pass
@@ -2795,6 +2796,7 @@ class Live2DWindow(QWidget):
     _FOCUS_THROTTLE_MS = 33
     _GLOBAL_FOCUS_POLL_MS = 50
     _DRAG_MOVE_COALESCE_MS = 8
+    _CHIBI_DRAG_MOVE_COALESCE_MS = 16
     _BUBBLE_REPOSITION_MS = 16
     _SYSTEM_MOVE_GUARD_MS = 120
     _HEALTH_CHECK_DELAY_MS = 1200
@@ -3113,11 +3115,14 @@ class Live2DWindow(QWidget):
         low_load = getattr(self, "_low_load", False)
         # The resting chibi leans sideways. Only resample its outline while
         # the pointer is close enough to interact with it.
-        if getattr(self, "form", "") == "chibi" and self.current_mood == "idle":
+        if (getattr(self, "form", "") == "chibi" and self.current_mood == "idle"
+                and not Live2DWindow._defer_chibi_refresh(self, "idle")):
             near = near_rect.contains(pos)
             if near != self._hit_mask_motion_timer.isActive():
                 if near:
-                    self._request_hit_mask(force=True)
+                    refresh = getattr(self, "_hit_mask_refresh_timer", None)
+                    if refresh is None or not refresh.isActive():
+                        self._request_hit_mask(force=True)
                     self._hit_mask_motion_timer.start()
                 else:
                     self._hit_mask_motion_timer.stop()
@@ -3166,6 +3171,12 @@ class Live2DWindow(QWidget):
             timer.start(max(0, int(delay_ms)))
 
     def _request_hit_mask(self, *, force: bool | None = None) -> None:
+        if Live2DWindow._is_chibi_moving(self) or (
+            getattr(self, "form", "") == "chibi" and getattr(self, "current_mood", "") == "lift"
+        ):
+            if force:
+                self._hit_mask_force_refresh = True
+            return
         is_dragging = getattr(self, "_is_drag_in_progress", None)
         if (
             getattr(self, "check", False)
@@ -3208,6 +3219,9 @@ class Live2DWindow(QWidget):
         timer = getattr(self, "_hit_mask_motion_timer", None)
         if timer is None:
             return
+        if Live2DWindow._defer_chibi_refresh(self, mood):
+            timer.stop()
+            return
         if (
             (mood in Live2DWindow._FULL_MOTION_MOODS
              or (getattr(self, "form", "") == "chibi" and mood != "idle"))
@@ -3220,9 +3234,9 @@ class Live2DWindow(QWidget):
         else:
             timer.stop()
 
-    def _refresh_mood_hit_mask(self, mood: str) -> None:
+    def _refresh_mood_hit_mask(self, mood: str, *, schedule_refresh: bool = True) -> None:
         schedule = getattr(self, "_schedule_hit_mask_refresh", None)
-        if schedule is not None:
+        if schedule_refresh and schedule is not None:
             schedule(300, force=True)
         sync_motion = getattr(self, "_sync_hit_mask_motion_timer", None)
         if sync_motion is not None:
@@ -3454,9 +3468,11 @@ class Live2DWindow(QWidget):
 
     def set_mood(self, mood: str):
         life = getattr(self, "life", None)
+        stopped_motion = False
         if life:
             life.postpone()
         if life and life.mode and mood not in STRIDES and mood not in DOCKS | {"sit"}:
+            stopped_motion = life.mode in TRAVEL or life.mode in DOCKS
             life.stop()
         self._mood_sync_generation = getattr(self, "_mood_sync_generation", 0) + 1
         self.current_mood = mood
@@ -3485,7 +3501,8 @@ class Live2DWindow(QWidget):
             probe = getattr(self, "_probe_renderer_health", None)
             if callable(probe):
                 probe(mood)
-        if view is not None and callable(getattr(view, "update", None)):
+        defer_refresh = Live2DWindow._defer_chibi_refresh(self, mood)
+        if not defer_refresh and view is not None and callable(getattr(view, "update", None)):
             view.update()
         menu = getattr(self, "desktop_menu", None)
         if menu is not None:
@@ -3493,7 +3510,8 @@ class Live2DWindow(QWidget):
                 menu.sync_mood(mood)
             except RuntimeError:
                 pass
-        Live2DWindow._refresh_mood_hit_mask(self, mood)
+        # ChibiLife.stop() and drag release schedule their own settling pass.
+        Live2DWindow._refresh_mood_hit_mask(self, mood, schedule_refresh=not (defer_refresh or stopped_motion))
 
     def set_lip_sync_level(self, level: float):
         self.command("setLipSyncLevel", level)
@@ -3674,9 +3692,6 @@ class Live2DWindow(QWidget):
         if update_mirror is not None:
             update_mirror()
         self._schedule_bubble_reposition(immediate=True)
-        reposition_bar = getattr(self, "_reposition_live_watch_bar", None)
-        if reposition_bar is not None:
-            reposition_bar()
         if getattr(self, "ready", False):
             self._schedule_hit_mask_refresh(150, force=True)
         super().resizeEvent(event)
@@ -3686,7 +3701,6 @@ class Live2DWindow(QWidget):
         if update_mirror is not None:
             update_mirror()
         self._schedule_bubble_reposition(immediate=False)
-        self._reposition_live_watch_bar()
         if not self.check and self.isVisible():
             self._position_save_timer.start()
         super().moveEvent(event)
@@ -3821,6 +3835,16 @@ class Live2DWindow(QWidget):
             or getattr(self, "_drag_optimizing", False)
         )
 
+    def _is_chibi_moving(self) -> bool:
+        return (getattr(self, "form", "") == "chibi"
+                and getattr(getattr(self, "life", None), "mode", "") in TRAVEL)
+
+    def _defer_chibi_refresh(self, mood: str) -> bool:
+        return getattr(self, "form", "") == "chibi" and (
+            mood in STRIDES or mood == "lift" or Live2DWindow._is_chibi_moving(self)
+            or Live2DWindow._is_drag_in_progress(self)
+        )
+
     def _cancel_pending_focus(self):
         self._pending_focus = None
         timer = getattr(self, "_focus_timer", None)
@@ -3887,6 +3911,7 @@ class Live2DWindow(QWidget):
         if (
             getattr(self, "mouse_follow_range", DEFAULT_MOUSE_FOLLOW_RANGE) == 0
             or not getattr(self, "ready", False)
+            or Live2DWindow._is_chibi_moving(self)
             or not self.isVisible()
             or self._is_drag_in_progress()
         ):
@@ -3973,18 +3998,81 @@ class Live2DWindow(QWidget):
             if getattr(self, "_hit_mask_force_refresh", False):
                 self._schedule_hit_mask_refresh(0, force=True)
 
+    def _logical_to_native_pos(self, target: QPoint) -> tuple[int, int] | None:
+        """Scale monitor-local offsets only. Let Qt handle a change of DPI."""
+        current_screen = self.screen() if callable(getattr(self, "screen", None)) else None
+        target_screen = None
+        if QApplication.instance() is not None:
+            screen_at = getattr(QApplication, "screenAt", None)
+            if callable(screen_at):
+                center = target
+                if callable(getattr(self, "width", None)) and callable(getattr(self, "height", None)):
+                    center = target + QPoint(self.width() // 2, self.height() // 2)
+                target_screen = screen_at(center)
+            target_screen = target_screen or current_screen or QApplication.primaryScreen()
+        else:
+            target_screen = current_screen
+        if target_screen is None:
+            return target.x(), target.y()
+        ratio = float(target_screen.devicePixelRatio() or 1.0)
+        if current_screen is not None and current_screen is not target_screen:
+            if abs(float(current_screen.devicePixelRatio() or 1.0) - ratio) > 1e-3:
+                return None
+        origin = target_screen.geometry().topLeft()
+        return (origin.x() + round((target.x() - origin.x()) * ratio),
+                origin.y() + round((target.y() - origin.y()) * ratio))
+
+    def _move_chibi_window(self, target: QPoint) -> None:
+        """Move the animated chibi window without forcing the transparent
+        WebEngine surface through a redraw on every step. Some GPUs otherwise
+        flash the whole window while the animation keeps rendering."""
+        target = QPoint(target)
+        if sys.platform == "win32" and ctypes is not None:
+            try:
+                native = self._logical_to_native_pos(target)
+                hwnd = int(self.winId())
+                if hwnd and native is not None:
+                    set_pos = ctypes.windll.user32.SetWindowPos
+                    wintypes = getattr(ctypes, "wintypes", None)
+                    if wintypes is not None:
+                        _configure_win32_fn(
+                            set_pos,
+                            [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_int, wintypes.UINT],
+                            wintypes.BOOL,
+                        )
+                    set_pos(
+                        hwnd, 0, native[0], native[1], 0, 0,
+                        _SWP_NOSIZE | _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_NOREDRAW,
+                    )
+                    return
+            except Exception:
+                pass
+        self.move(target)
+
+    def _move_drag_window(self, target: QPoint) -> None:
+        if getattr(self, "form", "") == "chibi":
+            self._move_chibi_window(target)
+        else:
+            self.move(target)
+
     def _schedule_drag_move(self, target: QPoint):
         now = time.monotonic()
         elapsed_ms = (now - getattr(self, "_last_drag_move_at", 0.0)) * 1000.0
         timer = getattr(self, "_drag_move_timer", None)
-        if timer is None or (not timer.isActive() and elapsed_ms >= self._DRAG_MOVE_COALESCE_MS):
+        move = getattr(self, "_move_drag_window", None)
+        if move is None:
+            move = self.move
+        interval = (self._CHIBI_DRAG_MOVE_COALESCE_MS if getattr(self, "form", "") == "chibi"
+                    else self._DRAG_MOVE_COALESCE_MS)
+        if timer is None or (not timer.isActive() and elapsed_ms >= interval):
             self._pending_drag_pos = None
             self._last_drag_move_at = now
-            self.move(target)
+            move(target)
             return
         self._pending_drag_pos = target
         if not timer.isActive():
-            remaining = max(1, int(round(self._DRAG_MOVE_COALESCE_MS - elapsed_ms)))
+            remaining = max(1, int(round(interval - elapsed_ms)))
             timer.start(remaining)
 
     def _flush_pending_drag_move(self):
@@ -3996,12 +4084,16 @@ class Live2DWindow(QWidget):
         if target is None:
             return
         self._last_drag_move_at = time.monotonic()
-        self.move(target)
+        move = getattr(self, "_move_drag_window", None)
+        if move is None:
+            move = self.move
+        move(target)
 
     def _schedule_bubble_reposition(self, *, immediate: bool = False):
         bubble = getattr(self, "speech_bubble", None)
+        bar = getattr(self, "live_watch_bar", None)
         timer = getattr(self, "_bubble_reposition_timer", None)
-        if bubble is None or not bubble.isVisible():
+        if (bubble is None or not bubble.isVisible()) and (bar is None or not bar.isVisible()):
             if timer is not None:
                 timer.stop()
             return
@@ -4010,19 +4102,17 @@ class Live2DWindow(QWidget):
         if immediate or timer is None or (not timer.isActive() and elapsed_ms >= self._BUBBLE_REPOSITION_MS):
             if timer is not None:
                 timer.stop()
-            self._last_bubble_reposition_at = now
-            bubble.reposition()
+            self._flush_bubble_reposition(now)
             return
         if not timer.isActive():
             remaining = max(1, int(round(self._BUBBLE_REPOSITION_MS - elapsed_ms)))
             timer.start(remaining)
 
-    def _flush_bubble_reposition(self):
+    def _flush_bubble_reposition(self, now: float | None = None):
+        self._last_bubble_reposition_at = time.monotonic() if now is None else now
         bubble = getattr(self, "speech_bubble", None)
-        if bubble is None or not bubble.isVisible():
-            return
-        self._last_bubble_reposition_at = time.monotonic()
-        bubble.reposition()
+        if bubble is not None and bubble.isVisible():
+            bubble.reposition()
         reposition_bar = getattr(self, "_reposition_live_watch_bar", None)
         if reposition_bar is not None:
             reposition_bar()
@@ -4165,6 +4255,7 @@ class Live2DWindow(QWidget):
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            chibi_drag = self.dragged and getattr(self, "form", "") == "chibi"
             if self.dragged:
                 flush_move = getattr(self, "_flush_pending_drag_move", None)
                 if flush_move is not None:
@@ -4180,6 +4271,9 @@ class Live2DWindow(QWidget):
             self.press_position = None
             self.window_position = None
             self.dragged = False
+            if chibi_drag:
+                self._sync_hit_mask_motion_timer(self.current_mood)
+                self._schedule_hit_mask_refresh(150, force=True)
             if not getattr(self, "_system_move_active", False):
                 end_opt = getattr(self, "_end_drag_optimization", None)
                 if end_opt is not None:

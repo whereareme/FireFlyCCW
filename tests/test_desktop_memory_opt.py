@@ -9,16 +9,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWidgets import QApplication, QWidget
 
+from fireflyccw.chibi_life import ChibiLife
 from fireflyccw.conversation.window import ConversationWindow
 from fireflyccw.desktop import (
     FireflySpeechBubble,
     Live2DWindow,
     _BubbleCanvas,
+    _apply_click_through_win32,
     _configure_webengine_memory,
     _configure_webengine_profile,
 )
@@ -437,17 +439,242 @@ def test_live2d_drag_fallback_coalesces_high_frequency_moves_and_restores_update
     assert commands == [("setPaused", (True,)), ("setPaused", (False,))]
 
 
+def test_chibi_drag_keeps_rendering_while_moving():
+    _app()
+    events = []
+    moved = []
+    view = Mock()
+    view.setUpdatesEnabled.side_effect = lambda enabled: events.append(("updates", enabled))
+    owner = SimpleNamespace(
+        ready=True,
+        check=False,
+        form="chibi",
+        width=lambda: 240,
+        height=lambda: 168,
+        view=view,
+        speech_bubble=None,
+        press_position=QPoint(10, 10),
+        window_position=QPoint(100, 100),
+        dragged=False,
+        pending_tap=None,
+        tap_timer=_FakeTimer(),
+        _focus_timer=_FakeTimer(),
+        _pending_focus=None,
+        _drag_move_timer=_FakeTimer(),
+        _pending_drag_pos=None,
+        _last_drag_move_at=0.0,
+        _bubble_reposition_timer=_FakeTimer(),
+        _last_bubble_reposition_at=0.0,
+        _position_save_timer=_FakeTimer(),
+        _system_move_active=False,
+        _system_move_pending=False,
+        _system_move_guard_timer=_FakeTimer(),
+        _drag_optimizing=False,
+        _CHIBI_DRAG_MOVE_COALESCE_MS=Live2DWindow._CHIBI_DRAG_MOVE_COALESCE_MS,
+        _BUBBLE_REPOSITION_MS=Live2DWindow._BUBBLE_REPOSITION_MS,
+        _schedule_mood_reset=Mock(),
+        _hit_mask_motion_timer=_FakeTimer(),
+        _schedule_hit_mask_refresh=Mock(),
+        command=lambda method, *args: events.append(("command", method, args)),
+        _move_chibi_window=lambda pos: moved.append(pos),
+        move=lambda pos: events.append(("qt_move", pos)),
+        isVisible=lambda: True,
+        screen=lambda: _FakeScreen(),
+    )
+    _bind_live2d_methods(
+        owner,
+        "set_mood",
+        "_sync_hit_mask_motion_timer",
+        "_is_drag_in_progress",
+        "_cancel_pending_focus",
+        "_clear_system_move_pending",
+        "_begin_drag_optimization",
+        "_end_drag_optimization",
+        "_move_drag_window",
+        "_schedule_drag_move",
+        "_flush_pending_drag_move",
+        "_schedule_bubble_reposition",
+    )
+
+    class _FakeScreen:
+        def availableGeometry(self):
+            return QRect(0, 0, 1920, 1080)
+
+    event = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(10, 10),
+        QPointF(30, 30),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    owner._hit_mask_motion_timer.start()
+    with patch("fireflyccw.desktop.QApplication.screenAt", return_value=None), \
+            patch("fireflyccw.desktop.time.monotonic", return_value=10.0):
+        Live2DWindow.mouseMoveEvent(owner, event)
+        owner._schedule_drag_move(QPoint(121, 121))
+        owner._schedule_drag_move(QPoint(122, 122))
+
+    assert owner.dragged is True
+    assert owner._drag_optimizing is False
+    assert events == [("command", "setMood", ("lift",))]
+    view.update.assert_not_called()
+    assert not owner._hit_mask_motion_timer.isActive()
+    owner._schedule_hit_mask_refresh.assert_not_called()
+    assert owner._drag_move_timer.starts == [16]
+    assert owner._pending_drag_pos == QPoint(122, 122)
+    assert moved == [QPoint(120, 120)]
+
+
+def test_chibi_release_schedules_one_settled_mask():
+    _app()
+
+    class _Window(Live2DWindow):
+        def __init__(self):
+            QWidget.__init__(self)
+            self.form = "chibi"
+            self.ready = True
+            self.dragged = True
+            self.press_position = QPoint(30, 30)
+            self.current_mood = "lift"
+            self.life = SimpleNamespace(mode="", task="", postpone=Mock())
+            self.command = Mock()
+            self._schedule_mood_reset = Mock()
+            self._sync_hit_click_through = Mock()
+            self._hit_mask_refresh_timer = _FakeTimer()
+
+    window = _Window()
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonRelease, QPointF(10, 10), QPointF(30, 30),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+    )
+    window.mouseReleaseEvent(event)
+    assert not window.dragged
+    assert window.current_mood == "idle"
+    assert window._hit_mask_refresh_timer.starts == [150]
+    assert window._hit_mask_force_refresh
+
+
+def test_chibi_window_move_skips_redraw_on_windows():
+    if sys.platform != "win32":
+        return
+    set_pos = Mock(return_value=1)
+    owner = SimpleNamespace(
+        winId=lambda: 4242,
+        move=Mock(),
+    )
+    _bind_live2d_methods(owner, "_move_chibi_window", "_logical_to_native_pos")
+    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=SimpleNamespace(SetWindowPos=set_pos)))
+    with patch("fireflyccw.desktop.ctypes", fake_ctypes), patch.object(QApplication, "instance", return_value=None):
+        owner._move_chibi_window(QPoint(321, 123))
+    args = set_pos.call_args.args
+    assert args[0] == 4242
+    assert args[2:6] == (321, 123, 0, 0)
+    assert args[6] & 0x0008  # SWP_NOREDRAW
+    owner.move.assert_not_called()
+
+
+def test_chibi_move_scales_monitor_offsets_and_uses_qt_for_dpi_change():
+    _app()
+    screen = SimpleNamespace(geometry=lambda: QRect(-1920, 240, 1280, 720), devicePixelRatio=lambda: 1.5)
+    owner = SimpleNamespace(
+        winId=lambda: 4242, move=Mock(), screen=lambda: screen, width=lambda: 240, height=lambda: 168,
+    )
+    _bind_live2d_methods(owner, "_move_chibi_window", "_logical_to_native_pos")
+    set_pos = Mock(return_value=1)
+    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=SimpleNamespace(SetWindowPos=set_pos)))
+    with patch("fireflyccw.desktop.sys.platform", "win32"), patch("fireflyccw.desktop.ctypes", fake_ctypes), \
+            patch.object(QApplication, "screenAt", return_value=screen) as screen_at:
+        owner._move_chibi_window(QPoint(-1720, 320))
+        screen_at.assert_called_once_with(QPoint(-1600, 404))
+        set_pos.assert_called_once_with(4242, 0, -1620, 360, 0, 0, 0x001D)
+        owner.move.assert_not_called()
+
+        screen_at.return_value = SimpleNamespace(devicePixelRatio=lambda: 1.0, geometry=lambda: QRect(0, 0, 1920, 1080))
+        owner._move_chibi_window(QPoint(-60, 320))
+        assert screen_at.call_args.args == (QPoint(60, 404),)
+        assert set_pos.call_count == 1
+        owner.move.assert_called_once_with(QPoint(-60, 320))
+
+
+def test_click_through_frame_change_suppresses_redraw():
+    user32 = SimpleNamespace(GetWindowLongW=Mock(return_value=0), SetWindowLongW=Mock(), SetWindowPos=Mock())
+    fake_ctypes = SimpleNamespace(windll=SimpleNamespace(user32=user32))
+    with patch("fireflyccw.desktop.sys.platform", "win32"), patch("fireflyccw.desktop.ctypes", fake_ctypes):
+        _apply_click_through_win32(SimpleNamespace(winId=lambda: 4242), True)
+    flags = user32.SetWindowPos.call_args.args[-1]
+    assert flags & 0x0020  # SWP_FRAMECHANGED
+    assert flags & 0x0008  # SWP_NOREDRAW
+
+
+def test_chibi_life_places_window_through_shared_mover():
+    moved = []
+    owner = SimpleNamespace(
+        _move_chibi_window=lambda pos: moved.append(pos),
+        move=Mock(),
+    )
+    life = SimpleNamespace(owner=owner, _placed_target=None, _previous_placed=None)
+    ChibiLife._place(life, QPointF(34.6, 78.2))
+    assert moved == [QPoint(35, 78)]
+    assert life._placed_target == QPoint(35, 78)
+    owner.move.assert_not_called()
+
+
+def test_chibi_travel_defers_repaint_mask_and_focus_until_stopped():
+    owner = SimpleNamespace(
+        form="chibi", ready=True, isVisible=lambda: True, view=Mock(), command=Mock(),
+        _schedule_mood_reset=Mock(), _hit_mask_motion_timer=_FakeTimer(),
+        _hit_mask_refresh_timer=_FakeTimer(), _cursor_global_pos=Mock(), mouse_follow_range=1,
+    )
+    _bind_live2d_methods(
+        owner, "set_mood", "_is_drag_in_progress", "_sync_hit_mask_motion_timer",
+        "_request_hit_mask", "_schedule_hit_mask_refresh", "_poll_global_mouse_focus",
+    )
+    life = owner.life = SimpleNamespace(
+        owner=owner, mode="follow", timer=_FakeTimer(), _peek_flipped=False, postpone=Mock(),
+    )
+    life.stop = ChibiLife.stop.__get__(life)
+    owner._hit_mask_motion_timer.start()
+    for mood in ("walkLeft", "runRight"):
+        owner.set_mood(mood)
+        owner.command.assert_called_with("setMood", mood)
+        assert not owner._hit_mask_motion_timer.isActive()
+        owner._request_hit_mask(force=True)
+        owner._poll_global_mouse_focus()
+    owner.view.update.assert_not_called()
+    owner.view.page.assert_not_called()
+    owner._cursor_global_pos.assert_not_called()
+    assert owner._hit_mask_force_refresh
+    assert not owner._hit_mask_refresh_timer.isActive()
+
+    owner.set_mood("idle")
+    assert life.mode == ""
+    owner.view.update.assert_called_once()
+    assert owner._hit_mask_refresh_timer.starts == [150]
+    owner._request_hit_mask()
+    assert "getHitMask(true)" in owner.view.page.return_value.runJavaScript.call_args.args[0]
+    assert not owner._hit_mask_force_refresh
+
+    life.mode = "peek"
+    life.stop()
+    life.stop()
+    assert owner._hit_mask_refresh_timer.starts == [150, 150]
+
+
 def test_live2d_move_event_throttles_bubble_reposition():
     bubble = Mock()
     bubble.isVisible.return_value = True
+    bar = Mock()
+    bar.isVisible.return_value = True
     bubble_timer = _FakeTimer()
     owner = SimpleNamespace(
         speech_bubble=bubble,
+        live_watch_bar=bar,
         _bubble_reposition_timer=bubble_timer,
         _last_bubble_reposition_at=0.0,
         _BUBBLE_REPOSITION_MS=Live2DWindow._BUBBLE_REPOSITION_MS,
     )
-    _bind_live2d_methods(owner, "_schedule_bubble_reposition", "_flush_bubble_reposition")
+    _bind_live2d_methods(owner, "_schedule_bubble_reposition", "_flush_bubble_reposition", "_reposition_live_watch_bar")
 
     with patch("fireflyccw.desktop.time.monotonic", side_effect=[5.0, 5.002, 5.004, 5.006, 5.020, 5.021]):
         owner._schedule_bubble_reposition(immediate=False)
@@ -455,13 +682,24 @@ def test_live2d_move_event_throttles_bubble_reposition():
         owner._schedule_bubble_reposition(immediate=False)
         owner._schedule_bubble_reposition(immediate=False)
         assert bubble.reposition.call_count == 1
+        assert bar.reposition.call_count == 1
         assert bubble_timer.active is True
 
         bubble_timer.active = False
         owner._flush_bubble_reposition()
         assert bubble.reposition.call_count == 2
+        assert bar.reposition.call_count == 2
 
         owner._schedule_bubble_reposition(immediate=True)
+        assert bubble.reposition.call_count == 3
+        assert bar.reposition.call_count == 3
+
+    bubble.isVisible.return_value = False
+    with patch("fireflyccw.desktop.time.monotonic", side_effect=[5.023, 5.040]):
+        owner._schedule_bubble_reposition()
+        assert bubble_timer.active and bar.reposition.call_count == 3
+        owner._flush_bubble_reposition()
+        assert bar.reposition.call_count == 4
         assert bubble.reposition.call_count == 3
 
 

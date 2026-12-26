@@ -120,6 +120,8 @@ class ChibiLife(QObject):
         self.mode = ""
         self._peek_flipped = False
         self.facing = ""
+        self._placed_target = None
+        self._previous_placed = None
         self.task = ""
         self.limit = owner.settings.value("chibi/limit", 1.0, type=float)
         if self.limit not in (0.15,0.35,1.0):
@@ -241,15 +243,30 @@ class ChibiLife(QObject):
         self.owner.set_mood("idle")
         self.configure()
 
+    def _place(self, position):
+        target = position.toPoint() if isinstance(position, QPointF) else QPoint(position)
+        self._previous_placed = self._placed_target
+        self._placed_target = target
+        move = getattr(self.owner, "_move_chibi_window", None)
+        if move is not None:
+            move(target)
+        else:
+            self.owner.move(target)
+
     def stop(self):
+        mode = self.mode
         self.timer.stop()
         if self._peek_flipped:
             self.owner.command("setMirrored", self.owner.mirrored)
             self._peek_flipped = False
-        if self.mode == "chase" and self.owner.ready:
+        if mode == "chase" and self.owner.ready:
             self.owner.command("setFirefly", 0)
         self.mode = ""
         self.facing = ""
+        if mode in TRAVEL or mode in DOCKS:
+            schedule = getattr(self.owner, "_schedule_hit_mask_refresh", None)
+            if callable(schedule):
+                schedule(150, force=True)
 
     def dock(self, mode):
         pet = self.owner
@@ -270,7 +287,7 @@ class ChibiLife(QObject):
             # HWND cannot keep reapplying the old peek pose.
             home = self.home
             self.stop()
-            pet.move(home)
+            self._place(home)
             pet.set_mood("idle")
             return
         screen = QGuiApplication.screenAt(rect.center()) if rect else None
@@ -326,7 +343,7 @@ class ChibiLife(QObject):
             pos = QPoint(edge-half-side*edge_margin, floor-h)
         moved = pet.pos() != pos
         if moved:
-            pet.move(pos)
+            self._place(pos)
         # moveEvent can resync the normal orientation. Only override the
         # renderer for this dock, never the user's mirror preference.
         if flip != self._peek_flipped or (flip and moved):
@@ -360,6 +377,8 @@ class ChibiLife(QObject):
         self.area = pet.screen().availableGeometry()
         self.size = pet.size()
         self.position = QPointF(pet.pos())
+        self._placed_target = QPoint(pet.pos())
+        self._previous_placed = self._placed_target
         # Clamp the window and the user-selected roaming range on both axes.
         self.bounds = QRect(self.area.left(), self.area.top(),
                             max(1, self.area.width()-pet.width()+1),
@@ -471,8 +490,10 @@ class ChibiLife(QObject):
             self.align()
             return
         now = time.monotonic()
+        placed = (getattr(self, "_placed_target", None), getattr(self, "_previous_placed", None))
         if (now-self.started >= 7.5 or self.size != pet.size()
-                or self.area != pet.screen().availableGeometry() or self.position.toPoint() != pet.pos()):
+                or self.area != pet.screen().availableGeometry()
+                or (self.position.toPoint() != pet.pos() and pet.pos() not in placed)):
             # A resize or external move establishes a new anchor. Never snap back.
             pet.set_mood("idle")
             return
@@ -496,7 +517,7 @@ class ChibiLife(QObject):
             # Small avatars must be able to catch a distant pointer, too.
             step = max(step, distance*dt*.85)
             self.position += delta*min(1, step/distance)
-            pet.move(self.position.toPoint())
+            self._place(self.position)
             return
 
         self.distance = min(self.distance+step, self.path.length())
@@ -504,7 +525,7 @@ class ChibiLife(QObject):
         if point != self.position:
             self.turn(point-self.position)
         self.position = point
-        pet.move(point.toPoint())
+        self._place(point)
         if self.distance >= self.path.length():
             if self.mode == "chase" and self.path.length() > 20:
                 self._plot()

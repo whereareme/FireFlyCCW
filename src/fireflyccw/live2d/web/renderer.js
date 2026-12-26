@@ -68,6 +68,10 @@ function encodeHitMaskBase64(bytes) {
   return encoded;
 }
 
+function canDrawChibiHitMask() {
+  return state.form === "chibi" && typeof chibi?.drawHitMask === "function";
+}
+
 function sampleHitMaskFromCanvas() {
   if (disposed || !state.ready || state.contextLost || !canvasEl || !stageEl) return cachedHitMask;
   const stageWidth = Math.round(Number(stageEl.clientWidth) || 0);
@@ -86,7 +90,12 @@ function sampleHitMaskFromCanvas() {
     }
     // Copy the backing buffer before compositing. CSS mirroring only affects display.
     hitMaskCtx.clearRect(0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
-    hitMaskCtx.drawImage(canvasEl, 0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
+    if (canDrawChibiHitMask()) {
+      const drew = chibi.drawHitMask(hitMaskCtx, HIT_MASK_COLS, HIT_MASK_ROWS, stageWidth, stageHeight);
+      if (!drew) return cachedHitMask;
+    } else {
+      hitMaskCtx.drawImage(canvasEl, 0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
+    }
     const imageData = hitMaskCtx.getImageData(0, 0, HIT_MASK_COLS, HIT_MASK_ROWS);
     data = imageData?.data;
   } catch {
@@ -338,6 +347,8 @@ window.fireAgentLive2D = {
   setMood(name) {
     if ((!model && state.form !== "chibi") || disposed || (!moods[name] &&
         !(state.form === "chibi" && window.CHIBI_ACTIONS?.includes(name)))) return false;
+    if (state.form === "chibi" && name === state.lastMood && PERSISTENT_MOODS.has(name)
+      && state.expressionApplied && !renderPaused && app?.ticker?.started) return true;
     markHitMaskDirty();
     clearTimeout(resetTimer);
     const seq = ++moodSeq;
@@ -560,6 +571,8 @@ window.fireAgentLive2D = {
     if (disposed || !state.ready) return null;
     if (cachedHitMask && !forceRefresh) return cachedHitMask;
     markHitMaskDirty();
+    // The completed 2D frame is available between ticks without a WebGL render.
+    if (canDrawChibiHitMask()) return sampleHitMaskFromCanvas();
     if (state.contextLost || typeof app?.render !== "function") {
       return cachedHitMask || sampleHitMaskFromCanvas();
     }

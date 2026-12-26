@@ -1,18 +1,26 @@
 "use strict";
 
-// One continuously redrawn surface per desk pet. No pose atlas downloads
-// or outfit-specific transition strips participate in this renderer.
+// Pixi and hit testing share the completed frame while the next one is drawn.
 window.createChibi = async function () {
   const suits=Object.keys(await window.loadChibiReferences());
   const root=new PIXI.Container();
   root.visible=false;
-  const canvas=document.createElement("canvas");
   const width=560,height=468,neck=256;
-  canvas.width=width;canvas.height=height;
-  const ctx=canvas.getContext("2d");
-  const render=window.createChibiArt(ctx);
-  const texture=PIXI.Texture.from(canvas,{mipmap:PIXI.MIPMAP_MODES.ON});
-  const sprite=root.addChild(new PIXI.Sprite(texture));
+  function createSlot(density){
+    const canvas=document.createElement("canvas");
+    canvas.width=density*width;
+    canvas.height=density*height;
+    const ctx=canvas.getContext("2d");
+    const render=window.createChibiArt(ctx);
+    const texture=PIXI.Texture.from(canvas,{
+      mipmap:PIXI.MIPMAP_MODES?.OFF ?? 0,
+      scaleMode:PIXI.SCALE_MODES?.LINEAR ?? 1,
+    });
+    return {canvas,ctx,render,texture,density};
+  }
+  const buffers=[createSlot(1),createSlot(1)];
+  let activeIndex=0,targetDensity=1,fitted=false;
+  const sprite=root.addChild(new PIXI.Sprite(buffers[0].texture));
   const sequence=window.createChibiPerformance();
   let outfit="default", quiet=false,voice=false,firefly=0,refreshRate=30;
   let faceBottom=neck,faceCenter=width/2,disposed=false;
@@ -27,12 +35,23 @@ window.createChibi = async function () {
     refreshRate=fast||firefly?60:30;
     faceBottom=neck+p.y+p.headY;
     faceCenter=width/2+p.x+p.headX+80*Math.sin(p.roll+p.tilt);
+    const nextIndex=1-activeIndex;
+    const slot=buffers[nextIndex];
+    const {canvas,ctx,texture}=slot;
+    if(slot.density!==targetDensity||canvas.width!==targetDensity*width){
+      canvas.width=targetDensity*width;
+      canvas.height=targetDensity*height;
+      slot.density=targetDensity;
+      texture.baseTexture?.setSize?.(canvas.width,canvas.height);
+    }
     ctx.setTransform(1,0,0,1,0,0);
     ctx.clearRect(0,0,canvas.width,canvas.height);
-    const density=canvas.width/width;
-    ctx.setTransform(density,0,0,density,canvas.width/2,neck*density);
-    render(outfit,p);
+    ctx.setTransform(slot.density,0,0,slot.density,canvas.width/2,neck*slot.density);
+    slot.render(outfit,p);
     texture.update();
+    sprite.texture=texture;
+    sprite.scale.set(1/slot.density);
+    activeIndex=nextIndex;
     return action;
   }
   update(0,null);
@@ -46,15 +65,25 @@ window.createChibi = async function () {
       outfit=key;update(0,null);return true;
     },
     fit(w,h){
-      if(!w||!h)return;
+      if(!w||!h||disposed)return;
       const scale=Math.min(w/width,h/height);
-      const density=scale*(window.devicePixelRatio||1)>.78?2:1;
-      if(canvas.width!==density*width){
-        canvas.width=density*width;canvas.height=density*height;
-        texture.baseTexture.setSize(canvas.width,canvas.height);
-        sprite.scale.set(1/density);update(0,null);
-      }
+      const pixelScale=scale*(window.devicePixelRatio||1);
+      if(!fitted)targetDensity=pixelScale>.78?2:1;
+      else if(pixelScale<.74)targetDensity=1;
+      else if(pixelScale>.80)targetDensity=2;
+      fitted=true;
       root.scale.set(scale);root.position.set((w-width*scale)/2,h-height*scale);
+      if(targetDensity!==buffers[activeIndex].density)update(0,null);
+    },
+    drawHitMask(targetCtx,cols,rows,stageWidth,stageHeight){
+      if(disposed||!targetCtx||stageWidth<=0||stageHeight<=0||cols<=0||rows<=0)return false;
+      const front=buffers[activeIndex];
+      const dx=root.x*cols/stageWidth;
+      const dy=root.y*rows/stageHeight;
+      const dw=width*root.scale.x*cols/stageWidth;
+      const dh=height*root.scale.y*rows/stageHeight;
+      targetCtx.drawImage(front.canvas,dx,dy,dw,dh);
+      return true;
     },
     isHead(y){return y<root.y+root.scale.y*faceBottom},
     touch(x,y,held){
@@ -65,7 +94,9 @@ window.createChibi = async function () {
     },
     dispose(){
       if(disposed)return;
-      disposed=true;root.destroy({children:true});texture.destroy(true);
+      disposed=true;
+      root.destroy({children:true});
+      for(const slot of buffers)slot.texture.destroy(true);
     },
   };
 };
