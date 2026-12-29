@@ -262,7 +262,12 @@ class ChatMemoryNetwork:
         follow_up = self._stamp(moment + timedelta(hours=hours))
         source_id = int(message_id) if str(message_id).isdecimal() else 0
         with self._write_transaction():
+            if self.db.execute('SELECT 1 FROM memory_suppressions WHERE label=? COLLATE NOCASE', (topic,)).fetchone():
+                return None
             old = self.db.execute("SELECT * FROM chat_open_loops WHERE topic_key=?", (key,)).fetchone()
+            # An explicit close must survive backfill and late extraction jobs.
+            if old and old['status'] == 'closed':
+                return None
             continuing = old and old["status"] == "open" and old["expires_at"] > stamp
             if continuing and old["sensitivity"] == "sensitive":
                 sensitivity = "sensitive"
@@ -1043,7 +1048,7 @@ class ChatMemoryNetwork:
         )
 
     def delete_node(self, node_id: int, suppress: bool = True, *, reason: str = "user_deleted"):
-        with transaction(self.db):
+        with self._write_transaction():
             node = self.get_node(node_id)
             if node["status"] == "superseded":
                 raise ValueError("不能删除已被替代的历史版本。")
@@ -1058,6 +1063,12 @@ class ChatMemoryNetwork:
             ("rejected" if rejected else node["review_state"], now, now, now, reason, node["id"]),
         )
         self._close_edges(node["id"], now, now, restorable=reason == "user_deleted")
+        if reason == 'user_deleted':
+            self.db.execute("UPDATE chat_open_loops SET status='closed',updated_at=? WHERE status='open' AND "
+                            "(topic_key=? OR (source_message_id>0 AND EXISTS (SELECT 1 FROM memory_sources s "
+                            "WHERE s.target_kind='node' AND s.target_id=? AND s.conversation_id=source_conversation_id "
+                            "AND s.message_id=CAST(source_message_id AS TEXT))))",
+                            (now, self.normalize_fact_key(node['label']), node['id']))
         self.db.execute("DELETE FROM memory_nodes_fts WHERE node_id=?", (node["id"],))
         if suppress:
             self.db.execute(
@@ -1067,7 +1078,7 @@ class ChatMemoryNetwork:
 
     def restore_node(self, node_id: int) -> dict:
         """Undo a user deletion without approving a candidate or displacing a newer fact."""
-        with transaction(self.db):
+        with self._write_transaction():
             node = self.get_node(node_id)
             if node["status"] != "deleted" or node["deletion_reason"] != "user_deleted":
                 raise ValueError("只能恢复用户删除的记忆。")

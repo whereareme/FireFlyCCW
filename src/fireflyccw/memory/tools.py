@@ -48,7 +48,9 @@ def chat_memory_tools(data_root: Path, conversation_id: str) -> list:
             result["edges"] = [edge for edge in result["edges"]
                                if edge["source_id"] in ids and edge["target_id"] in ids]
             return result
-        return _run(factory, search)
+        if not (data_root / "memory" / "chat_network.sqlite").exists():
+            return {"ok": True, "nodes": [], "edges": [], "pinned": []}
+        return _run(lambda: ChatMemoryNetwork(data_root, read_only=True), search)
 
     @tool
     def save_chat_memory(

@@ -40,6 +40,8 @@ PROFILE_PATH = DATA_ROOT / "api-settings.json"
 DEFAULT_URLS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com",
+    "antigravity": "agy",
+    "codex": "codex",
 }
 DEFAULT_CONTEXT_WINDOW = 128000
 MAX_CONTEXT_WINDOW = 100000000
@@ -290,7 +292,7 @@ class ApiProfiles:
         if (
             not isinstance(selections, dict)
             or not {"chat", "writing"} <= set(selections)
-            or not set(selections) <= {"chat", "writing", "code", "image", "companion"}
+            or not set(selections) <= {"chat", "writing", "code", "image", "companion", "fallback"}
         ):
             raise ValueError("Invalid selections")
         for selection in selections.values():
@@ -366,12 +368,51 @@ class ApiProfiles:
             **profile["values"],
             "FIREFLY_MODEL": selection["model"],
             "FIREFLY_CONTEXT_WINDOW": str(
-                entry["context_window"] or DEFAULT_CONTEXT_WINDOW
+                entry.get("context_window") or DEFAULT_CONTEXT_WINDOW
             ),
         }
         if isinstance(entry.get("supports_vision"), bool):
             result["FIREFLY_SUPPORTS_VISION"] = "true" if entry["supports_vision"] else "false"
         return result
+
+    def fallback_selection(self):
+        return self.data["selections"].get("fallback")
+
+    def fallback_model_settings(self, *, exclude_mode: str | None = None):
+        selection = self.fallback_selection()
+        if not selection:
+            return None
+        if exclude_mode:
+            primary = self._model_selection(exclude_mode)
+            if (
+                primary
+                and primary.get("profile_id") == selection.get("profile_id")
+                and primary.get("model") == selection.get("model")
+            ):
+                return None
+        profile = self.profile(selection["profile_id"])
+        if not profile:
+            return None
+        entry = self.model_entry(selection["profile_id"], selection["model"])
+        result = {
+            **profile["values"],
+            "FIREFLY_MODEL": selection["model"],
+            "FIREFLY_CONTEXT_WINDOW": str(
+                entry.get("context_window") or DEFAULT_CONTEXT_WINDOW
+            ),
+        }
+        if isinstance(entry.get("supports_vision"), bool):
+            result["FIREFLY_SUPPORTS_VISION"] = "true" if entry["supports_vision"] else "false"
+        return result
+
+    def fallback_label(self):
+        selection = self.fallback_selection()
+        if not selection:
+            return ""
+        profile = self.profile(selection["profile_id"])
+        if not profile:
+            return ""
+        return f'{profile["name"]} · {selection["model"]}'
 
     def companion_selection(self):
         return self.data["selections"].get("companion")
@@ -468,6 +509,12 @@ class ApiProfiles:
                 for entry in prof.get("models", []):
                     if entry.get("id", "").lower() == preferred:
                         return {"profile_id": prof["id"], "model": entry["id"]}
+        for prof in ordered:
+            if prof["values"].get("FIREFLY_PROVIDER") != "antigravity":
+                continue
+            for entry in prof.get("models", []):
+                if entry.get("id", "").lower() == "nano-banana-2" or "image" in (entry.get("output_modalities") or ()):
+                    return {"profile_id": prof["id"], "model": entry["id"]}
         return None
 
     def image_selection(self):
@@ -493,12 +540,13 @@ class ApiProfiles:
             profiles.append({
                 "id": profile["id"], "name": profile["name"], "provider": provider,
                 "base_url": values[f"{provider.upper()}_BASE_URL"],
-                "has_key": bool(values[f"{provider.upper()}_API_KEY"]),
+                "has_key": True if provider in {"antigravity", "codex"} else bool(values[f"{provider.upper()}_API_KEY"]),
                 "system_role": values.get("FIREFLY_OPENAI_SYSTEM_ROLE", "system"),
                 "models": copy.deepcopy(profile["models"]), "fetched_at": profile.get("fetched_at"),
             })
         selections = copy.deepcopy(self.data["selections"])
         selections.setdefault("code", None)
+        selections.setdefault("fallback", None)
         if "image" not in selections:
             default_image = self.default_image_selection()
             if default_image is not None:

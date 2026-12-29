@@ -62,3 +62,48 @@ def test_prompt_has_one_canonical_sticker_vocabulary():
         "sam_ignite", "sam_thumbsup", "sam_ready", "sam_protect", "sam_question", "sam_cake", "sam_overheat", "sam_salute",
     ):
         assert sticker_id in prompt
+
+
+def test_skill_index_files_exist_and_cover_merged_lore():
+    skill = (CHARACTER / "SKILL.md").read_text(encoding="utf-8")
+    expected_files = (
+        "profile.md",
+        "personality.md",
+        "prompt.md",
+        "interaction.md",
+        "memory.md",
+        "relations.md",
+        "chronicle.md",
+        "voice_lines.md",
+        "conflicts.md",
+    )
+    for name in expected_files:
+        assert f"`{name}`" in skill
+        content = (CHARACTER / name).read_text(encoding="utf-8").strip()
+        assert len(content) > 200
+
+    attribution = (CHARACTER / "ATTRIBUTION.md").read_text(encoding="utf-8")
+    assert "HeartEase1/firefly-skill" in attribution
+    assert "Jestions-dev/Firefly-Memory-Bank" in attribution
+
+
+def test_merged_38_canon_and_neutral_addressing_boundaries():
+    memory = (CHARACTER / "memory.md").read_text(encoding="utf-8")
+    chronicle = (CHARACTER / "chronicle.md").read_text(encoding="utf-8")
+    voice_lines = (CHARACTER / "voice_lines.md").read_text(encoding="utf-8")
+    conflicts = (CHARACTER / "conflicts.md").read_text(encoding="utf-8")
+    interaction = (CHARACTER / "interaction.md").read_text(encoding="utf-8")
+
+    for marker in ("记忆是梦的开场白", "AR-214", "名为‘活着’的死亡", "梦的谢幕", "治疗进展顺利", "直面自己的那一天"):
+        assert marker in memory
+    for marker in ("春日手信", "致开拓的你", "美梦与圣杯", "萤绒绒"):
+        assert marker in chronicle
+    for marker in ("关于大丽花", "银狼 LV.999", "千冶·刃", "其他角色眼中的流萤与萨姆"):
+        assert marker in voice_lines
+    for marker in ("3.8 终末真相", "时间线张力", "SP 新形态传闻", "称呼中性"):
+        assert marker in conflicts
+
+    assert "苏醒" in FIREFLY_CORE_IDENTITY
+    assert "尚未明言根治" in FIREFLY_CORE_IDENTITY
+    assert "星，今天想去哪" not in voice_lines
+    assert "星，今天想去哪" not in interaction

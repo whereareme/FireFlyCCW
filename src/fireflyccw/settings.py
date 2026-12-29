@@ -18,6 +18,22 @@ from urllib.parse import urlsplit, urlunsplit
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from fireflyccw.antigravity_acp import (
+    ANTIGRAVITY_DEFAULT_COMMAND,
+    ANTIGRAVITY_LOCAL_KEY_MARKER,
+    ANTIGRAVITY_PROVIDER,
+    AntigravityError,
+    antigravity_cli_status,
+    fetch_agy_models,
+)
+from fireflyccw.codex_app_server import (
+    CODEX_DEFAULT_COMMAND,
+    CODEX_LOCAL_KEY_MARKER,
+    CODEX_PROVIDER,
+    CodexError,
+    codex_cli_status,
+    fetch_codex_models,
+)
 from fireflyccw.runtime import PROJECT_ROOT, make_model
 from fireflyccw.image_gen import ImageGenerationError, generate_image_bytes
 from fireflyccw.api_profiles import (
@@ -59,7 +75,29 @@ def configuration(raw, environ, *, require_model=True):
         raise ValueError("设置字段过长或包含无效控制字符。")
     provider = data["provider"]
     if provider not in DEFAULT_URLS:
-        raise ValueError("请选择 OpenAI 兼容接口或 Anthropic 接口。")
+        raise ValueError("请选择 OpenAI 兼容接口、Anthropic 接口、Antigravity（本机 CLI）或 Codex（本机 CLI）。")
+    if provider == ANTIGRAVITY_PROVIDER:
+        base = data["base_url"] or ANTIGRAVITY_DEFAULT_COMMAND
+        if require_model and not data["model"]:
+            raise ValueError("请先选择模型。")
+        return {
+            "FIREFLY_PROVIDER": provider,
+            "FIREFLY_MODEL": data["model"],
+            "ANTIGRAVITY_BASE_URL": base,
+            "ANTIGRAVITY_API_KEY": ANTIGRAVITY_LOCAL_KEY_MARKER,
+            "FIREFLY_OPENAI_SYSTEM_ROLE": "system",
+        }
+    if provider == CODEX_PROVIDER:
+        base = data["base_url"] or CODEX_DEFAULT_COMMAND
+        if require_model and not data["model"]:
+            raise ValueError("请先选择模型。")
+        return {
+            "FIREFLY_PROVIDER": provider,
+            "FIREFLY_MODEL": data["model"],
+            "CODEX_BASE_URL": base,
+            "CODEX_API_KEY": CODEX_LOCAL_KEY_MARKER,
+            "FIREFLY_OPENAI_SYSTEM_ROLE": "system",
+        }
     base = data["base_url"] or DEFAULT_URLS[provider]
     try:
         parts = urlsplit(base)
@@ -311,6 +349,12 @@ def connection_error(error, *, model="", mode=""):
     # Never display provider error bodies: they can echo credentials or prompts.
     logger.debug("Provider error detail: %s", _extract_error_detail(error))
     chain = tuple(_iter_error_chain(error))
+    antigravity_error = next((item for item in chain if isinstance(item, AntigravityError)), None)
+    if antigravity_error is not None:
+        return str(antigravity_error)
+    codex_error = next((item for item in chain if isinstance(item, CodexError)), None)
+    if codex_error is not None:
+        return str(codex_error)
     if any(type(item).__name__ == "GraphRecursionError" for item in chain):
         return (
             "本轮任务执行的工具步骤达到上限，已自动中止。"
@@ -647,6 +691,16 @@ class SettingsWorker(QThread):
             })
 
         provider = self.values["FIREFLY_PROVIDER"]
+        if provider == ANTIGRAVITY_PROVIDER:
+            return await asyncio.to_thread(
+                fetch_agy_models,
+                self.values.get("ANTIGRAVITY_BASE_URL", ANTIGRAVITY_DEFAULT_COMMAND),
+            )
+        if provider == CODEX_PROVIDER:
+            return await asyncio.to_thread(
+                fetch_codex_models,
+                self.values.get("CODEX_BASE_URL", CODEX_DEFAULT_COMMAND),
+            )
         if provider == "openai":
             from openai import AsyncOpenAI
 
@@ -997,6 +1051,19 @@ class SettingsBridge(QObject):
                 elif (existing_companion := data["selections"].get("companion")) is not None:
                     if any(p["id"] == existing_companion["profile_id"] for p in data["profiles"]):
                         next_selections["companion"] = existing_companion
+                if "fallback" in selections:
+                    fallback_sel = selections.get("fallback")
+                    if fallback_sel is not None:
+                        selected_id = fallback_sel.get("profile_id") or profile_id
+                        if not any(p["id"] == selected_id for p in data["profiles"]):
+                            raise ValueError("选中的 API 已不存在。")
+                        next_selections["fallback"] = {
+                            "profile_id": selected_id,
+                            "model": self.validate_model(fallback_sel.get("model")),
+                        }
+                elif (existing_fallback := data["selections"].get("fallback")) is not None:
+                    if any(p["id"] == existing_fallback["profile_id"] for p in data["profiles"]):
+                        next_selections["fallback"] = existing_fallback
                 data["selections"] = next_selections
             self.profiles.commit(data)
             return {"message": "API 已保存，模型列表会保留在本机。", "profile_id": profile_id}
@@ -1005,25 +1072,27 @@ class SettingsBridge(QObject):
     @Slot(str, str, str, result=str)
     def selectModel(self, mode, profile_id, model):
         def action():
-            if mode not in {"chat", "writing", "code", "image", "companion"}:
+            if mode not in {"chat", "writing", "code", "image", "companion", "fallback"}:
                 raise ValueError("模式无效。")
             if self.profiles.profile(profile_id) is None:
                 raise ValueError("API 已不存在，请重新打开模型列表。")
             data = copy.deepcopy(self.profiles.data)
             data["selections"][mode] = {"profile_id": profile_id, "model": self.validate_model(model)}
             self.profiles.commit(data)
-            return {"message": "模型已切换。"}
+            return {"message": "兜底模型已更新。" if mode == "fallback" else "模型已切换。"}
         return self.response(action)
 
     @Slot(str, result=str)
     def clearModel(self, mode):
         def action():
-            if mode != "companion":
-                raise ValueError("只有桌面互动模型可以恢复跟随对话模型。")
+            if mode not in {"companion", "fallback"}:
+                raise ValueError("只有桌面互动模型或兜底模型支持清除配置。")
             data = copy.deepcopy(self.profiles.data)
-            data["selections"].pop("companion", None)
+            data["selections"].pop(mode, None)
             self.profiles.commit(data)
-            return {"message": "桌面互动模型已恢复跟随对话模型。"}
+            return {
+                "message": "已关闭兜底模型。" if mode == "fallback" else "桌面互动模型已恢复跟随对话模型。",
+            }
         return self.response(action)
 
     @Slot(str, result=str)
@@ -1135,6 +1204,7 @@ class SettingsBridge(QObject):
                         ("code", "编程模式"),
                         ("image", "生图模型"),
                         ("companion", "桌面互动"),
+                        ("fallback", "兜底模型"),
                     ):
                         selection = data["selections"].get(mode)
                         if (selection and selection["profile_id"] == profile["id"]
@@ -1153,6 +1223,18 @@ class SettingsBridge(QObject):
         self.worker = None
         self.busyChanged.emit(False)
         self.completed.emit(json.dumps(result, ensure_ascii=False))
+
+    @Slot(str, str, result=str)
+    def cliStatus(self, provider, command=""):
+        def action():
+            clean_provider = str(provider or "").strip().lower()
+            clean_cmd = str(command or "").strip()
+            if clean_provider == ANTIGRAVITY_PROVIDER:
+                return antigravity_cli_status(clean_cmd)
+            if clean_provider == CODEX_PROVIDER:
+                return codex_cli_status(clean_cmd)
+            raise ValueError("该接口协议不需要本机 CLI。")
+        return self.response(action)
 
     def shutdown(self, timeout_ms: int = 3000) -> bool:
         self._shutting_down = True

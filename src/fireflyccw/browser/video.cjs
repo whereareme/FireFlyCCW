@@ -10,7 +10,11 @@ delete process.env.FF_VIDEO_TOKEN
 fs.mkdirSync(profile, {recursive:true})
 app.setPath('userData', profile)
 app.setPath('sessionData', profile)
-app.commandLine.appendSwitch('disk-cache-size', String(64 * 1024 * 1024))
+app.commandLine.appendSwitch('disk-cache-size', String(32 * 1024 * 1024))
+app.commandLine.appendSwitch('media-cache-size', String(16 * 1024 * 1024))
+app.commandLine.appendSwitch('disable-background-networking')
+app.commandLine.appendSwitch('disable-component-update')
+app.commandLine.appendSwitch('disable-breakpad')
 app.commandLine.appendSwitch('lang', 'zh-CN')
 if (!app.requestSingleInstanceLock()) app.exit()
 app.on('window-all-closed', () => {}) // Qt owns the lifetime of this renderer pool.
@@ -24,6 +28,31 @@ app.whenReady().then(() => {
   channel.on('error', () => app.exit())
   channel.on('close', () => app.quit())
   const configured = new Set()
+  const sessionPaths = new Map()
+  const CODE_CACHE_MAX_BYTES = 192 * 1024 * 1024
+  function isCodeCacheBloated(dir) {
+    if (!dir) return false
+    const root = path.join(dir, 'Code Cache')
+    if (!fs.existsSync(root)) return false
+    let total = 0, files = 0
+    const stack = [root]
+    while (stack.length) {
+      const current = stack.pop()
+      let entries
+      try { entries = fs.readdirSync(current, {withFileTypes:true}) } catch { continue }
+      for (const entry of entries) {
+        const full = path.join(current, entry.name)
+        if (entry.isDirectory()) {
+          stack.push(full)
+        } else if (entry.isFile()) {
+          files++
+          try { total += fs.statSync(full).size } catch {}
+          if (total > CODE_CACHE_MAX_BYTES || files > 1800) return true
+        }
+      }
+    }
+    return false
+  }
   let downloadFolder = ''
   const downloading = new Set()
   function download(event, item, contents) {
@@ -52,6 +81,7 @@ app.whenReady().then(() => {
       profile.setPermissionRequestHandler((_wc, _permission, done) => done(false))
       profile.on('will-download', download)
       configured.add(profile)
+      if (storage) sessionPaths.set(profile, storage)
     }
     // Keep Chromium painting offscreen. Qt embeds the live page only on
     // explicit reveal, without reloading it or losing the current form.
@@ -128,7 +158,11 @@ app.whenReady().then(() => {
       }
       if (action === 'create') return create(tab, value)
       if (action === 'shutdown') {
-        await Promise.allSettled([...configured].map(profile => {
+        await Promise.allSettled([...configured].map(async profile => {
+          const storageDir = sessionPaths.get(profile)
+          if (isCodeCacheBloated(storageDir)) {
+            try { await profile.clearCodeCaches({}) } catch {}
+          }
           profile.flushStorageData()
           return profile.cookies.flushStore()
         }))

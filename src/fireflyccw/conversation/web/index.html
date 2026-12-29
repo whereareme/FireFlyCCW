@@ -1994,7 +1994,7 @@
     <section id="provider-home" class="settings-home" hidden>
       <section class="provider-routing-section" aria-labelledby="model-routing-title">
         <div class="provider-section-heading">
-          <div><h3 id="model-routing-title">当前生效模型</h3><p>点击卡片即可切换聊天、编程和生图模型。</p></div>
+          <div><h3 id="model-routing-title">当前生效模型</h3><p>点击卡片即可切换聊天、编程、生图与兜底模型。</p></div>
         </div>
         <div id="model-routing-grid" class="model-routing-grid" aria-label="当前生效模型">
           <button type="button" class="model-route-card route-chat" data-route-mode="chat">
@@ -2009,6 +2009,13 @@
             <span class="model-route-top"><span class="model-route-label"><i></i>生图模型</span><span class="model-route-switch">切换</span></span>
             <strong class="model-route-model">未配置模型</strong><span class="model-route-provider">点击选择模型</span>
           </button>
+          <div class="model-route-slot">
+            <button type="button" class="model-route-card route-fallback" data-route-mode="fallback">
+              <span class="model-route-top"><span class="model-route-label"><i></i>兜底模型</span><span class="model-route-switch">配置</span></span>
+              <strong class="model-route-model is-empty">未配置（关闭）</strong><span class="model-route-provider">当前模型失败时自动接管</span>
+            </button>
+            <button type="button" id="route-fallback-clear" class="model-route-clear" title="关闭兜底模型" hidden>关闭</button>
+          </div>
         </div>
       </section>
       <section class="provider-list-section" aria-labelledby="provider-list-title">
@@ -2027,17 +2034,40 @@
             <header class="editor-section-header"><div><h3>连接信息</h3><p>密钥仅保存在本机</p></div></header>
             <div class="provider-basics">
               <div><label for="api-name">名称</label><input id="api-name" maxlength="80" placeholder="例如：本地 API"></div>
-              <div><label for="api-provider">接口协议</label><select id="api-provider"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic</option></select></div>
+              <div><label for="api-provider">接口协议</label><select id="api-provider"><option value="openai">OpenAI 兼容</option><option value="anthropic">Anthropic</option><option value="antigravity">Antigravity (本机 CLI)</option><option value="codex">Codex (本机 CLI)</option></select></div>
             </div>
-            <label for="api-url">API 地址</label>
+            <label for="api-url" id="api-url-label">API 地址</label>
             <input id="api-url" type="url" spellcheck="false" placeholder="http://127.0.0.1:18081/v1">
             <p class="field-help" id="api-url-help"></p>
-            <label for="api-key">API 密钥</label>
-            <div class="key-field">
-              <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="输入 API 密钥" aria-describedby="api-key-help">
-              <button type="button" id="key-visibility" aria-pressed="false">显示</button>
+            <div id="api-cli-guide" class="cli-guide-card" data-state="checking" hidden>
+              <div class="cli-guide-head">
+                <span class="cli-guide-status">
+                  <span class="cli-guide-dot" aria-hidden="true"></span>
+                  <strong id="api-cli-title">正在检测本机 CLI…</strong>
+                </span>
+                <button type="button" id="api-cli-recheck" class="text-button">重新检测</button>
+              </div>
+              <p id="api-cli-detail" class="cli-guide-detail"></p>
+              <div id="api-cli-install-box" class="cli-guide-install" hidden>
+                <div class="cli-guide-cmd-row">
+                  <code id="api-cli-install-cmd"></code>
+                  <button type="button" id="api-cli-copy-install" class="secondary-button">复制安装命令</button>
+                </div>
+                <p id="api-cli-steps" class="cli-guide-steps"></p>
+                <div class="cli-guide-actions">
+                  <button type="button" id="api-cli-download" class="primary-button">前往官网下载</button>
+                  <button type="button" id="api-cli-copy-login" class="secondary-button">复制登录命令</button>
+                </div>
+              </div>
             </div>
-            <p class="field-help" id="api-key-help"></p>
+            <div id="api-key-group">
+              <label for="api-key">API 密钥</label>
+              <div class="key-field">
+                <input id="api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="输入 API 密钥" aria-describedby="api-key-help">
+                <button type="button" id="key-visibility" aria-pressed="false">显示</button>
+              </div>
+              <p class="field-help" id="api-key-help"></p>
+            </div>
           </section>
           <details id="api-model-options" class="editor-section-card editor-drawer">
             <summary><span class="editor-summary-copy"><strong>模型分配与上下文</strong><small>为三种模式选择模型并维护上下文窗口</small></span><span class="editor-summary-state">按需展开</span><svg class="editor-summary-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></summary>

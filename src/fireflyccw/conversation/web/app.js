@@ -3593,14 +3593,128 @@ $("cancel-literature").onclick = () => {
   literatureStatus("正在取消请求…");
   settingsBridge.cancelRequest();
 };
+const CLI_GUIDE_DEFAULTS = {
+  antigravity: {
+    display_name: "Antigravity CLI (agy)",
+    download_url: "https://antigravity.google/download",
+    install_command: "irm https://antigravity.google/cli/install.ps1 | iex",
+    login_command: "agy login",
+  },
+  codex: {
+    display_name: "Codex CLI (codex)",
+    download_url: "https://developers.openai.com/codex/cli",
+    install_command: "npm install -g @openai/codex",
+    login_command: "codex login",
+  },
+};
+let cliGuideSeq = 0;
+let cliGuideState = null;
+function isLocalCliProvider(provider) {
+  return provider === "antigravity" || provider === "codex";
+}
+function renderCliGuide(info) {
+  const card = $("api-cli-guide");
+  if (!card) return;
+  const provider = $("api-provider")?.value || "";
+  if (!isLocalCliProvider(provider)) {
+    card.hidden = true;
+    cliGuideState = null;
+    return;
+  }
+  const fallback = CLI_GUIDE_DEFAULTS[provider] || {};
+  const data = {...fallback, ...(info || {}), provider};
+  cliGuideState = data;
+  card.hidden = false;
+  const checking = Boolean(data.checking);
+  const installed = Boolean(data.installed);
+  card.dataset.state = checking ? "checking" : (installed ? "installed" : "missing");
+  const titleEl = $("api-cli-title");
+  const detailEl = $("api-cli-detail");
+  const installBox = $("api-cli-install-box");
+  const cmdEl = $("api-cli-install-cmd");
+  const stepsEl = $("api-cli-steps");
+  const copyLoginBtn = $("api-cli-copy-login");
+  if (checking) {
+    if (titleEl) titleEl.textContent = `正在检测本机 ${data.display_name || "CLI"}…`;
+    if (detailEl) detailEl.textContent = "检查可执行文件位置与本地环境…";
+    if (installBox) installBox.hidden = true;
+    return;
+  }
+  if (installed) {
+    if (titleEl) titleEl.textContent = `已检测到本机 ${data.display_name}`;
+    if (detailEl) {
+      const pathText = data.resolved_path ? `路径：${data.resolved_path} · ` : "";
+      detailEl.textContent = `${pathText}若首次使用，请先在终端执行 \`${data.login_command}\` 登录，再点击下方“刷新列表”。`;
+    }
+    if (installBox) installBox.hidden = true;
+  } else {
+    if (titleEl) titleEl.textContent = `尚未安装 ${data.display_name}`;
+    if (detailEl) {
+      detailEl.textContent = `未在本机找到可执行文件。安装并在终端执行 \`${data.login_command}\` 登录后即可直接复用账号额度，无需 API 密钥。`;
+    }
+    if (cmdEl) cmdEl.textContent = data.install_command || "";
+    if (stepsEl) {
+      stepsEl.textContent = `安装步骤：① 在终端运行上方安装命令（或点击“前往官网下载”） → ② 运行 \`${data.login_command}\` 完成登录 → ③ 点击“重新检测”并刷新模型列表。`;
+    }
+    if (copyLoginBtn) copyLoginBtn.textContent = `复制 ${data.login_command}`;
+    if (installBox) installBox.hidden = false;
+  }
+}
+function refreshCliGuide() {
+  const provider = $("api-provider")?.value || "";
+  const card = $("api-cli-guide");
+  if (!isLocalCliProvider(provider)) {
+    if (card) card.hidden = true;
+    cliGuideState = null;
+    return;
+  }
+  const seq = ++cliGuideSeq;
+  renderCliGuide({checking: true});
+  const command = ($("api-url")?.value || "").trim();
+  if (typeof settingsBridge?.cliStatus !== "function") {
+    renderCliGuide({installed: false});
+    return;
+  }
+  settingsBridge.cliStatus(provider, command, raw => {
+    if (seq !== cliGuideSeq) return;
+    if ($("api-provider")?.value !== provider) return;
+    const result = parseBridgePayload(raw, {ok: false, installed: false});
+    renderCliGuide(result);
+  });
+}
 function providerFields() {
-  const openai = $("api-provider").value === "openai";
-  $("api-url-help").textContent = openai ? "填写 API 基础地址（云端接口建议用 https://；仅填域名时自动补全 /v1）。" : "填写 Anthropic API 根地址，例如 https://api.anthropic.com。";
+  const provider = $("api-provider").value;
+  const openai = provider === "openai";
+  const antigravity = provider === "antigravity";
+  const codex = provider === "codex";
+  const localCli = antigravity || codex;
+  const urlLabel = $("api-url-label");
+  if (urlLabel) {
+    urlLabel.textContent = antigravity
+      ? "Antigravity CLI 命令或路径"
+      : codex
+        ? "Codex CLI 命令或路径"
+        : "API 地址";
+  }
+  $("api-url").type = localCli ? "text" : "url";
+  $("api-url").placeholder = antigravity
+    ? "agy（留空自动查找本机 agy.exe）"
+    : codex
+      ? "codex（留空自动查找本机 codex.exe）"
+      : (openai ? "http://127.0.0.1:18081/v1" : "https://api.anthropic.com");
+  $("api-url-help").textContent = antigravity
+    ? "直接调用本机官方 agy acp 协议，复用 agy login 登录账号与订阅额度，无需反代或 API 密钥。"
+    : codex
+      ? "直接调用本机官方 codex app-server 协议，复用 codex login 登录账号与订阅额度，无需反代或 API 密钥。"
+      : (openai ? "填写 API 基础地址（云端接口建议用 https://；仅填域名时自动补全 /v1）。" : "填写 Anthropic API 根地址，例如 https://api.anthropic.com。");
   $("api-advanced").hidden = !openai;
+  const keyGroup = $("api-key-group");
+  if (keyGroup) keyGroup.hidden = localCli;
   const saved = settingsState.profiles.find(p => p.id === editingApi);
-  const hasKey = saved?.provider === $("api-provider").value && saved.has_key;
+  const hasKey = saved?.provider === provider && saved.has_key;
   $("api-key").placeholder = hasKey ? "已保存密钥，留空保持不变" : "输入 API 密钥";
   $("api-key-help").textContent = hasKey ? "密钥不会回显。留空保持当前 API 的密钥，输入新值可替换。" : "每个 API 使用独立密钥，仅保存在本机。";
+  refreshCliGuide();
 }
 function cacheStatus() {
   $("api-cache-status").textContent = cacheTime ? `已缓存 ${settingsModels.length} 个模型 · ${new Date(cacheTime).toLocaleString()} 更新。切换无需联网。` : "尚无已获取的列表。可手动输入模型 ID，或主动刷新一次。";
@@ -3660,11 +3774,27 @@ function renderModelRouting() {
     const model = card.querySelector(".model-route-model");
     const provider = card.querySelector(".model-route-provider");
     const configured = Boolean(selection?.model);
-    model.textContent = configured ? selection.model : "未配置模型";
-    model.title = configured ? selection.model : "未配置模型";
-    model.classList.toggle("is-empty", !configured);
-    provider.textContent = configured ? (profile?.name || "提供商不可用") :
-      (profiles.length ? "点击选择模型" : "请先添加提供商");
+    if (mode === "fallback") {
+      model.textContent = configured ? selection.model : "未配置（关闭）";
+      model.title = configured ? selection.model : "未配置兜底模型";
+      model.classList.toggle("is-empty", !configured);
+      provider.textContent = configured
+        ? `${profile?.name || "提供商不可用"} · 主模型失败时自动接管`
+        : (profiles.length ? "当前模型失败时自动切换" : "请先添加提供商");
+      const switchHint = card.querySelector(".model-route-switch");
+      if (switchHint) switchHint.textContent = configured ? "切换" : "配置";
+      const clearBtn = $("route-fallback-clear");
+      if (clearBtn) {
+        clearBtn.hidden = !configured;
+        clearBtn.disabled = settingsBusy;
+      }
+    } else {
+      model.textContent = configured ? selection.model : "未配置模型";
+      model.title = configured ? selection.model : "未配置模型";
+      model.classList.toggle("is-empty", !configured);
+      provider.textContent = configured ? (profile?.name || "提供商不可用") :
+        (profiles.length ? "点击选择模型" : "请先添加提供商");
+    }
     card.disabled = settingsBusy;
     card.setAttribute("aria-label", `${card.querySelector(".model-route-label").textContent.trim()}：${model.textContent}`);
   }
@@ -3684,9 +3814,9 @@ function openProviderModelPicker(mode, anchor) {
     return;
   }
   let profileId = settingsState.selections?.[mode]?.profile_id
-    || (mode === "companion" ? settingsState.selections?.chat?.profile_id : null)
+    || ((mode === "companion" || mode === "fallback") ? settingsState.selections?.chat?.profile_id : null)
     || settingsState.profiles[0].id;
-  const modeLabel = {chat: "聊天模式", writing: "写作模式", code: "编程模式", image: "生图模型", companion: "桌面互动"}[mode] || "模型";
+  const modeLabel = {chat: "聊天模式", writing: "写作模式", code: "编程模式", image: "生图模型", companion: "桌面互动", fallback: "兜底模型"}[mode] || "模型";
   const showProfile = () => {
     const profile = settingsState.profiles.find(item => item.id === profileId) || settingsState.profiles[0];
     profileId = profile.id;
@@ -3749,7 +3879,7 @@ function renderProviders() {
     add.disabled = settingsBusy; add.onclick = () => openApiEditor("");
     empty.append(add); list.append(empty); return;
   }
-  const usages = {chat: "聊天", code: "编程", image: "生图", companion: "桌面互动"};
+  const usages = {chat: "聊天", code: "编程", image: "生图", companion: "桌面互动", fallback: "兜底"};
   for (const profile of profiles) {
     const card = document.createElement("article");
     card.className = "provider-card"; card.dataset.id = profile.id;
@@ -3757,14 +3887,14 @@ function renderProviders() {
     const head = document.createElement("div"); head.className = "provider-card-head";
     const identity = document.createElement("div"); identity.className = "provider-identity";
     const mark = document.createElement("span"); mark.className = `provider-protocol-mark ${profile.provider}`;
-    mark.textContent = profile.provider === "anthropic" ? "A" : "O"; mark.setAttribute("aria-hidden", "true");
+    mark.textContent = profile.provider === "anthropic" ? "A" : profile.provider === "antigravity" ? "G" : profile.provider === "codex" ? "C" : "O"; mark.setAttribute("aria-hidden", "true");
     const name = document.createElement("span"); name.className = "provider-name"; name.textContent = profile.name; name.title = profile.name;
     const protocol = document.createElement("span"); protocol.className = "provider-protocol";
-    protocol.textContent = profile.provider === "anthropic" ? "Anthropic" : "OpenAI 兼容";
+    protocol.textContent = profile.provider === "anthropic" ? "Anthropic" : profile.provider === "antigravity" ? "Antigravity CLI" : profile.provider === "codex" ? "Codex CLI" : "OpenAI 兼容";
     const configured = Boolean(profile.has_key);
     const statusPill = document.createElement("span"); statusPill.className = `provider-status-pill${configured ? " configured" : ""}`;
     const dot = document.createElement("span"); dot.className = `provider-dot${configured ? " configured" : ""}`;
-    dot.setAttribute("aria-hidden", "true"); statusPill.append(dot, document.createTextNode(configured ? "已就绪" : "未填密钥"));
+    dot.setAttribute("aria-hidden", "true"); statusPill.append(dot, document.createTextNode(isLocalCliProvider(profile.provider) ? "本机登录" : (configured ? "已就绪" : "未填密钥")));
     identity.append(mark, name, protocol, statusPill);
     const actions = document.createElement("div"); actions.className = "provider-actions";
     const edit = document.createElement("button"); edit.type = "button"; edit.className = "provider-edit"; edit.textContent = "编辑";
@@ -4006,10 +4136,82 @@ $("settings-back").onclick = () => showProviders();
 $("editor-cancel").onclick = () => showProviders();
 $("add-api").onclick = () => openApiEditor("");
 $("api-provider").onchange = () => {
-  $("api-url").value = $("api-provider").value === "openai" ? "https://api.openai.com/v1" : "https://api.anthropic.com";
+  const provider = $("api-provider").value;
+  $("api-url").value = provider === "openai"
+    ? "https://api.openai.com/v1"
+    : provider === "anthropic"
+      ? "https://api.anthropic.com"
+      : provider === "codex"
+        ? "codex"
+        : "agy";
   resetKey(); providerFields(); invalidateCatalog();
-  settingsStatus("已切换协议，请填写此接口的地址、密钥，再刷新或手动选择模型。");
+  settingsStatus(provider === "antigravity"
+    ? "已切换为 Antigravity 本机 CLI，直接点击“刷新列表”即可获取当前登录账号可用的反重力模型。"
+    : provider === "codex"
+      ? "已切换为 Codex 本机 CLI，直接点击“刷新列表”即可获取当前登录账号可用的 Codex 模型。"
+      : "已切换协议，请填写此接口的地址、密钥，再刷新或手动选择模型。");
 };
+if ($("route-fallback-clear")) {
+  $("route-fallback-clear").onclick = event => {
+    event.stopPropagation();
+    if (settingsBusy || !settingsBridge?.clearModel) return;
+    settingsLoading(true);
+    settingsBridge.clearModel("fallback", raw => {
+      settingsLoading(false);
+      const result = parseBridgePayload(raw, {ok: false, message: "清除兜底模型失败。"});
+      if (result.ok) {
+        settingsState = result.settings;
+        renderModelRouting();
+        renderProviders();
+        settingsStatus(result.message, "success");
+      } else {
+        settingsStatus(result.message, "error");
+      }
+    });
+  };
+}
+$("api-url").addEventListener("change", () => {
+  if (isLocalCliProvider($("api-provider").value)) refreshCliGuide();
+});
+if ($("api-cli-recheck")) {
+  $("api-cli-recheck").onclick = () => refreshCliGuide();
+}
+if ($("api-cli-download")) {
+  $("api-cli-download").onclick = () => {
+    const url = cliGuideState?.download_url;
+    if (!url) return;
+    const openFn = typeof bridge?.openInSystemBrowser === "function"
+      ? bridge.openInSystemBrowser.bind(bridge)
+      : (typeof bridge?.openExternalUrl === "function" ? bridge.openExternalUrl.bind(bridge) : null);
+    if (openFn) {
+      invokeBridge(openFn, [url], result => {
+        if (result && result.ok === false) {
+          settingsStatus(result.error || result.message || `请手动访问：${url}`, "error");
+        } else {
+          settingsStatus("已在系统浏览器打开官方下载页面。", "success");
+        }
+      });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+}
+if ($("api-cli-copy-install")) {
+  $("api-cli-copy-install").onclick = async () => {
+    const cmd = cliGuideState?.install_command;
+    if (!cmd) return;
+    const ok = await window.fireflyCopyText(cmd);
+    settingsStatus(ok ? "已复制安装命令，请在系统终端中粘贴运行。" : `请手动复制命令：${cmd}`, ok ? "success" : "info");
+  };
+}
+if ($("api-cli-copy-login")) {
+  $("api-cli-copy-login").onclick = async () => {
+    const cmd = cliGuideState?.login_command;
+    if (!cmd) return;
+    const ok = await window.fireflyCopyText(cmd);
+    settingsStatus(ok ? `已复制登录命令（${cmd}），请在系统终端中运行。` : `请手动复制命令：${cmd}`, ok ? "success" : "info");
+  };
+}
 function invalidateCatalog() { settingsModels = []; cacheTime = null; cacheStatus(); renderModelCatalog(); }
 $("api-url").addEventListener("input", invalidateCatalog);
 $("api-key").addEventListener("input", invalidateCatalog);
@@ -4425,6 +4627,9 @@ new QWebChannel(qt.webChannelTransport, channel => {
       updatePicker({loading: false, error: result.message || "设置请求返回数据无效。"});
     }
     catalogPurpose = null;
+    if (!result.ok && !result.cancelled && !$("settings-form").hidden && isLocalCliProvider($("api-provider")?.value)) {
+      refreshCliGuide();
+    }
     settingsStatus(result.message, result.ok ? "success" : result.cancelled ? "" : "error");
   });
   bridge.changed.connect(raw => {

@@ -21,6 +21,18 @@ from weakref import WeakValueDictionary
 
 from deepagents import RubricMiddleware, create_deep_agent
 from deepagents.backends import CompositeBackend, FilesystemBackend
+from fireflyccw.antigravity_acp import (
+    ANTIGRAVITY_DEFAULT_COMMAND,
+    ANTIGRAVITY_PROVIDER,
+    AntigravityAcpAgent,
+    AntigravityChatModel,
+)
+from fireflyccw.codex_app_server import (
+    CODEX_DEFAULT_COMMAND,
+    CODEX_PROVIDER,
+    CodexAppServerAgent,
+    CodexChatModel,
+)
 from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
 from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware, hook_config
 from langchain.agents.middleware.types import AgentState, PrivateStateAttr
@@ -442,8 +454,13 @@ def _model_settings(mode: str, settings=None):
 
 def _screen_model_key(settings):
     provider = settings.get("FIREFLY_PROVIDER", "openai").strip().lower()
-    base_name = "OPENAI_BASE_URL" if provider == "openai" else "ANTHROPIC_BASE_URL"
-    key_name = "OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"
+    if provider == ANTIGRAVITY_PROVIDER:
+        base_name, key_name = "ANTIGRAVITY_BASE_URL", "ANTIGRAVITY_API_KEY"
+    elif provider == CODEX_PROVIDER:
+        base_name, key_name = "CODEX_BASE_URL", "CODEX_API_KEY"
+    else:
+        base_name = "OPENAI_BASE_URL" if provider == "openai" else "ANTHROPIC_BASE_URL"
+        key_name = "OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"
     model_name = (
         settings.get("FIREFLY_MODEL", "").strip()
         or settings.get("FIREFLY_CHAT_MODEL", "").strip()
@@ -596,8 +613,53 @@ def make_model(mode: str, *, settings=None, timeout=None, max_retries=2,
         or settings.get("FIREFLY_WRITING_MODEL", "").strip()
         or settings.get("FIREFLY_CODE_MODEL", "").strip()
     )
-    if provider not in {"openai", "anthropic"}:
-        raise ValueError("FIREFLY_PROVIDER 目前支持 openai 或 anthropic。")
+    if provider not in {"openai", "anthropic", ANTIGRAVITY_PROVIDER, CODEX_PROVIDER}:
+        raise ValueError("FIREFLY_PROVIDER 目前支持 openai、anthropic、antigravity 或 codex。")
+    if provider == ANTIGRAVITY_PROVIDER:
+        if not model_name:
+            raise ValueError("请在设置 → API 与模型中选择 Antigravity 模型。")
+        base_url = settings.get("ANTIGRAVITY_BASE_URL", "").strip() or ANTIGRAVITY_DEFAULT_COMMAND
+        model_match = _DEEP_REASONING_MODEL.search(model_name)
+        deep_model = bool(reasoning_effort or model_match)
+        effective_timeout = (
+            float(timeout)
+            if timeout is not None
+            else (600.0 if (mode in {"code", "writing"} or deep_model) else 240.0)
+        )
+        window = configured_context_window(settings.get("FIREFLY_CONTEXT_WINDOW"))
+        profile: dict[str, object] = {"max_input_tokens": window, "image_inputs": True}
+        vision = str(settings.get("FIREFLY_SUPPORTS_VISION", "")).lower()
+        if vision in ("true", "false"):
+            profile["image_inputs"] = vision == "true"
+        return AntigravityChatModel(
+            model_name=model_name,
+            agy_command=base_url,
+            timeout=effective_timeout,
+            profile=profile,
+        )
+    if provider == CODEX_PROVIDER:
+        if not model_name:
+            raise ValueError("请在设置 → API 与模型中选择 Codex 模型。")
+        base_url = settings.get("CODEX_BASE_URL", "").strip() or CODEX_DEFAULT_COMMAND
+        model_match = _DEEP_REASONING_MODEL.search(model_name)
+        deep_model = bool(reasoning_effort or model_match)
+        effective_timeout = (
+            float(timeout)
+            if timeout is not None
+            else (600.0 if (mode in {"code", "writing"} or deep_model) else 240.0)
+        )
+        window = configured_context_window(settings.get("FIREFLY_CONTEXT_WINDOW"))
+        profile = {"max_input_tokens": window, "image_inputs": True}
+        vision = str(settings.get("FIREFLY_SUPPORTS_VISION", "")).lower()
+        if vision in ("true", "false"):
+            profile["image_inputs"] = vision == "true"
+        return CodexChatModel(
+            model_name=model_name,
+            codex_command=base_url,
+            timeout=effective_timeout,
+            reasoning_effort=str(reasoning_effort or ""),
+            profile=profile,
+        )
     key_name = "OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"
     key = settings.get(key_name, "").strip()
     if not model_name or not key:
@@ -662,6 +724,70 @@ def make_model(mode: str, *, settings=None, timeout=None, max_retries=2,
     from langchain_anthropic import ChatAnthropic
 
     return ChatAnthropic(**kwargs)
+
+
+def _model_identity(model) -> tuple[str, str]:
+    if model is None:
+        return "", ""
+    cls = type(model).__name__.lower()
+    provider = (
+        ANTIGRAVITY_PROVIDER if "antigravity" in cls
+        else CODEX_PROVIDER if "codex" in cls
+        else "anthropic" if "anthropic" in cls
+        else "openai" if "openai" in cls
+        else ""
+    )
+    name = str(getattr(model, "model_name", "") or getattr(model, "model", "") or "").strip()
+    return provider, name
+
+
+def resolve_fallback_model(
+    mode: str,
+    *,
+    profiles=None,
+    primary_model=None,
+    model_factory=None,
+    **make_kwargs,
+):
+    """Build the configured fallback model when distinct from the failed primary model.
+
+    Returns ``(model, label, context_window)`` or ``None`` if no distinct fallback is available.
+    """
+    from fireflyccw.api_profiles import ApiProfiles, PROFILE_PATH
+
+    try:
+        resolved_profiles = profiles
+        if resolved_profiles is None:
+            if not PROFILE_PATH.exists():
+                return None
+            resolved_profiles = ApiProfiles()
+        settings = resolved_profiles.fallback_model_settings(
+            exclude_mode=mode if primary_model is None else None
+        )
+        if not settings:
+            return None
+        fb_provider = str(settings.get("FIREFLY_PROVIDER", "")).strip().lower()
+        fb_model_name = str(settings.get("FIREFLY_MODEL", "")).strip()
+        if not fb_model_name:
+            return None
+        prim_provider, prim_name = _model_identity(primary_model)
+        if prim_name and prim_name == fb_model_name and (not prim_provider or prim_provider == fb_provider):
+            return None
+        if primary_model is not None and profiles is None and type(primary_model).__name__ == "OfflineModel":
+            return None
+        if callable(model_factory):
+            try:
+                fb_model = model_factory(mode, settings=settings, **make_kwargs)
+            except TypeError:
+                fb_model = make_model(mode, settings=settings, **make_kwargs)
+        else:
+            fb_model = make_model(mode, settings=settings, **make_kwargs)
+        label = resolved_profiles.fallback_label() or fb_model_name
+        ctx = configured_context_window(settings.get("FIREFLY_CONTEXT_WINDOW"))
+        return fb_model, label, ctx
+    except Exception:
+        logger.debug("Unable to resolve fallback model", exc_info=True)
+        return None
 
 
 class _FinishState(AgentState):
@@ -1137,19 +1263,48 @@ def open_agent(
                     "同一 ref 打不开时不要猜相邻编号或循环点击，改用最新快照中的明确 ref；连续失败就坦诚说还没打开。"
                     "工具只返回结果，不要把“我再翻翻”“我去看看”写成已经完成的观看，也不要用技术报告腔复述搜索过程。"
                 )
-        agent = create_deep_agent(
-            model=model,
-            system_prompt=system_prompt,
-            backend=backend,
-            middleware=middleware,
-            subagents=subagents,
-            memory=memory_sources,
-            checkpointer=saver,
-            name=f"fireflyccw-{mode}",
-            skills=skills,
-            tools=tools,
-            permissions=permissions,
-        )
+        if isinstance(model, (AntigravityChatModel, CodexChatModel)):
+            cli_skills_dirs: list[Path] = []
+            if skills_mount_root is not None and skills_mount_root.is_dir():
+                cli_skills_dirs.append(skills_mount_root)
+            elif mode == "chat" and (files / "skills").is_dir():
+                cli_skills_dirs.append(files / "skills")
+            agent_cls = CodexAppServerAgent if isinstance(model, CodexChatModel) else AntigravityAcpAgent
+            agent = agent_cls(
+                model,
+                mode=mode,
+                system_prompt=system_prompt,
+                tools=list(tools or []),
+                workspace_dir=files,
+                scope_dir=scope,
+                skills_dirs=cli_skills_dirs,
+                subagents=[],
+                allow_workspace_files=bool(mode == "code"),
+                allow_native_subagents=bool(mode == "code" and code_subagents_enabled),
+                max_tool_calls=120 if mode == "code" else 60,
+                take_steering=take_steering,
+                memory_providers=list(memory_middleware),
+                readonly=readonly,
+                permission_state=permission_state,
+                cancel_event=cancel_event,
+                on_usage=on_usage,
+                include_clock=(reminders is not None and mode == "chat"),
+                persist_session=True,
+            )
+        else:
+            agent = create_deep_agent(
+                model=model,
+                system_prompt=system_prompt,
+                backend=backend,
+                middleware=middleware,
+                subagents=subagents,
+                memory=memory_sources,
+                checkpointer=saver,
+                name=f"fireflyccw-{mode}",
+                skills=skills,
+                tools=tools,
+                permissions=permissions,
+            )
         try:
             yield agent, config
         finally:

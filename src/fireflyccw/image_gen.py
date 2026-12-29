@@ -618,20 +618,44 @@ def generate_image_bytes(
     if not isinstance(settings, dict):
         raise ImageGenerationError("尚未配置生图模型，请在「设置 → 模型服务 → 生图模型」中选择。")
     provider = str(settings.get("FIREFLY_PROVIDER") or "openai").strip().lower()
-    if provider != "openai":
-        raise ImageGenerationError("当前生图功能需要 OpenAI 兼容接口，请在「设置 → 模型服务 → 生图模型」中改选 OpenAI 兼容站点。")
-    base = str(settings.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
-    key = str(settings.get("OPENAI_API_KEY") or "").strip()
-    model = str(settings.get("FIREFLY_MODEL") or "").strip()
-    if not base or not key or not model:
-        raise ImageGenerationError("生图模型配置不完整，请在「设置 → 模型服务 → 生图模型」中检查 API 与模型。")
-
     clean_size = normalize_size(size)
     refs: list[tuple[str, bytes]] = []
     if reference_images:
         refs.extend((str(name or "reference.png"), bytes(data)) for name, data in reference_images if data)
     elif reference_image:
         refs.append((str(reference_name or "reference.png"), bytes(reference_image)))
+
+    if provider == "antigravity":
+        from fireflyccw.antigravity_acp import (
+            ANTIGRAVITY_DEFAULT_COMMAND,
+            AntigravityError,
+            generate_agy_image_bytes,
+        )
+
+        command = str(settings.get("ANTIGRAVITY_BASE_URL") or "").strip() or ANTIGRAVITY_DEFAULT_COMMAND
+        try:
+            raw, revised = generate_agy_image_bytes(
+                text,
+                command=command,
+                size=clean_size,
+                timeout=timeout,
+                reference_images=refs,
+            )
+            return ensure_png_bytes(raw), revised
+        except (AntigravityError, TimeoutError) as exc:
+            raise ImageGenerationError(str(exc)) from exc
+        except ImageGenerationError:
+            raise
+        except Exception as exc:
+            raise ImageGenerationError(f"Antigravity 生图失败：{exc}") from exc
+
+    if provider != "openai":
+        raise ImageGenerationError("当前生图功能支持 OpenAI 兼容接口或 Antigravity（本机 CLI），请在「设置 → 模型服务 → 生图模型」中切换。")
+    base = str(settings.get("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    key = str(settings.get("OPENAI_API_KEY") or "").strip()
+    model = str(settings.get("FIREFLY_MODEL") or "").strip()
+    if not base or not key or not model:
+        raise ImageGenerationError("生图模型配置不完整，请在「设置 → 模型服务 → 生图模型」中检查 API 与模型。")
 
     identity_portrait = text.startswith(FIREFLY_CHARACTER_ANCHOR)
     if refs and not identity_portrait:

@@ -44,6 +44,7 @@ from fireflyccw.conversation.attachments import message_content
 from fireflyccw.conversation.thumbnails import attachment_full_image, attachment_preview
 from fireflyccw.runtime import (
     DATA_ROOT, DEFAULT_CONTEXT_WINDOW, STEERING_PREFIX, make_model, open_agent,
+    resolve_fallback_model,
 )
 from fireflyccw.chibi_events import memory_pose, task_pose
 from fireflyccw.coding.background import BackgroundProcessManager
@@ -234,12 +235,14 @@ class RequestWorker(QThread):
     reviewCompleted = Signal(str, str, object, bool, str)
     approvalRequested = Signal(str, object)
     commandEvent = Signal(str, object)
+    fallbackActivated = Signal(str, str)
 
     def __init__(self, conversation: dict, message: str, model, root: Path, parent, *,
                  message_id: int, attachments: list[dict], context_window: int = DEFAULT_CONTEXT_WINDOW,
                  compose: bool = False, documents: list[dict] | None = None, is_retry: bool = False,
                  workspace_dir: Path | None = None, review_store=None, search_settings=None,
                  literature_settings=None, image_settings_provider=None, browser_controller=None, reminders=None,
+                 fallback_resolver=None,
                  project_name: str = "", memory_queue=None,
                  conversation_attachments: list[dict] | None = None,
                  image_references: dict[str, list[Path]] | None = None,
@@ -272,6 +275,7 @@ class RequestWorker(QThread):
         self.image_settings_provider = image_settings_provider
         self.browser_controller = browser_controller
         self.reminders = reminders
+        self.fallback_resolver = fallback_resolver
         self.project_name = project_name
         self.usage_store = usage_store or TokenUsageStore(root)
         self.memory_queue = memory_queue
@@ -424,7 +428,13 @@ class RequestWorker(QThread):
     def on_usage(self, *, source="model", **usage):
         item = self.conversation
         provider_class = type(self.model).__name__.lower()
-        provider = "anthropic" if "anthropic" in provider_class else "openai" if "openai" in provider_class else ""
+        provider = (
+            "antigravity" if "antigravity" in provider_class
+            else "codex" if "codex" in provider_class
+            else "anthropic" if "anthropic" in provider_class
+            else "openai" if "openai" in provider_class
+            else ""
+        )
         self.usage_store.record_safe(
             mode=item["mode"], source=source,
             model=getattr(self.model, "model_name", "") or getattr(self.model, "model", "") or "未知模型",
@@ -445,54 +455,76 @@ class RequestWorker(QThread):
                 self.completed.emit(item["id"], self.message_id, reply, "")
             return
         if self.compose:
-            try:
-                from deepagents.backends import FilesystemBackend
-                agent_kwargs = _supported_agent_kwargs({
-                    "session": item["id"],
-                    "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
-                    "model": self.model, "context_window": self.context_window, "data_root": self.root,
-                    "workspace_dir": self.workspace_dir,
-                    "search_settings": self.search_settings,
-                    "browser_controller": self.browser_controller,
-                    "literature_settings": self.literature_settings,
-                    "attachment_pdfs": self.conversation_attachments,
-                    "on_usage": self.on_usage,
-                    "permission_state": self.permission_state,
-                    "background_manager": self.background_manager,
-                    "cancel_event": self.cancel_event,
-                    "on_command_event": lambda event: self.commandEvent.emit(item["id"], event),
-                    "code_mode": self.code_mode if item["mode"] == "code" else "implement",
-                    "enable_web_search": self.code_web_search if item["mode"] == "code" else True,
-                    "code_subagents_enabled": self.code_subagents_enabled,
-                    "code_protect_sensitive_files": self.code_protect_sensitive_files,
-                    "code_load_agents_md": self.code_load_agents_md,
-                    "code_discover_workspace_skills": self.code_discover_workspace_skills,
-                    "code_rubric_enabled": self.code_rubric_enabled,
-                })
-                with open_agent(item["mode"], **agent_kwargs) as (agent, config):
-                    backend = FilesystemBackend(
-                        root_dir=self.workspace_dir or (
-                            self.root / item["mode"] / (item.get("project_id") or item["id"]) / "files"),
-                        virtual_mode=True,
+            from deepagents.backends import FilesystemBackend
+            used_fallback = False
+            while True:
+                try:
+                    agent_kwargs = _supported_agent_kwargs({
+                        "session": item["id"],
+                        "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
+                        "model": self.model, "context_window": self.context_window, "data_root": self.root,
+                        "workspace_dir": self.workspace_dir,
+                        "search_settings": self.search_settings,
+                        "browser_controller": self.browser_controller,
+                        "literature_settings": self.literature_settings,
+                        "attachment_pdfs": self.conversation_attachments,
+                        "on_usage": self.on_usage,
+                        "permission_state": self.permission_state,
+                        "background_manager": self.background_manager,
+                        "cancel_event": self.cancel_event,
+                        "on_command_event": lambda event: self.commandEvent.emit(item["id"], event),
+                        "code_mode": self.code_mode if item["mode"] == "code" else "implement",
+                        "enable_web_search": self.code_web_search if item["mode"] == "code" else True,
+                        "code_subagents_enabled": self.code_subagents_enabled,
+                        "code_protect_sensitive_files": self.code_protect_sensitive_files,
+                        "code_load_agents_md": self.code_load_agents_md,
+                        "code_discover_workspace_skills": self.code_discover_workspace_skills,
+                        "code_rubric_enabled": self.code_rubric_enabled,
+                    })
+                    with open_agent(item["mode"], **agent_kwargs) as (agent, config):
+                        backend = FilesystemBackend(
+                            root_dir=self.workspace_dir or (
+                                self.root / item["mode"] / (item.get("project_id") or item["id"]) / "files"),
+                            virtual_mode=True,
+                        )
+                        result = compact_context(
+                            agent, config, self.model, backend, self.context_window,
+                            on_usage=self.on_usage,
+                            on_before_compact=self.flush_memory_before_compact,
+                        )
+                        if result is None:
+                            notice = "当前没有足够的历史内容需要压缩。"
+                        else:
+                            notice = f"上下文已压缩：约 {result[0]:,} → {result[1]:,} tokens。"
+                        self.composeCompleted.emit(item["id"], notice)
+                    return
+                except Exception as error:
+                    if (
+                        not used_fallback
+                        and not self.isInterruptionRequested()
+                        and not self.cancel_event.is_set()
+                        and not isinstance(error, ContextCompactionError)
+                        and callable(self.fallback_resolver)
+                    ):
+                        resolved = self.fallback_resolver(self.model)
+                        if resolved is not None:
+                            fb_model, fb_label, fb_ctx = resolved
+                            used_fallback = True
+                            self.model = fb_model
+                            if fb_ctx:
+                                self.context_window = fb_ctx
+                            self.fallbackActivated.emit(
+                                item["id"],
+                                f"主模型压缩失败，已自动切换兜底模型「{fb_label}」重试…",
+                            )
+                            continue
+                    notice = str(error) if isinstance(error, ContextCompactionError) else connection_error(
+                        error,
+                        model=getattr(self.model, "model_name", "") or getattr(self.model, "model", ""),
+                        mode=item["mode"],
                     )
-                    result = compact_context(
-                        agent, config, self.model, backend, self.context_window,
-                        on_usage=self.on_usage,
-                        on_before_compact=self.flush_memory_before_compact,
-                    )
-                    if result is None:
-                        notice = "当前没有足够的历史内容需要压缩。"
-                    else:
-                        notice = f"上下文已压缩：约 {result[0]:,} → {result[1]:,} tokens。"
-                    self.composeCompleted.emit(item["id"], notice)
-            except Exception as error:
-                notice = str(error) if isinstance(error, ContextCompactionError) else connection_error(
-                    error,
-                    model=getattr(self.model, "model_name", "") or getattr(self.model, "model", ""),
-                    mode=item["mode"],
-                )
-                self.composeCompleted.emit(item["id"], f"压缩未完成：{notice}")
-            return
+                    self.composeCompleted.emit(item["id"], f"压缩未完成：{notice}")
+                    return
         run_id = None
         store = self.review_store
         project = item.get("project_id") or item["id"]
@@ -603,163 +635,189 @@ class RequestWorker(QThread):
             self.progressed.emit(item["id"], self.message_id, trace.snapshot(), force)
 
         error = ""
-        try:
-            agent_kwargs = _supported_agent_kwargs({
-                "session": item["id"],
-                "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
-                "model": self.model, "context_window": self.context_window, "data_root": self.root,
-                "workspace_dir": self.workspace_dir,
-                "search_settings": self.search_settings,
-                "browser_controller": self.browser_controller,
-                "reminders": self.reminders,
-                "literature_settings": self.literature_settings,
-                "image_settings_provider": self.image_settings_provider,
-                "image_references": self.image_references,
-                "attachment_pdfs": self.conversation_attachments,
-                "on_usage": self.on_usage,
-                "permission_state": self.permission_state,
-                "background_manager": self.background_manager,
-                "cancel_event": self.cancel_event,
-                "on_command_event": lambda event: self.commandEvent.emit(item["id"], event),
-                "code_mode": self.code_mode if item["mode"] == "code" else "implement",
-                "enable_web_search": self.code_web_search if item["mode"] == "code" else True,
-                "code_subagents_enabled": self.code_subagents_enabled,
-                "code_protect_sensitive_files": self.code_protect_sensitive_files,
-                "code_load_agents_md": self.code_load_agents_md,
-                "code_discover_workspace_skills": self.code_discover_workspace_skills,
-                "code_rubric_enabled": self.code_rubric_enabled,
-                "chat_expression_frequency": self.chat_expression_frequency,
-                "take_steering": self.take_steering,
-            })
-            with open_agent(item["mode"], **agent_kwargs) as (agent, config):
-                human_id = f"ui-{self.message_id}"
-                checkpoint = self._pending_checkpoint(agent, config, human_id=human_id) if self.is_retry else None
-                if checkpoint is not None:
-                    stream_input = None
-                    saved = getattr(checkpoint, "values", None)
-                    if item["mode"] == "code" and isinstance(saved, dict) and saved.get("todos"):
-                        trace.consume("updates", {"todos": saved["todos"]})
-                        progress(force=True)
-                else:
-                    if item["mode"] == "code" and self.code_context_refs:
-                        context_text = self._render_code_refs(self.message_id, self.code_context_refs)
-                        if isinstance(content, str):
-                            content += "\n\n" + context_text
-                        else:
-                            content.append({"type": "text", "text": context_text})
-                    stream_input = {"messages": [HumanMessage(content=content, id=human_id)]}
-                    if item["mode"] == "code" and self.code_rubric_enabled and self.code_mode in {"implement", "debug"}:
-                        stream_input["rubric"] = CODE_DEFAULT_RUBRIC
-                tool_json_retries = 0
-                max_tool_json_retries = 2
-                connection_retries = 0
-                max_connection_retries = 2
-                while not self.isInterruptionRequested():
-                    interrupted = None
-                    saw_any_event = False
-                    try:
-                        try:
-                            events = agent.stream(
-                                stream_input, config, stream_mode=["messages", "updates"],
-                                subgraphs=True,
-                            )
-                        except TypeError:
-                            events = agent.stream(
-                                stream_input, config, stream_mode=["messages", "updates"],
-                            )
-                        for event in events:
-                            if isinstance(event, tuple) and len(event) == 3:
-                                namespace, kind, data = event
+        used_fallback = False
+        rendered_code_refs = False
+        fallback_notice_label = ""
+        while True:
+            try:
+                agent_kwargs = _supported_agent_kwargs({
+                    "session": item["id"],
+                    "project": (item.get("project_id") or item["id"]) if item["mode"] in PROJECT_MODES else None,
+                    "model": self.model, "context_window": self.context_window, "data_root": self.root,
+                    "workspace_dir": self.workspace_dir,
+                    "search_settings": self.search_settings,
+                    "browser_controller": self.browser_controller,
+                    "reminders": self.reminders,
+                    "literature_settings": self.literature_settings,
+                    "image_settings_provider": self.image_settings_provider,
+                    "image_references": self.image_references,
+                    "attachment_pdfs": self.conversation_attachments,
+                    "on_usage": self.on_usage,
+                    "permission_state": self.permission_state,
+                    "background_manager": self.background_manager,
+                    "cancel_event": self.cancel_event,
+                    "on_command_event": lambda event: self.commandEvent.emit(item["id"], event),
+                    "code_mode": self.code_mode if item["mode"] == "code" else "implement",
+                    "enable_web_search": self.code_web_search if item["mode"] == "code" else True,
+                    "code_subagents_enabled": self.code_subagents_enabled,
+                    "code_protect_sensitive_files": self.code_protect_sensitive_files,
+                    "code_load_agents_md": self.code_load_agents_md,
+                    "code_discover_workspace_skills": self.code_discover_workspace_skills,
+                    "code_rubric_enabled": self.code_rubric_enabled,
+                    "chat_expression_frequency": self.chat_expression_frequency,
+                    "take_steering": self.take_steering,
+                })
+                with open_agent(item["mode"], **agent_kwargs) as (agent, config):
+                    human_id = f"ui-{self.message_id}" if not used_fallback else f"ui-{self.message_id}-fallback"
+                    checkpoint = self._pending_checkpoint(agent, config, human_id=f"ui-{self.message_id}") if (self.is_retry or used_fallback) else None
+                    if checkpoint is not None:
+                        stream_input = None
+                        saved = getattr(checkpoint, "values", None)
+                        if item["mode"] == "code" and isinstance(saved, dict) and saved.get("todos"):
+                            trace.consume("updates", {"todos": saved["todos"]})
+                            progress(force=True)
+                    else:
+                        if item["mode"] == "code" and self.code_context_refs and not rendered_code_refs:
+                            rendered_code_refs = True
+                            context_text = self._render_code_refs(self.message_id, self.code_context_refs)
+                            if isinstance(content, str):
+                                content += "\n\n" + context_text
                             else:
-                                namespace, kind, data = (), event[0], event[1]
-                            saw_any_event = True
-                            if self.isInterruptionRequested():
-                                break
-                            if kind == "updates":
-                                interrupted = self._find_command_interrupt(data)
-                            immediate = trace.consume(kind, data, namespace=namespace)
-                            progress(force=immediate)
-                            if run_id and kind == "updates" and immediate:
-                                self._scan_after_write(run_id, trace)
-                            if interrupted:
-                                break
-                    except Exception as stream_exc:
-                        if self.isInterruptionRequested() or self.cancel_event.is_set():
-                            raise
-                        if is_tool_call_json_error(stream_exc):
-                            if tool_json_retries >= max_tool_json_retries:
+                                content.append({"type": "text", "text": context_text})
+                        stream_input = {"messages": [HumanMessage(content=content, id=human_id)]}
+                        if item["mode"] == "code" and self.code_rubric_enabled and self.code_mode in {"implement", "debug"}:
+                            stream_input["rubric"] = CODE_DEFAULT_RUBRIC
+                    tool_json_retries = 0
+                    max_tool_json_retries = 2
+                    connection_retries = 0
+                    max_connection_retries = 2
+                    while not self.isInterruptionRequested():
+                        interrupted = None
+                        saw_any_event = False
+                        try:
+                            try:
+                                events = agent.stream(
+                                    stream_input, config, stream_mode=["messages", "updates"],
+                                    subgraphs=True,
+                                )
+                            except TypeError:
+                                events = agent.stream(
+                                    stream_input, config, stream_mode=["messages", "updates"],
+                                )
+                            for event in events:
+                                if isinstance(event, tuple) and len(event) == 3:
+                                    namespace, kind, data = event
+                                else:
+                                    namespace, kind, data = (), event[0], event[1]
+                                saw_any_event = True
+                                if self.isInterruptionRequested():
+                                    break
+                                if kind == "updates":
+                                    interrupted = self._find_command_interrupt(data)
+                                immediate = trace.consume(kind, data, namespace=namespace)
+                                progress(force=immediate)
+                                if run_id and kind == "updates" and immediate:
+                                    self._scan_after_write(run_id, trace)
+                                if interrupted:
+                                    break
+                        except Exception as stream_exc:
+                            if self.isInterruptionRequested() or self.cancel_event.is_set():
                                 raise
-                            tool_json_retries += 1
-                            logger.warning(
-                                "Retrying after malformed tool-call JSON APIError (%d/%d): %s",
-                                tool_json_retries, max_tool_json_retries, type(stream_exc).__name__,
-                            )
-                            has_pending = self._pending_checkpoint(agent, config) is not None
-                            if saw_any_event or has_pending:
+                            if is_tool_call_json_error(stream_exc):
+                                if tool_json_retries >= max_tool_json_retries:
+                                    raise
+                                tool_json_retries += 1
+                                logger.warning(
+                                    "Retrying after malformed tool-call JSON APIError (%d/%d): %s",
+                                    tool_json_retries, max_tool_json_retries, type(stream_exc).__name__,
+                                )
+                                has_pending = self._pending_checkpoint(agent, config) is not None
+                                if saw_any_event or has_pending:
+                                    stream_input = None
+                                delay = 0.35
+                            elif connection_retries < max_connection_retries and is_transient_connection_error(stream_exc):
+                                has_pending = self._pending_checkpoint(agent, config) is not None
+                                if not (saw_any_event or has_pending):
+                                    raise  # The SDK already retried a cold request.
+                                connection_retries += 1
+                                logger.warning(
+                                    "Retrying interrupted turn after transient connection error (%d/%d): %s",
+                                    connection_retries, max_connection_retries, type(stream_exc).__name__,
+                                )
                                 stream_input = None
-                            delay = 0.35
-                        elif connection_retries < max_connection_retries and is_transient_connection_error(stream_exc):
-                            has_pending = self._pending_checkpoint(agent, config) is not None
-                            if not (saw_any_event or has_pending):
-                                raise  # The SDK already retried a cold request.
-                            connection_retries += 1
-                            logger.warning(
-                                "Retrying interrupted turn after transient connection error (%d/%d): %s",
-                                connection_retries, max_connection_retries, type(stream_exc).__name__,
-                            )
-                            stream_input = None
-                            if trace.turn_id is not None and trace.turn_id not in trace.completed_turns:
-                                # Discard only the unfinished reply/parser, keeping reasoning and tool steps.
+                                if trace.turn_id is not None and trace.turn_id not in trace.completed_turns:
+                                    # Discard only the unfinished reply/parser, keeping reasoning and tool steps.
+                                    trace._turn(None)
+                                    progress(force=True)
+                                delay = 0.6 * (2 ** (connection_retries - 1))
+                            else:
+                                raise
+                            self.cancel_event.wait(delay)
+                            if self.isInterruptionRequested() or self.cancel_event.is_set():
+                                error = "请求已取消。"
+                                break
+                            continue
+                        if interrupted is None:
+                            interrupted = self._state_command_interrupt(agent, config)
+                        if interrupted is None:
+                            # Catch messages between the final model hook and stream shutdown.
+                            # Later submissions go to the next run instead of being lost.
+                            if extra := self.take_steering(close_if_empty=True):
+                                stream_input = {"messages": extra}
                                 trace._turn(None)
                                 progress(force=True)
-                            delay = 0.6 * (2 ** (connection_retries - 1))
-                        else:
-                            raise
-                        self.cancel_event.wait(delay)
-                        if self.isInterruptionRequested() or self.cancel_event.is_set():
+                                continue
+                            break
+                        decision = self._wait_for_approval(interrupted)
+                        if decision is None:
                             error = "请求已取消。"
                             break
-                        continue
-                    if interrupted is None:
-                        interrupted = self._state_command_interrupt(agent, config)
-                    if interrupted is None:
-                        # Catch messages between the final model hook and stream shutdown.
-                        # Later submissions go to the next run instead of being lost.
-                        if extra := self.take_steering(close_if_empty=True):
-                            stream_input = {"messages": extra}
-                            trace._turn(None)
-                            progress(force=True)
-                            continue
-                        break
-                    decision = self._wait_for_approval(interrupted)
-                    if decision is None:
-                        error = "请求已取消。"
-                        break
-                    stream_input = Command(resume=decision)
-            self.desktop_context_consumed = bool(self.desktop_context)
-            if self.isInterruptionRequested():
-                error = "请求已取消。"
-            if not error:
-                names = {step.get("tool") for step in trace.steps.values()}
-                if "save_chat_memory" in names:
-                    self.memoryUpdated.emit("chat")
-                if "save_code_memory" in names:
-                    self.memoryUpdated.emit(
-                        f"code:{item.get('project_id') or item['id']}"
-                    )
-        except Exception as exception:
-            if self.isInterruptionRequested() or self.cancel_event.is_set():
-                error = "请求已取消。"
-            else:
+                        stream_input = Command(resume=decision)
+                self.desktop_context_consumed = bool(self.desktop_context)
+                if self.isInterruptionRequested():
+                    error = "请求已取消。"
+                if not error:
+                    names = {step.get("tool") for step in trace.steps.values()}
+                    if "save_chat_memory" in names:
+                        self.memoryUpdated.emit("chat")
+                    if "save_code_memory" in names:
+                        self.memoryUpdated.emit(
+                            f"code:{item.get('project_id') or item['id']}"
+                        )
+                break
+            except Exception as exception:
+                if self.isInterruptionRequested() or self.cancel_event.is_set():
+                    error = "请求已取消。"
+                    break
                 logger.warning(
-                    "RequestWorker failed (%s, mode=%s): %s",
-                    type(exception).__name__, item.get("mode"), sanitize_error_detail(exception),
+                    "RequestWorker failed (%s, mode=%s, fallback=%s): %s",
+                    type(exception).__name__, item.get("mode"), used_fallback, sanitize_error_detail(exception),
                 )
+                if not used_fallback and callable(self.fallback_resolver):
+                    resolved = self.fallback_resolver(self.model)
+                    if resolved is not None:
+                        fb_model, fb_label, fb_ctx = resolved
+                        primary_name = getattr(self.model, "model_name", "") or getattr(self.model, "model", "") or "主模型"
+                        used_fallback = True
+                        fallback_notice_label = fb_label
+                        self.model = fb_model
+                        if fb_ctx:
+                            self.context_window = fb_ctx
+                        trace._turn(None)
+                        progress(force=True)
+                        self.fallbackActivated.emit(
+                            item["id"],
+                            f"主模型「{primary_name}」调用失败，已自动切换兜底模型「{fb_label}」继续回复。",
+                        )
+                        continue
                 error = connection_error(
                     exception,
                     model=getattr(self.model, "model_name", "") or getattr(self.model, "model", ""),
                     mode=item["mode"],
                 )
+                if used_fallback and fallback_notice_label:
+                    error = f"主模型与兜底模型「{fallback_notice_label}」均调用失败：{error}"
+                break
         trace.finish(failed=bool(error))
         progress(force=True)
         return ("" if error else trace.content.strip() or "本轮没有生成文字回复。"), error
@@ -3030,31 +3088,54 @@ class ConversationBridge(QObject):
             self.accepted.emit(mode, key)
             self.publish()
             return True
+        initial_fallback_notice = ""
         try:
             model = self.model_factory(mode)
         except ValueError as error:
-            self.notice = str(error)
-            self.publish()
-            return
+            resolved = self._resolve_fallback_for(mode, primary_model=None)
+            if resolved is None:
+                self.notice = str(error)
+                self.publish()
+                return
+            model, fb_label, _ = resolved
+            initial_fallback_notice = f"主模型暂不可用，已自动使用兜底模型「{fb_label}」。"
         if not key:
             key = self._ensure_active_conversation()
             self.show_archived = False
         if feedback:
             message_id = self.store.submit(key, text, code_workflow=code_workflow, attach_drafts=False)
-            self.start_request(key, message_id, text, model, retry_refs=[])
+            self.start_request(key, message_id, text, model, retry_refs=[], initial_notice=initial_fallback_notice)
             return key in self._runs
         if compose:
             self.accepted.emit(mode, key)
-            self.start_request(key, 0, "", model, compose=True)
+            self.start_request(key, 0, "", model, compose=True, initial_notice=initial_fallback_notice)
         else:
             refs = self._code_context_refs.get(key) if mode == "code" else None
             message_id = self.store.submit(key, text, code_refs=refs, code_workflow=code_workflow)
             self.accepted.emit(mode, key)
-            self.start_request(key, message_id, text, model)
+            self.start_request(key, message_id, text, model, initial_notice=initial_fallback_notice)
         return True
 
     def _request_workflow(self):
         return dict(code_mode=self.code_mode, code_web_search=self.code_web_search)
+
+    def _resolve_fallback_for(self, mode, primary_model=None):
+        if self.api_profiles is None:
+            return None
+        return resolve_fallback_model(
+            mode,
+            profiles=self.api_profiles,
+            primary_model=primary_model,
+            model_factory=self.model_factory,
+        )
+
+    @Slot(str, str)
+    def _on_fallback_activated(self, key, notice):
+        if self._shutting_down:
+            return
+        if self.active.get(self.mode) == key or not self.notice:
+            self.notice = notice
+            self.publish()
 
     @Slot(int)
     def retry(self, message_id):
@@ -3073,12 +3154,17 @@ class ConversationBridge(QObject):
             return
         following = messages[index + 1] if index + 1 < len(messages) else None
         superseded_error = following if following and following["role"] == "error" else None
+        initial_fallback_notice = ""
         try:
             model = self.model_factory(conversation["mode"])
         except ValueError as error:
-            self.notice = str(error)
-            self.publish()
-            return
+            resolved = self._resolve_fallback_for(conversation["mode"], primary_model=None)
+            if resolved is None:
+                self.notice = str(error)
+                self.publish()
+                return
+            model, fb_label, _ = resolved
+            initial_fallback_notice = f"主模型暂不可用，已自动使用兜底模型「{fb_label}」。"
         self.store.set_message_status(key, message_id, "sending")
         workflow = None
         if conversation["mode"] == "code" and (saved := message.get("code_workflow")):
@@ -3090,7 +3176,8 @@ class ConversationBridge(QObject):
             workflow["code_web_search"] = self.code_web_search and saved.get("web_search") is True
         self.start_request(key, message_id, message["content"], model,
                            is_retry=True, superseded_error=superseded_error,
-                           retry_refs=message.get("code_context_refs"), workflow=workflow)
+                           retry_refs=message.get("code_context_refs"), workflow=workflow,
+                           initial_notice=initial_fallback_notice)
 
     def _code_harness_preferences(self):
         preferences = self.preferences_bridge or self.preferences
@@ -3113,7 +3200,7 @@ class ConversationBridge(QObject):
 
     def start_request(self, key, message_id, text, model, *, compose=False,
                       bundled_message_ids=None, bundled_user_texts=None, is_retry=False, superseded_error=None,
-                      retry_refs=None, workflow=None, queued_followups=None):
+                      retry_refs=None, workflow=None, queued_followups=None, initial_notice=""):
         conversation = self.store.get(key)
         mode = conversation["mode"]
         project = conversation.get("project_id") if mode in PROJECT_MODES else None
@@ -3152,7 +3239,7 @@ class ConversationBridge(QObject):
             "conversation_id": key, "message_id": message_id, "mode": mode,
             "reasoning": "", "steps": [], "content": "", "duration_ms": 0,
         }
-        self.notice = "正在压缩上下文…" if compose else ""
+        self.notice = initial_notice or ("正在压缩上下文…" if compose else "")
         worker = RequestWorker(
             conversation, text, model, self.root, self,
             message_id=message_id, attachments=attachments, is_retry=is_retry,
@@ -3166,6 +3253,7 @@ class ConversationBridge(QObject):
             search_settings=self.search_settings,
             browser_controller=self.browser_controller,
             reminders=self.reminders if mode == "chat" else None,
+            fallback_resolver=(lambda failed_model, m=mode: self._resolve_fallback_for(m, primary_model=failed_model)),
             literature_settings=self.literature_settings,
             image_settings_provider=(
                 (lambda profiles=self.api_profiles: profiles.image_model_settings())
@@ -3199,6 +3287,7 @@ class ConversationBridge(QObject):
         self._connect_execution(worker)
         worker.completed.connect(self.result)
         worker.progressed.connect(self.progress)
+        worker.fallbackActivated.connect(self._on_fallback_activated)
         worker.codeContextPrepared.connect(self._code_context_prepared)
         worker.composeCompleted.connect(self.compose_result)
         worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
@@ -3569,7 +3658,7 @@ class ConversationWindow(QMainWindow):
         self.view.drag_state = self.bridge.dropState.emit
         self.settings = SettingsBridge(self, path=settings_path, environ=settings_environ)
         self.preferences = PreferencesBridge(self, root=root, desktop=desktop)
-        self.reminders = ReminderDialog(root, desktop=desktop)
+        self.reminders = ReminderDialog(root, desktop=desktop, preferences=self.preferences)
         self.bridge.reminders = self.reminders
         self.preferences.remindersRequested.connect(self.reminders.reveal)
         self.bridge.preferences = self.preferences
@@ -3664,6 +3753,8 @@ class ConversationWindow(QMainWindow):
 
     def _apply_window_theme(self, theme):
         prefs = theme if isinstance(theme, dict) else self.preferences.current()
+        if getattr(self, "reminders", None) is not None:
+            self.reminders.apply_theme(prefs)
         dark = prefs.get("theme", "dark") != "light"
         firefly_theme = str(prefs.get("firefly_theme", "classic") or "classic")
         default_bgs = {

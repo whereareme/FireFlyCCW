@@ -618,14 +618,14 @@ def _format_search(result):
 
 @tool
 def web_search(query: str) -> str:
-    """查询公开网页中的最新资讯，返回少量标题、来源和摘要。"""
+    """查询公开网页中的最新资讯、网络用语、热梗含义、缩写黑话、流行文化词条与实时事实，返回少量标题、来源和摘要。"""
     return _format_search(execute_search(query))
 
 
 def search_tool(settings):
     @tool("web_search")
     def configured_search(query: str) -> str:
-        """查询公开网页中的最新资讯，返回少量标题、来源和摘要。"""
+        """查询公开网页中的最新资讯、网络用语、热梗含义、缩写黑话、流行文化词条与实时事实，返回少量标题、来源和摘要。"""
         return _format_search(execute_search(
             query, settings_path=settings.path, environ=settings.environ,
         ))
