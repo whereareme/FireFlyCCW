@@ -54,6 +54,14 @@ def _is_expired(value: str | None) -> bool:
 
 def ensure_extraction_events(db: sqlite3.Connection) -> None:
     """Create/migrate the event table without requiring a fresh database."""
+    existing_idx = {
+        row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name IN ('extraction_event_key','extraction_event_status')"
+        )
+    }
+    if existing_idx == {"extraction_event_key", "extraction_event_status"}:
+        return
     db.execute("""
         CREATE TABLE IF NOT EXISTS memory_extraction_events (
             id INTEGER PRIMARY KEY,

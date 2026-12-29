@@ -1006,6 +1006,7 @@ class VoiceController(QObject):
                 audio = None
                 if not job.is_test and self.cache is not None:
                     audio = self.cache.get(job.text, job.config, mood=job.mood)
+                cache_hit = audio is not None
                 if provider == "local_model":
                     label_key = provider
                     if audio is None:
@@ -1031,7 +1032,7 @@ class VoiceController(QObject):
                             cancel_event=job.cancel_event,
                             ensure_weights=True,
                         )
-                if not job.is_test and self.cache is not None:
+                if not job.is_test and self.cache is not None and not cache_hit:
                     self.cache.put(job.text, job.config, audio, mood=job.mood)
                 if job.cancel_event.is_set() or job.generation != self._generation:
                     continue

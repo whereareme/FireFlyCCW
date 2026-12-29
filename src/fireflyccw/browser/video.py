@@ -367,6 +367,11 @@ class MediaEngine(QObject):
                 channel.disconnected.disconnect()
             except (RuntimeError, TypeError):
                 pass
+            try:
+                channel.close()
+                channel.deleteLater()
+            except RuntimeError:
+                pass
         proc, self.process = getattr(self, "process", None), None
         if proc is not None and isValid(proc):
             try:
@@ -562,14 +567,18 @@ class MediaView(QWidget):
     def send(self, action, value=None, callback=None, *, timeout_ms=None):
         request = None
         if callback:
+            if getattr(self.engine, "channel", None) is None:
+                QTimer.singleShot(0, self, lambda: callback(None))
+                return
             request = secrets.token_hex(8)
             self.callbacks[request] = callback
-            if timeout_ms:
+            effective_timeout = timeout_ms if timeout_ms is not None else 60_000
+            if effective_timeout:
                 def expire():
                     pending = self.callbacks.pop(request, None)
                     if pending:
                         pending(None)
-                QTimer.singleShot(timeout_ms, self, expire)
+                QTimer.singleShot(effective_timeout, self, expire)
         self.engine.send(self.tab, action, value, request)
 
     def setUrl(self, url):
@@ -623,6 +632,7 @@ class MediaView(QWidget):
 
     def dispose(self):
         self.hide()
+        self.callbacks.clear()
         self.engine.runtime.changed.disconnect(self._runtime_changed)
         if self.tab in self.engine.views:
             self.engine.remove(self.tab)

@@ -251,6 +251,10 @@ def _run_shell_process(
                     output.clear(); output.extend(bounded); truncated |= was_truncated
                 emit()
         finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
             emit(force=True)
 
     reader = threading.Thread(target=read_output, name="firefly-shell-reader", daemon=True)
@@ -270,9 +274,16 @@ def _run_shell_process(
         except subprocess.TimeoutExpired:
             try: proc.kill()
             except OSError: pass
+            try: proc.wait(timeout=1)
+            except subprocess.TimeoutExpired: pass
     else:
         proc.wait()
     reader.join(timeout=1)
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
     emit(force=True)
     text, was_truncated = snapshot()
     return {

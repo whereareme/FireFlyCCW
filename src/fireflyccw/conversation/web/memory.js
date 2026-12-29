@@ -1050,7 +1050,7 @@ window.FireflyMemory = (() => {
         attributes: true, attributeFilter: ["data-theme"],
       });
     }
-    bindForms(); window.addEventListener("resize", () => { startCanvas(); draw(); });
+    bindForms(); window.addEventListener("resize", () => { if (graphVisible()) { startCanvas(); draw(); } });
     window.addEventListener("keydown", event => {
       if (event.key === "Escape" && chatOpen && memoryZoomed) {
         event.preventDefault(); event.stopPropagation(); setMemoryZoom(false);

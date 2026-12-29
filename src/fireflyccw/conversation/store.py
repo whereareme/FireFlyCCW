@@ -30,6 +30,7 @@ class ConversationStore:
         self.db = sqlite3.connect(root / "conversations.sqlite")
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS projects (
@@ -364,13 +365,13 @@ class ConversationStore:
             if item["project_id"]:
                 self.db.execute("UPDATE projects SET archived=0 WHERE id=?", (item["project_id"],))
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str, *, clean_orphans: bool = True) -> None:
         item = self.get(key)
         with self.db:
             self.db.execute("DELETE FROM messages WHERE conversation_id=?", (key,))
             self.db.execute("DELETE FROM attachments WHERE conversation_id=?", (key,))
             self.db.execute("DELETE FROM conversations WHERE id=?", (key,))
-        if read_cache_policy(self.root)[0]:
+        if clean_orphans and read_cache_policy(self.root)[0]:
             try:
                 clean_figures(self.root, unreferenced_only=True)
             except Exception:
@@ -579,10 +580,33 @@ class ConversationStore:
             )
 
     def delete_message(self, key: str, message_id: int) -> bool:
+        stored_names = [
+            row["stored_name"] for row in self.db.execute(
+                "SELECT stored_name FROM attachments WHERE conversation_id=? AND message_id=?",
+                (key, message_id),
+            ).fetchall()
+        ]
         with self.db:
+            self.db.execute(
+                "DELETE FROM attachments WHERE conversation_id=? AND message_id=?",
+                (key, message_id),
+            )
             cur = self.db.execute(
                 "DELETE FROM messages WHERE conversation_id=? AND id=?", (key, message_id),
             )
+        if stored_names:
+            folder = self.attachments_root / key
+            try:
+                if folder.is_dir() and not folder.is_symlink():
+                    resolved_folder = folder.resolve()
+                    for name in stored_names:
+                        if not name or any(c in name for c in ("/", "\\", ":", "\0")) or ".." in name:
+                            continue
+                        target = (folder / name).resolve()
+                        if target.parent == resolved_folder and target.is_file():
+                            target.unlink(missing_ok=True)
+            except OSError:
+                pass
         return cur.rowcount > 0
 
     def append(self, key: str, role: str, content: str, thinking: dict | None = None,

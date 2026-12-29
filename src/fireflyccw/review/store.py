@@ -31,6 +31,8 @@ CODE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico
 CODE_MAX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_SNAPSHOT_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_SNAPSHOT_FILES = 1500
+MAX_STORED_FINISHED_RUNS = 30
+MAX_TEXT_STATS_CACHE = 10_000
 IGNORED_DIRS = {".git", ".fireflycw", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode", "skills"}
 WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 MAX_TREE_ENTRIES = 500
@@ -423,6 +425,7 @@ class ReviewStore:
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA synchronous=NORMAL")
         try:
             with db:
                 yield db
@@ -1097,6 +1100,14 @@ class ReviewStore:
                     before = db.execute(
                         "SELECT before_data FROM review_files WHERE run_id=? AND path=?", (run_id, path)
                     ).fetchone()["before_data"]
+                    if (
+                        before is None
+                        and row["change_type"] == "unchanged"
+                        and row["before_hash"] is not None
+                        and run["status"] == "finished"
+                    ):
+                        # Baseline blob for unchanged files was pruned after finish_run().
+                        continue
                 else:
                     before = None
                 kind, diff = self._change(path, before, after)
@@ -1124,8 +1135,27 @@ class ReviewStore:
                 with self.connect() as db:
                     db.execute("UPDATE review_runs SET status='finished', finished_at=CURRENT_TIMESTAMP WHERE id=?",
                                (run_id,))
+                    # Release baseline BLOBs for files that never changed in this finished run,
+                    # keeping lightweight hashes/metadata intact while preventing multi-GB bloat.
+                    db.execute(
+                        "UPDATE review_files SET before_data=NULL WHERE run_id=? AND change_type='unchanged'",
+                        (run_id,),
+                    )
+                    old_runs = [
+                        row[0] for row in db.execute(
+                            "SELECT id FROM review_runs WHERE status='finished' "
+                            "ORDER BY started_at DESC, rowid DESC LIMIT -1 OFFSET ?",
+                            (MAX_STORED_FINISHED_RUNS,),
+                        ).fetchall()
+                    ]
+                    if old_runs:
+                        placeholders = ",".join("?" for _ in old_runs)
+                        db.execute(f"DELETE FROM review_files WHERE run_id IN ({placeholders})", old_runs)
+                        db.execute(f"DELETE FROM review_runs WHERE id IN ({placeholders})", old_runs)
             finally:
                 self._file_stats = {key: value for key, value in self._file_stats.items() if key[0] != run_id}
+                if len(self._text_file_stats) > MAX_TEXT_STATS_CACHE:
+                    self._text_file_stats.clear()
         return self.run_payload(run_id)
 
     def runs(self):

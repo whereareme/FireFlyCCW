@@ -5,7 +5,7 @@ import os
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, QSettings, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from fireflyccw.api_profiles import DATA_ROOT
@@ -468,7 +468,7 @@ class PreferencesBridge(QObject):
             resolved["allow_fullscreen"] = allow_fullscreen
         return resolved
 
-    def current(self):
+    def current(self, *, include_storage: bool = True, include_autostart: bool = True):
         start_mode = self.settings.value("start_mode", "chat")
         if not isinstance(start_mode, str) or start_mode not in {"chat", "code"}:
             start_mode = "chat"
@@ -587,11 +587,15 @@ class PreferencesBridge(QObject):
             overlay_toggle_hotkey, _, _ = parse_overlay_hotkey(raw_overlay_hotkey)
         except ValueError:
             overlay_toggle_hotkey = DEFAULT_OVERLAY_TOGGLE_HOTKEY
-        try:
-            autostart_supported = is_autostart_supported()
-            launch_at_startup = get_autostart_enabled()
-        except OSError:
-            autostart_supported = is_autostart_supported()
+        if include_autostart:
+            try:
+                autostart_supported = is_autostart_supported()
+                launch_at_startup = get_autostart_enabled()
+            except OSError:
+                autostart_supported = is_autostart_supported()
+                launch_at_startup = False
+        else:
+            autostart_supported = False
             launch_at_startup = False
         update_feed_url = str(
             self.settings.value("update_feed_url", "")
@@ -681,7 +685,7 @@ class PreferencesBridge(QObject):
             "update_feed_url": update_feed_url,
             "skipped_update_version": str(self.settings.value("skipped_update_version", "") or "").strip(),
             "auto_update_check": not bool(os.environ.get("PYTEST_CURRENT_TEST")),
-            "storage": storage_stats(self.root),
+            "storage": storage_stats(self.root) if include_storage else {},
         }
 
     @Slot(result=str)
@@ -1052,11 +1056,19 @@ class PreferencesBridge(QObject):
                 pass
         worker.requestInterruption()
         worker.quit()
-        if worker.isRunning():
-            worker.wait(5000)
+        still_running = worker.isRunning() and not worker.wait(5000)
         if self._update_worker is worker:
             self._update_worker = None
-        worker.deleteLater()
+        if still_running:
+            # Never destroy a still-running QThread; detach from parent and delete once finished.
+            app = QCoreApplication.instance()
+            if app is not None:
+                worker.setParent(app)
+            else:
+                worker.setParent(None)
+            worker.finished.connect(worker.deleteLater)
+        else:
+            worker.deleteLater()
         self._update_installing = False
 
     @Slot(result=str)

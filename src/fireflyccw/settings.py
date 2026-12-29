@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit, urlunsplit
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QObject, QThread, Signal, Slot
 
 from fireflyccw.antigravity_acp import (
     ANTIGRAVITY_DEFAULT_COMMAND,
@@ -1250,10 +1250,17 @@ class SettingsBridge(QObject):
                 cancel()
         deadline = time.monotonic() + max(0, timeout_ms) / 1000
         running = []
+        app = QCoreApplication.instance()
         for worker in workers:
             if isinstance(worker, QThread) and worker.isRunning():
                 remaining = max(0, int((deadline - time.monotonic()) * 1000))
                 if not worker.wait(remaining):
+                    # Reparent running workers so destroying SettingsBridge cannot abort Qt.
+                    if app is not None:
+                        worker.setParent(app)
+                    else:
+                        worker.setParent(None)
+                    worker.finished.connect(worker.deleteLater)
                     running.append(worker)
         self.worker = None
         self.quota_worker = None

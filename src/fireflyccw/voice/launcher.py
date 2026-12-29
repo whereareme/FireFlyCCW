@@ -279,6 +279,16 @@ class GPTSoVITSProcessManager(QObject):
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
         with self._lock:
+            stale_proc = self._proc if self._proc is not None and self._proc.poll() is None else None
+            if stale_proc is not None:
+                self._proc = None
+        if stale_proc is not None:
+            try:
+                self._terminate_process(stale_proc)
+            except Exception:
+                logger.debug("Failed to terminate stale GPT-SoVITS process", exc_info=True)
+
+        with self._lock:
             self._close_log_unlocked()
             self._log_file = open(self.log_path, "w", encoding="utf-8", errors="replace")
             self._log_file.write(f"[FireFlyCCW] Launching: {' '.join(cmd)}\n")
@@ -342,6 +352,18 @@ class GPTSoVITSProcessManager(QObject):
                 return
             time.sleep(0.45)
 
+        # Terminate the hung startup process so it cannot remain orphaned holding GPU/RAM.
+        timed_out_proc = None
+        with self._lock:
+            if watch_gen == self._watch_gen and self._proc is not None and self._proc.poll() is None:
+                timed_out_proc = self._proc
+                self._proc = None
+                self._close_log_unlocked()
+        if timed_out_proc is not None:
+            try:
+                self._terminate_process(timed_out_proc)
+            except Exception:
+                logger.debug("Failed to terminate timed-out GPT-SoVITS process", exc_info=True)
         self._finish_startup(
             watch_gen,
             False,
@@ -364,6 +386,28 @@ class GPTSoVITSProcessManager(QObject):
             except Exception:
                 logger.exception("Voice launcher ready callback failed")
 
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        check=False,
+                    )
+                else:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
     def stop(self) -> dict[str, Any]:
         with self._lock:
             self._watch_gen += 1
@@ -382,22 +426,7 @@ class GPTSoVITSProcessManager(QObject):
 
         if proc is not None and managed:
             try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        if sys.platform == "win32":
-                            subprocess.run(
-                                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                                check=False,
-                            )
-                        else:
-                            proc.kill()
-                        proc.wait(timeout=2.0)
+                self._terminate_process(proc)
             except Exception:
                 logger.debug("Error stopping managed GPT-SoVITS process", exc_info=True)
 

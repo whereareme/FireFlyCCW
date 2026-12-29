@@ -296,6 +296,8 @@ class LiteratureLibraryStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_pdf_annotations_att_page
                     ON pdf_annotations(attachment_id, page_number);
+                CREATE INDEX IF NOT EXISTS idx_pdf_annotations_item_id
+                    ON pdf_annotations(item_id);
                 CREATE TABLE IF NOT EXISTS pdf_glossary (
                     id TEXT PRIMARY KEY,
                     item_id TEXT NOT NULL,

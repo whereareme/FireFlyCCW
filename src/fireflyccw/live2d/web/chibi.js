@@ -114,7 +114,22 @@ window.createChibi = async function () {
       if(disposed)return;
       disposed=true;
       root.destroy({children:true});
-      for(const slot of buffers)slot.texture.destroy(true);
+      for(const slot of buffers){
+        slot.texture.destroy(true);
+        if(slot.canvas&&slot.canvas!==sprite?.texture?.canvas){
+          slot.canvas.width=slot.canvas.height=0;
+        }
+      }
+      const kits=window.__chibiPortraitKits;
+      if(kits instanceof Map){
+        for(const kit of kits.values()){
+          if(kit.frontHead)kit.frontHead.width=kit.frontHead.height=0;
+          if(kit.skinFace)kit.skinFace.width=kit.skinFace.height=0;
+          if(kit.bangsOverEyes)kit.bangsOverEyes.width=kit.bangsOverEyes.height=0;
+          if(Array.isArray(kit.eyes))for(const e of kit.eyes)if(e?.image)e.image.width=e.image.height=0;
+        }
+        kits.clear();
+      }
     },
   };
 };

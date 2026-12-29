@@ -168,6 +168,30 @@ def _phrases(result, start, end, seconds):
         first = i + 1
 
 
+_idle_timer = None
+_ASR_IDLE_UNLOAD_SECONDS = 600.0
+
+
+def unload_asr_engine():
+    """Release the SenseVoice ONNX recognizer to reclaim 250-500 MB RAM when idle."""
+    global _engine, _idle_timer
+    with _lock:
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+            _idle_timer = None
+        _engine = None
+
+
+def _schedule_idle_unload():
+    global _idle_timer
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+    timer = threading.Timer(_ASR_IDLE_UNLOAD_SECONDS, unload_asr_engine)
+    timer.daemon = True
+    timer.start()
+    _idle_timer = timer
+
+
 def _decode(samples):
     import sherpa_onnx
     global _engine
@@ -179,7 +203,9 @@ def _decode(samples):
         stream = _engine.create_stream()
         stream.accept_waveform(16000, samples)
         _engine.decode_stream(stream)
-        return stream.result
+        result = stream.result
+        _schedule_idle_unload()
+        return result
 
 
 def _crosscheck(lines, samples):

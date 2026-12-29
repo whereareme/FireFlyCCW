@@ -285,7 +285,8 @@ class ChibiLife(QObject):
         self.home = pet.pos()
         self.handle = foreground() if mode in {"perch", "peek"} else None
         self.align()
-        if self.mode:
+        # Only poll at 200ms when tracking a live foreign window handle ("perch"/"peek").
+        if self.mode and self.handle:
             self.timer.start(200)
 
     def align(self):

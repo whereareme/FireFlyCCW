@@ -13,9 +13,13 @@ window.createChibiArt = function (c) {
   function path(d,fill,stroke=ink,w=2.3) {
     if(d instanceof Path2D){paint(d,fill,stroke,w);return d}
     let p=shapes.get(d);
-    if(!p){
+    if(p){
+      shapes.delete(d);
+      shapes.set(d,p);
+    }else{
       p=new Path2D(d);
-      if(shapes.size<1000)shapes.set(d,p);
+      if(shapes.size>=512)shapes.delete(shapes.keys().next().value);
+      shapes.set(d,p);
     }
     paint(p,fill,stroke,w);
     return p;

@@ -140,10 +140,16 @@ def _download_web_bytes(url: str, *, max_bytes: int, opener=None, timeout: float
                 data = _bounded_gzip(data, max_bytes)
             return data, final_url, content_type
         except urllib.error.HTTPError as error:
-            last_error = error
-            if error.code == 403 and index + 1 < len(user_agents):
+            code = error.code
+            msg = search_error(error).replace("搜索", "网页")
+            try:
+                error.close()
+            except Exception:
+                pass
+            last_error = f"HTTP {code}"
+            if code == 403 and index + 1 < len(user_agents):
                 continue
-            raise WebFetchError(search_error(error).replace("搜索", "网页")) from error
+            raise WebFetchError(msg) from None
         except WebFetchError:
             raise
         except ImageGenerationError as error:

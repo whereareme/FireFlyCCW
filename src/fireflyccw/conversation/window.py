@@ -1711,8 +1711,12 @@ class ConversationBridge(QObject):
         permission_state = self._permission_state(self._code_ref_key()) if self.mode == "code" else None
         if permission_state and permission_state.snapshot()["from_settings"] and preferences_bridge is not None:
             try:
+                try:
+                    prefs_snapshot = preferences_bridge.current(include_storage=False, include_autostart=False)
+                except TypeError:
+                    prefs_snapshot = preferences_bridge.current()
                 permission_state.set_mode(
-                    preferences_bridge.current().get("code_permission_mode", "request_review"),
+                    prefs_snapshot.get("code_permission_mode", "request_review"),
                     from_settings=True,
                 )
             except (TypeError, ValueError):
@@ -1911,6 +1915,13 @@ class ConversationBridge(QObject):
     def _code_ref_key(self):
         return self.active.get("code") or f"draft:{self.active_projects['code'] or ''}"
 
+    def _cleanup_conversation_state(self, key):
+        self.shutdown_background_processes(key)
+        self._permission_states.pop(key, None)
+        self._code_context_refs.pop(key, None)
+        self._terminal_logs.pop(key, None)
+        self._desktop_contexts.pop(key, None)
+
     def _reset_code_workspace(self, project):
         # Rebinding keeps conversation IDs, but relative paths and approvals
         # belong to the old directory, including in archived conversations.
@@ -1918,9 +1929,7 @@ class ConversationBridge(QObject):
         for archived in (False, True):
             keys.extend(row["id"] for row in self.store.list_project_conversations(project, archived=archived))
         for key in keys:
-            self._permission_states.pop(key, None)
-            self._code_context_refs.pop(key, None)
-            self._terminal_logs.pop(key, None)
+            self._cleanup_conversation_state(key)
         self._invalidate_context_cache(project=project)
 
     def _save_workflow(self):
@@ -2449,7 +2458,13 @@ class ConversationBridge(QObject):
             return
         try:
             mode = self.store.get_project(project_id)["mode"]
+            project_keys = [f"draft:{project_id}"]
+            for archived in (False, True):
+                project_keys.extend(row["id"] for row in self.store.list_project_conversations(project_id, archived=archived))
             self.store.delete_project(project_id)
+            for key in project_keys:
+                self._cleanup_conversation_state(key)
+            self._workflow_drafts.pop((mode, project_id), None)
             self._invalidate_context_cache(project=project_id)
             if self.review_bridge:
                 self.review_bridge.forget_project(project_id)
@@ -2808,6 +2823,7 @@ class ConversationBridge(QObject):
         try:
             item = self.store.get(key)
             self.store.delete(key)
+            self._cleanup_conversation_state(key)
             self._invalidate_context_cache(key=key)
             if self.active[item["mode"]] == key:
                 self.active[item["mode"]] = None
@@ -2858,14 +2874,23 @@ class ConversationBridge(QObject):
                 skipped.append(key)
                 continue
             try:
-                self.store.delete(key)
+                self.store.delete(key, clean_orphans=False)
             except ValueError as error:
                 errors.append({"id": key, "error": str(error)})
                 continue
+            self._cleanup_conversation_state(key)
             self._invalidate_context_cache(key=key)
             if self.active[item["mode"]] == key:
                 self.active[item["mode"]] = None
             deleted.append(key)
+
+        if deleted:
+            from fireflyccw.storage_cache import clean_figures, read_cache_policy
+            if read_cache_policy(self.root)[0]:
+                try:
+                    clean_figures(self.root, unreferenced_only=True)
+                except Exception:
+                    pass
 
         self.notice = "\n".join(f'{item["id"]}: {item["error"]}' for item in errors)
         if deleted or errors:

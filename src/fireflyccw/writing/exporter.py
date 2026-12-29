@@ -608,21 +608,43 @@ class _PdfDispatcher(QObject):
 
     @Slot(object)
     def _render(self, job):
-        from PySide6.QtCore import QMarginsF, QUrl
+        from PySide6.QtCore import QMarginsF, QTimer, QUrl
         from PySide6.QtGui import QPageLayout, QPageSize
         from PySide6.QtWebEngineCore import QWebEnginePage
 
         page = QWebEnginePage()
         job["page"] = page
+        done = False
+
+        def cleanup():
+            nonlocal done
+            if done:
+                return
+            done = True
+            timer.stop()
+            job["page"] = None
+            page.deleteLater()
+
         def finish(ok):
+            if done:
+                return
             if not ok:
                 job["error"] = "PDF HTML 加载失败。"
                 job["event"].set()
-                page.deleteLater()
+                cleanup()
                 return
             layout = QPageLayout(QPageSize(QPageSize.PageSizeId.A4),
                                  QPageLayout.Orientation.Portrait, QMarginsF(0, 0, 0, 0))
-            page.printToPdf(lambda data: (job.update(data=bytes(data)), job["event"].set(), page.deleteLater()), layout)
+            page.printToPdf(lambda data: (
+                None if done else (job.update(data=bytes(data)), job["event"].set(), cleanup())
+            ), layout)
+
+        timer = QTimer(page)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda: (
+            None if done else (job.setdefault("error", "PDF 渲染超时，请缩小文稿后重试。"), job["event"].set(), cleanup())
+        ))
+        timer.start(int(max(1.0, float(job.get("timeout", 45.0))) * 1000))
         page.loadFinished.connect(finish)
         page.setHtml(job["html"], QUrl.fromLocalFile(str(job["base"])))
 
@@ -684,7 +706,7 @@ def _render_pdf(html_text: str, base: Path, timeout: float = 45.0) -> bytes:
     if threading.current_thread() is threading.main_thread():
         return _print_page(html_text, base, timeout)
     event = threading.Event()
-    job = {"html": html_text, "base": base, "event": event}
+    job = {"html": html_text, "base": base, "event": event, "timeout": timeout}
     _get_pdf_dispatcher(app).request.emit(job)
     if not event.wait(timeout):
         raise ValueError("PDF 渲染超时，请缩小文稿后重试。")

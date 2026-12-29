@@ -545,8 +545,18 @@ class CodexAppServerClient:
                     proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
         except OSError:
             pass
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe:
+                    pipe.close()
+            except OSError:
+                pass
 
     def _wake_all_waiters(self) -> None:
         with self._pending_lock:
@@ -1358,9 +1368,9 @@ def _build_codex_system_prompt(
         )
     if skills:
         skill_lines = [
-            f"- {item['name']}（{item['description']}）：按需阅读 `{item['path']}`"
+            f"- {item['name']}（{item['description']}）：按需阅读 `{item.get('virtual_path') or item.get('real_path') or item.get('path', '')}`"
             if item.get("description")
-            else f"- {item['name']}：按需阅读 `{item['path']}`"
+            else f"- {item['name']}：按需阅读 `{item.get('virtual_path') or item.get('real_path') or item.get('path', '')}`"
             for item in skills
         ]
         guidance.append("【可用技能文档（按需读取，勿预读全部）】\n" + "\n".join(skill_lines))
@@ -1737,26 +1747,29 @@ class CodexAppServerAgent:
                 if prefix_parts:
                     prompt_inputs = [{"type": "text", "text": "\n\n".join(prefix_parts)}, *prompt_inputs]
 
+                state_lock = threading.Lock()
+
                 def emit_tool_start(item_id: str, tool_name: str, tool_args: dict[str, Any], *, is_dynamic: bool) -> None:
-                    if not item_id or not tool_name or item_id in seen_items:
-                        return
-                    seen_items[item_id] = {
-                        "name": tool_name,
-                        "args": tool_args,
-                        "is_dynamic": is_dynamic,
-                        "completed": False,
-                    }
-                    step_thought = "".join(step_thought_parts)
-                    step_thought_parts.clear()
-                    step_text_parts.clear()
-                    ai_call = AIMessage(
-                        content="",
-                        id=current_turn_id(),
-                        additional_kwargs={"reasoning_content": step_thought} if step_thought else {},
-                        tool_calls=[{"id": item_id, "name": tool_name, "args": tool_args}],
-                    )
-                    step_counter[0] += 1
-                    recorded_messages.append(ai_call)
+                    with state_lock:
+                        if not item_id or not tool_name or item_id in seen_items:
+                            return
+                        seen_items[item_id] = {
+                            "name": tool_name,
+                            "args": tool_args,
+                            "is_dynamic": is_dynamic,
+                            "completed": False,
+                        }
+                        step_thought = "".join(step_thought_parts)
+                        step_thought_parts.clear()
+                        step_text_parts.clear()
+                        ai_call = AIMessage(
+                            content="",
+                            id=current_turn_id(),
+                            additional_kwargs={"reasoning_content": step_thought} if step_thought else {},
+                            tool_calls=[{"id": item_id, "name": tool_name, "args": tool_args}],
+                        )
+                        step_counter[0] += 1
+                        recorded_messages.append(ai_call)
                     if want_updates:
                         event_queue.put(("updates", {"model": {"messages": [ai_call]}}))
 
@@ -1768,22 +1781,27 @@ class CodexAppServerAgent:
                     status: str = "success",
                     artifact: Any = None,
                 ) -> None:
-                    entry = seen_items.get(item_id)
-                    if entry is not None and entry.get("completed"):
-                        return
-                    if entry is None:
-                        emit_tool_start(item_id, tool_name, {}, is_dynamic=False)
+                    with state_lock:
                         entry = seen_items.get(item_id)
-                    if entry is not None:
-                        entry["completed"] = True
-                    tool_msg = ToolMessage(
-                        tool_call_id=item_id,
-                        name=tool_name,
-                        content=content,
-                        status=status,
-                        artifact=artifact,
-                    )
-                    recorded_messages.append(tool_msg)
+                        if entry is not None and entry.get("completed"):
+                            return
+                        need_start = entry is None
+                    if need_start:
+                        emit_tool_start(item_id, tool_name, {}, is_dynamic=False)
+                    with state_lock:
+                        entry = seen_items.get(item_id)
+                        if entry is not None:
+                            if entry.get("completed"):
+                                return
+                            entry["completed"] = True
+                        tool_msg = ToolMessage(
+                            tool_call_id=item_id,
+                            name=tool_name,
+                            content=content,
+                            status=status,
+                            artifact=artifact,
+                        )
+                        recorded_messages.append(tool_msg)
                     if want_updates:
                         event_queue.put(("updates", {"tools": {"messages": [tool_msg]}}))
 
@@ -1791,18 +1809,22 @@ class CodexAppServerAgent:
                     if method == "item/agentMessage/delta":
                         delta = params.get("delta")
                         if isinstance(delta, str) and delta:
-                            step_text_parts.append(delta)
+                            with state_lock:
+                                step_text_parts.append(delta)
+                                tid = current_turn_id()
                             if want_messages:
-                                chunk = AIMessageChunk(content=delta, id=current_turn_id())
+                                chunk = AIMessageChunk(content=delta, id=tid)
                                 event_queue.put(("messages", (chunk, {"langgraph_node": "model"})))
                     elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
                         delta = params.get("delta")
                         if isinstance(delta, str) and delta:
-                            step_thought_parts.append(delta)
+                            with state_lock:
+                                step_thought_parts.append(delta)
+                                tid = current_turn_id()
                             if want_messages:
                                 chunk = AIMessageChunk(
                                     content="",
-                                    id=current_turn_id(),
+                                    id=tid,
                                     additional_kwargs={"reasoning_content": delta},
                                 )
                                 event_queue.put(("messages", (chunk, {"langgraph_node": "model"})))

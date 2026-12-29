@@ -81,7 +81,7 @@ app.whenReady().then(() => {
       profile.setPermissionRequestHandler((_wc, _permission, done) => done(false))
       profile.on('will-download', download)
       configured.add(profile)
-      if (storage) sessionPaths.set(profile, storage)
+      sessionPaths.set(profile, storage || app.getPath('userData'))
     }
     // Keep Chromium painting offscreen. Qt embeds the live page only on
     // explicit reveal, without reloading it or losing the current form.

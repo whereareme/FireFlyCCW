@@ -750,8 +750,15 @@ class AntigravityAcpClient:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=1.0)
                 except Exception:
                     pass
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe:
+                    pipe.close()
+            except Exception:
+                pass
 
 
 _BASE_ACP_CLIENT_CLASS = AntigravityAcpClient

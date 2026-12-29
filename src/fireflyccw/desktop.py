@@ -69,6 +69,17 @@ def _is_system_cursor_hidden_win32() -> bool:
         return False
 
 
+def _fast_preferences_for(owner) -> dict | None:
+    conv = getattr(owner, "conversation_window", None)
+    if conv is not None and hasattr(conv, "preferences"):
+        prefs_bridge = conv.preferences
+        try:
+            return prefs_bridge.current(include_storage=False, include_autostart=False)
+        except TypeError:
+            return prefs_bridge.current()
+    return None
+
+
 def _configure_win32_fn(fn, argtypes, restype) -> None:
     if hasattr(fn, "argtypes"):
         try:
@@ -2407,12 +2418,16 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         else:
             self.setWindowOpacity(0.0)
             self.show()
+            prev = getattr(self, "_fade_animation", None)
+            if prev is not None and _is_qt_alive(prev):
+                prev.stop()
+                prev.deleteLater()
             self._fade_animation = QPropertyAnimation(self, b"windowOpacity", self)
             self._fade_animation.setDuration(160)
             self._fade_animation.setStartValue(0.0)
             self._fade_animation.setEndValue(target_opacity)
             self._fade_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._fade_animation.start()
+            self._fade_animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
         _apply_click_through_win32(self, self._click_through)
         if getattr(self.owner, "always_on_top", False):
             _raise_topmost_noactivate(self)
@@ -3065,6 +3080,10 @@ class Live2DWindow(QWidget):
         self._position_save_timer.setSingleShot(True)
         self._position_save_timer.setInterval(150)
         self._position_save_timer.timeout.connect(self._persist_position)
+        self._width_save_timer = QTimer(self)
+        self._width_save_timer.setSingleShot(True)
+        self._width_save_timer.setInterval(250)
+        self._width_save_timer.timeout.connect(self._persist_width)
         self._focus_timer = QTimer(self)
         self._focus_timer.setSingleShot(True)
         self._focus_timer.setInterval(self._FOCUS_THROTTLE_MS)
@@ -3408,6 +3427,8 @@ class Live2DWindow(QWidget):
         overlay = getattr(self, "_chibi_motion_overlay", None)
         if overlay is not None:
             overlay.hide()
+            if hasattr(overlay, "_frame"):
+                overlay._frame = None
         sync_timer = getattr(self, "_sync_hit_test_timer", None)
         if callable(sync_timer):
             sync_timer()
@@ -4727,6 +4748,15 @@ class Live2DWindow(QWidget):
             prefs.avatarSizeChanged.emit(width, self.avatar_min_width)
         if not self.check:
             self.settings.setValue(self._width_key, width)
+            timer = getattr(self, "_width_save_timer", None)
+            if timer is not None:
+                timer.start()
+            else:
+                self.settings.sync()
+
+    def _persist_width(self):
+        if not self.check:
+            self.settings.setValue(self._width_key, self.width())
             self.settings.sync()
 
     def _should_mirror_for_screen(self, *, use_hysteresis: bool = True) -> bool:
@@ -5453,21 +5483,17 @@ class Live2DWindow(QWidget):
         self.settings.sync()
 
     def current_theme(self) -> str:
-        if self.conversation_window and hasattr(self.conversation_window, "preferences"):
-            return self.conversation_window.preferences.current().get("theme", "dark")
+        fast = _fast_preferences_for(self)
+        if fast is not None:
+            return fast.get("theme", "dark")
         prefs = QSettings(str(self.data_root / "preferences.ini"), QSettings.Format.IniFormat)
         theme = prefs.value("theme", "dark")
         return theme if theme in {"dark", "light"} else "dark"
 
     def current_firefly_theme(self) -> str:
-        if self.conversation_window and hasattr(self.conversation_window, "preferences"):
-            try:
-                value = self.conversation_window.preferences.current().get(
-                    "firefly_theme",
-                    DEFAULT_FIREFLY_THEME,
-                )
-            except Exception:
-                value = DEFAULT_FIREFLY_THEME
+        fast = _fast_preferences_for(self)
+        if fast is not None:
+            value = fast.get("firefly_theme", DEFAULT_FIREFLY_THEME)
         else:
             prefs = QSettings(str(self.data_root / "preferences.ini"), QSettings.Format.IniFormat)
             value = prefs.value("firefly_theme", DEFAULT_FIREFLY_THEME)
@@ -5489,8 +5515,9 @@ class Live2DWindow(QWidget):
         return self.current_theme()
 
     def current_accent(self) -> str:
-        if self.conversation_window and hasattr(self.conversation_window, "preferences"):
-            prefs = self.conversation_window.preferences.current()
+        fast = _fast_preferences_for(self)
+        if fast is not None:
+            prefs = fast
         else:
             settings = QSettings(str(self.data_root / "preferences.ini"), QSettings.Format.IniFormat)
             theme = self.current_theme()
@@ -5617,15 +5644,28 @@ class Live2DWindow(QWidget):
                 self.screen_companion.stop()
             if self.speech_bubble is not None:
                 self.speech_bubble.close()
+                self.speech_bubble.deleteLater()
                 self.speech_bubble = None
             if self.live_watch_bar is not None:
                 self.live_watch_bar.close()
+                self.live_watch_bar.deleteLater()
                 self.live_watch_bar = None
+            overlay = getattr(self, "_chibi_motion_overlay", None)
+            if overlay is not None:
+                overlay.hide()
+                if hasattr(overlay, "_frame"):
+                    overlay._frame = None
+                overlay.deleteLater()
+                self._chibi_motion_overlay = None
             self.poll.stop()
             self.deadline.stop()
-            health_timer = getattr(self, "_health_check_timer", None)
-            if health_timer is not None:
-                health_timer.stop()
+            for timer_name in (
+                "_health_check_timer", "_mood_reset_timer", "_overlay_retry",
+                "_chibi_motion_settle_timer", "_width_save_timer",
+            ):
+                t = getattr(self, timer_name, None)
+                if t is not None:
+                    t.stop()
             self._system_move_active = False
             self._clear_drag_state()
             self._end_drag_optimization()

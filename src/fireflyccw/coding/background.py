@@ -204,6 +204,7 @@ class BackgroundProcessManager:
             )
             task.reader = reader
             self._tasks[task.task_id] = task
+            self._evict_finished_unlocked()
         reader.start()
 
         deadline = time.monotonic() + startup_wait
@@ -236,33 +237,49 @@ class BackgroundProcessManager:
                 tail_chars = 8000
             return self._snapshot_unlocked(task, tail_chars=tail_chars)
 
+    def _evict_finished_unlocked(self, max_finished: int = 32) -> None:
+        finished = [
+            (task.ended or task.started, tid)
+            for tid, task in self._tasks.items()
+            if task.status != "running"
+        ]
+        if len(finished) <= max_finished:
+            return
+        finished.sort()
+        for _ts, tid in finished[: len(finished) - max_finished]:
+            self._tasks.pop(tid, None)
+
     def stop(self, task_id: str) -> dict:
         with self._lock:
             task = self._tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
             self._refresh_unlocked(task)
-            if task.status == "running":
-                kill_process_tree(task.proc)
+            should_kill = task.status == "running"
+            proc = task.proc
+            reader = task.reader
+        if should_kill:
+            kill_process_tree(proc)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
                 try:
-                    task.proc.wait(timeout=3)
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    try:
-                        task.proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        task.proc.wait(timeout=1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                task.exit_code = task.proc.returncode
+                    pass
+            with self._lock:
+                task.exit_code = proc.returncode
                 task.status = "stopped"
                 task.ended = task.ended or time.monotonic()
-            reader = task.reader
         if reader is not None:
             reader.join(timeout=1)
         with self._lock:
             self._refresh_unlocked(task)
+            self._evict_finished_unlocked()
             return self._snapshot_unlocked(task)
 
     def list_tasks(self) -> list[dict]:
@@ -286,6 +303,8 @@ class BackgroundProcessManager:
                 self.stop(task_id)
             except KeyError:
                 continue
+        with self._lock:
+            self._tasks.clear()
 
 
 def _format_result(result: dict, *, include_output: bool = True) -> str:

@@ -313,16 +313,21 @@ def download_web_image_bytes(
                 raise WebMediaError("目标链接返回的是网页而非图片文件，请改用图片直链 URL。")
             return data, final_url
         except urllib.error.HTTPError as error:
-            last_error = error
-            if error.code == 403 and index + 1 < len(user_agents):
+            code = error.code
+            try:
+                error.close()
+            except Exception:
+                pass
+            last_error = f"HTTP {code}"
+            if code == 403 and index + 1 < len(user_agents):
                 continue
-            if error.code == 404:
-                raise WebMediaError("图片地址不存在（HTTP 404），请尝试其他候选链接。") from error
-            if error.code in (401, 403):
-                raise WebMediaError(f"目标站点拒绝下载该图片（HTTP {error.code}），请尝试其他来源。") from error
-            if error.code == 429:
-                raise WebMediaError("目标图片站点限流（HTTP 429），请稍后或换一个候选链接重试。") from error
-            raise WebMediaError(f"下载图片失败（HTTP {error.code}）。") from error
+            if code == 404:
+                raise WebMediaError("图片地址不存在（HTTP 404），请尝试其他候选链接。") from None
+            if code in (401, 403):
+                raise WebMediaError(f"目标站点拒绝下载该图片（HTTP {code}），请尝试其他来源。") from None
+            if code == 429:
+                raise WebMediaError("目标图片站点限流（HTTP 429），请稍后或换一个候选链接重试。") from None
+            raise WebMediaError(f"下载图片失败（HTTP {code}）。") from None
         except WebMediaError:
             raise
         except ImageGenerationError as error:

@@ -65,13 +65,13 @@ window.createChibiPortrait=function({c,at,line,path,oval,white,grad}){
   // Draw both immutable layers straight from the decoded PNG. Copying
   // one canvas into the other forces an early raster flush in Chromium.
   function headLayer(ref,cut,offset){
-    const layer=surface(1086,1448);
+    const layer=surface(1086,696);
     layer.save();layer.translate(offset,0);layer.clip(cut);
     layer.drawImage(ref,0,0,1086,696,-offset,0,1086,696);
     layer.restore();
     return layer;
   }
-  const kits=new Map();
+  const kits=(window.__chibiPortraitKits ??= new Map());
   function getRasterKit(key,ref){
     const cached=kits.get(key);
     if(cached?.ref===ref)return cached;

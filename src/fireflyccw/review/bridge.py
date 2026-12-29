@@ -115,7 +115,10 @@ class ReviewBridge(QObject):
 
     def forget_project(self, project):
         self._preview_files.pop(self._stores.get(project), None)
-        for cache in (self._stores, self.selection, self.notices, self.selected_runs, self._pending_counts):
+        for cache in (
+            self._stores, self.selection, self.notices, self.selected_runs,
+            self._pending_counts, self._git_diff_cache,
+        ):
             cache.pop(project, None)
         if project == self._last_project or project == getattr(self.owner, "active_project", None):
             self._last_project = None
@@ -135,6 +138,8 @@ class ReviewBridge(QObject):
         self.timer.stop()
         self._preview_loading.clear()
         self._git_diff_loading.clear()
+        self._git_diff_cache.clear()
+        self._preview_files.clear()
 
     def _invalidate_preview(self, store):
         self._preview_files.pop(store, None)

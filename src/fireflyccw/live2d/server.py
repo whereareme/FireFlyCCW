@@ -68,6 +68,8 @@ class AssetServer:
         asset_server = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, *_args):
                 pass
 
@@ -116,7 +118,9 @@ class AssetServer:
                 if not self._allowed():
                     return
                 path = unquote(urlsplit(self.path).path)
-                if path == "/api/live2d/config":
+                is_api = path == "/api/live2d/config"
+                etag = None
+                if is_api:
                     body = json.dumps(config, ensure_ascii=False).encode("utf-8")
                     content_type = "application/json; charset=utf-8"
                 else:
@@ -134,6 +138,15 @@ class AssetServer:
                         if not target.is_relative_to(root) or not target.is_file():
                             self.send_error(404)
                             return
+                        st = target.stat()
+                        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+                        if self.headers.get("If-None-Match") == etag:
+                            self.send_response(304)
+                            self.send_header("ETag", etag)
+                            self.send_header("Cache-Control", "public, max-age=3600")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
                         body = target.read_bytes()
                     except (OSError, ValueError):
                         self.send_error(404)
@@ -142,22 +155,28 @@ class AssetServer:
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
+                if is_api:
+                    self.send_header("Cache-Control", "no-store")
+                else:
+                    if etag:
+                        self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=3600")
                 self.end_headers()
                 try:
                     self.wfile.write(body)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    pass
+                    self.close_connection = True
 
             def _safe_send_error(self, status):
+                self.close_connection = True
                 try:
                     self.send_error(status)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
             def do_POST(self):
-                self.close_connection = True
                 if not self._allowed():
+                    self.close_connection = True
                     return
                 parsed = urlsplit(self.path)
                 path = unquote(parsed.path)

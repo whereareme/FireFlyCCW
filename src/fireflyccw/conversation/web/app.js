@@ -342,6 +342,11 @@ document.addEventListener("keydown", event => {
     openFigure(event.target);
   }
 });
+$("figure-lightbox").addEventListener("close", () => {
+  const preview = $("figure-lightbox-image");
+  if (preview) preview.removeAttribute("src");
+  activeFigureId = activeAttachmentId = "";
+});
 $("figure-lightbox-close").onclick = () => $("figure-lightbox").close();
 if ($("figure-lightbox-save")) {
   $("figure-lightbox-save").onclick = () => {
@@ -4634,7 +4639,11 @@ new QWebChannel(qt.webChannelTransport, channel => {
   });
   bridge.changed.connect(raw => {
     render(raw);
-    for (const mode of ["chat", "code"]) refreshArchived(mode);
+    if ($("settings-dialog")?.open) {
+      for (const mode of ["chat", "code"]) {
+        if ($(`${mode}-archived-drawer`)?.open) refreshArchived(mode);
+      }
+    }
   });
   bridge.approvalRequested?.connect(raw => window.FireflyCode?.onApproval?.(raw));
   bridge.terminalUpdated?.connect(raw => window.FireflyCode?.onTerminal?.(raw));

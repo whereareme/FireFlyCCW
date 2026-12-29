@@ -142,11 +142,13 @@ class BrowserController(QObject):
                     payload = {"ok": True, "text": result, "model": label}
             except Exception as error:
                 payload = {"ok": False, "error": str(error) or "翻译失败。"}
-            self._translation_jobs.discard(threading.current_thread())
+            with self._lock:
+                self._translation_jobs.discard(threading.current_thread())
             if isValid(self) and not self._shutting_down:
                 self.translationFinished.emit((callback, payload))
         thread = threading.Thread(target=work, name="firefly-browser-translation", daemon=True)
-        self._translation_jobs.add(thread)
+        with self._lock:
+            self._translation_jobs.add(thread)
         thread.start()
         return True
 
@@ -373,6 +375,11 @@ class BrowserController(QObject):
                 with suppress(RuntimeError, TypeError):
                     signal.disconnect(self._apply_theme)
         window, self._window = self._window, None
+        try:
+            from fireflyccw.browser.video_audio import unload_asr_engine
+            unload_asr_engine()
+        except Exception:
+            pass
         if window is not None:
             window.shutdown()
             window.deleteLater()

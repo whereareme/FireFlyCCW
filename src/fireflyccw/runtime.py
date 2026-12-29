@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Callable
@@ -339,6 +339,7 @@ _SCREEN_MODEL_CAPABILITIES = OrderedDict()
 _SCREEN_MODEL_LOCK = threading.Lock()
 _SKILL_SYNC_LOCKS = WeakValueDictionary()
 _SKILL_SYNC_LOCKS_GUARD = threading.Lock()
+_SKILL_SYNC_STAT_CACHE: dict[tuple[str, str], tuple[tuple, tuple]] = {}
 
 _SCREEN_MODEL_CACHE_MAXSIZE = 16
 
@@ -388,15 +389,41 @@ def _skill_manifest(root: Path) -> tuple[dict[str, str], set[str]]:
     return files, dirs
 
 
+def _skill_stat_signature(root: Path) -> tuple:
+    entries = []
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = sorted(name for name in dirnames if not _path_is_link_or_reparse(current_path / name))
+        for name in sorted(filenames):
+            path = current_path / name
+            try:
+                st = path.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if _is_link(st):
+                continue
+            entries.append((path.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns))
+    return tuple(entries)
+
+
 def _sync_packaged_skill_unlocked(source: Path, destination: Path) -> bool:
     source, destination = Path(source), Path(destination)
     try:
         if not source.is_dir() or _path_is_link_or_reparse(source):
             raise OSError(f"skill source is unavailable: {source}")
+        cache_key = (os.path.normcase(os.path.abspath(source)), os.path.normcase(os.path.abspath(destination)))
+        if destination.is_dir() and not _path_is_link_or_reparse(destination):
+            cached = _SKILL_SYNC_STAT_CACHE.get(cache_key)
+            if cached is not None:
+                src_sig = _skill_stat_signature(source)
+                dst_sig = _skill_stat_signature(destination)
+                if cached == (src_sig, dst_sig):
+                    return True
         source_files, source_dirs = _skill_manifest(source)
         if destination.is_dir() and not _path_is_link_or_reparse(destination):
             dest_files, dest_dirs = _skill_manifest(destination)
             if source_files == dest_files and source_dirs == dest_dirs:
+                _SKILL_SYNC_STAT_CACHE[cache_key] = (_skill_stat_signature(source), _skill_stat_signature(destination))
                 return True
         destination.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}-sync-", dir=destination.parent))
@@ -419,6 +446,7 @@ def _sync_packaged_skill_unlocked(source: Path, destination: Path) -> bool:
             if backup is not None:
                 shutil.rmtree(backup, ignore_errors=True)
                 backup = None
+            _SKILL_SYNC_STAT_CACHE[cache_key] = (_skill_stat_signature(source), _skill_stat_signature(destination))
             return True
         finally:
             if staging.exists():
@@ -438,11 +466,25 @@ def _sync_packaged_skill(source: Path, destination: Path) -> bool:
         return _sync_packaged_skill_unlocked(source, destination)
 
 
+def _close_model_client(model) -> None:
+    """Best-effort close of underlying httpx sync clients on evicted models."""
+    for attr in ("root_client", "http_client", "_client"):
+        client = getattr(model, attr, None)
+        if client is not None and callable(getattr(client, "close", None)):
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
 def clear_screen_model_cache():
     with _SCREEN_MODEL_LOCK:
+        evicted = list(_SCREEN_MODEL_CACHE.values())
         _SCREEN_MODEL_CACHE.clear()
         _SCREEN_MODEL_KEYS.clear()
         _SCREEN_MODEL_CAPABILITIES.clear()
+    for model in evicted:
+        _close_model_client(model)
 
 def _model_settings(mode: str, settings=None):
     if settings is not None:
@@ -530,13 +572,17 @@ def mark_screen_companion_capability(key, name, supported=False):
         )
         _SCREEN_MODEL_CAPABILITIES.move_to_end(key)
         caps[name] = bool(supported)
+        evicted_models = []
         for cache_key in tuple(_SCREEN_MODEL_CACHE):
             if cache_key[0] == key:
                 evicted = _SCREEN_MODEL_CACHE.pop(cache_key, None)
                 if evicted is not None:
                     _SCREEN_MODEL_KEYS.pop(id(evicted), None)
+                    evicted_models.append(evicted)
         while len(_SCREEN_MODEL_CAPABILITIES) > _SCREEN_MODEL_CACHE_MAXSIZE:
             _SCREEN_MODEL_CAPABILITIES.popitem(last=False)
+    for evicted in evicted_models:
+        _close_model_client(evicted)
 
 
 def make_screen_companion_model(settings=None, *, timeout=120):
@@ -585,13 +631,17 @@ def make_screen_companion_model(settings=None, *, timeout=120):
         _SCREEN_MODEL_CACHE.move_to_end(cache_key)
         _SCREEN_MODEL_KEYS[id(model)] = key
         _SCREEN_MODEL_KEYS.move_to_end(id(model))
+        evicted_models = []
         while len(_SCREEN_MODEL_CACHE) > _SCREEN_MODEL_CACHE_MAXSIZE:
             _, evicted = _SCREEN_MODEL_CACHE.popitem(last=False)
             _SCREEN_MODEL_KEYS.pop(id(evicted), None)
+            evicted_models.append(evicted)
         while len(_SCREEN_MODEL_KEYS) > _SCREEN_MODEL_CACHE_MAXSIZE:
             _SCREEN_MODEL_KEYS.popitem(last=False)
         while len(_SCREEN_MODEL_CAPABILITIES) > _SCREEN_MODEL_CACHE_MAXSIZE:
             _SCREEN_MODEL_CAPABILITIES.popitem(last=False)
+    for evicted in evicted_models:
+        _close_model_client(evicted)
     return model
 
 
@@ -1181,7 +1231,9 @@ def open_agent(
         "configurable": {"thread_id": json.dumps([mode, project, session])},
         "recursion_limit": 300 if mode == "code" else 160,
     }
-    with SqliteSaver.from_conn_string(str(scope / "checkpoints.sqlite")) as saver:
+    use_local_cli = isinstance(model, (AntigravityChatModel, CodexChatModel))
+    saver_cm = nullcontext(None) if use_local_cli else SqliteSaver.from_conn_string(str(scope / "checkpoints.sqlite"))
+    with saver_cm as saver:
         context_window = configured_context_window(
             context_window or (model.profile or {}).get("max_input_tokens")
         )

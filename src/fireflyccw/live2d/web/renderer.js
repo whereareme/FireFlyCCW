@@ -308,6 +308,8 @@ window.fireAgentLive2D = {
     }
     if (onPostRender) app?.renderer?.off?.("postrender", onPostRender);
     canvasEl = stageEl = onContextLost = onContextRestored = onPostRender = null;
+    if (hitMaskCanvas) hitMaskCanvas.width = hitMaskCanvas.height = 0;
+    if (chibiStreamCanvas) chibiStreamCanvas.width = chibiStreamCanvas.height = 0;
     hitMaskCanvas = hitMaskCtx = cachedHitMask = cachedHitMaskBits = null;
     chibiStreamCanvas = chibiStreamCtx = null;
     chibiStreamId = chibiStreamWidth = chibiStreamHeight = 0;

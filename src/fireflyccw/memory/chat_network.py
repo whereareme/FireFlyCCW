@@ -42,14 +42,19 @@ def _sanitize_untrusted(value: str) -> str:
 
 
 class ChatMemoryNetwork:
+    _SCHEMA_VERSION = 2
+
     def __init__(self, data_root: Path, *, read_only: bool = False):
         self.path = Path(data_root) / "memory" / "chat_network.sqlite"
         if read_only:
-            self.db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.3)
+            self.db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2.0)
             self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA busy_timeout=2000")
             return
         self.db = connect_sqlite(self.path)
         try:
+            if self.db.execute("PRAGMA user_version").fetchone()[0] == self._SCHEMA_VERSION:
+                return
             self.db.executescript("""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS memory_nodes (
@@ -124,6 +129,7 @@ class ChatMemoryNetwork:
                     USING fts5(node_id UNINDEXED, tokens, tokenize='unicode61');
             """)
             self._migrate_schema()
+            self.db.execute(f"PRAGMA user_version={self._SCHEMA_VERSION}")
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -185,6 +191,7 @@ class ChatMemoryNetwork:
                 ON n.fingerprint=s.fingerprint AND n.status='deleted'""")
             self.db.execute("DROP TABLE legacy_suppressions")
         self.db.execute("CREATE INDEX IF NOT EXISTS suppression_key ON memory_suppressions(fact_key)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS suppression_label ON memory_suppressions(label COLLATE NOCASE)")
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='node_current_fact'").fetchone():
             self._migrate_lifecycle()
             self.db.execute("CREATE UNIQUE INDEX node_current_fact ON memory_nodes(fact_key) "
@@ -905,30 +912,35 @@ class ChatMemoryNetwork:
             "edges": edges, "trace": trace,
         }
 
-    def apply_decay(self, now=None) -> dict:
+    def apply_decay(self, now=None, *, min_interval_days: float = 0.0) -> dict:
         moment = parse_iso(now) if isinstance(now, str) else (now or parse_iso(utc_now()))
         moment = parse_iso(moment.isoformat())
         stamp = moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        threshold = max(0.0, float(min_interval_days))
+        rows = self.db.execute(
+            "SELECT * FROM memory_nodes WHERE pinned=0 AND status IN ('active','dormant')"
+        ).fetchall()
+        updates = []
         changed, dormant = [], []
-        with transaction(self.db):
-            for row in self.db.execute(
-                "SELECT * FROM memory_nodes WHERE pinned=0 AND status IN ('active','dormant')"
-            ).fetchall():
-                node = dict(row)
-                days = (moment - parse_iso(node["last_decayed_at"])).total_seconds() / 86400
-                if days <= 0:
-                    continue
-                factor = math.exp(-node["decay_rate"] * days)
-                strength = max(0.1, node["strength"] * factor)
-                status = "dormant" if strength < 0.15 else node["status"]
-                self.db.execute(
+        for row in rows:
+            node = dict(row)
+            days = (moment - parse_iso(node["last_decayed_at"])).total_seconds() / 86400
+            if days <= threshold:
+                continue
+            factor = math.exp(-node["decay_rate"] * days)
+            strength = max(0.1, node["strength"] * factor)
+            status = "dormant" if strength < 0.15 else node["status"]
+            updates.append((strength, node["activation"] * factor, status, stamp, stamp, node["id"]))
+            changed.append(node["id"])
+            if status == "dormant" and node["status"] != "dormant":
+                dormant.append(node["id"])
+        if updates:
+            with transaction(self.db):
+                self.db.executemany(
                     "UPDATE memory_nodes SET strength=?,activation=?,status=?,last_decayed_at=?,"
                     "updated_at=? WHERE id=?",
-                    (strength, node["activation"] * factor, status, stamp, stamp, node["id"]),
+                    updates,
                 )
-                changed.append(node["id"])
-                if status == "dormant" and node["status"] != "dormant":
-                    dormant.append(node["id"])
         return {"changed": changed, "dormant": dormant}
 
     def render_context(self, recall_result: dict, *, max_tokens: int = 1600) -> str:

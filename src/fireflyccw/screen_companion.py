@@ -392,12 +392,42 @@ def needs_low_load(fg: ForegroundInfo) -> bool:
     return fg.title.strip().casefold() in {"鸣潮", "wuthering waves", "valorant", "无畏契约"}
 
 
+_FOREGROUND_WIN32_CONFIGURED = False
+
+
+def _configure_foreground_win32(user32) -> None:
+    global _FOREGROUND_WIN32_CONFIGURED
+    if _FOREGROUND_WIN32_CONFIGURED or sys.platform != "win32":
+        return
+    try:
+        from ctypes import wintypes
+
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HMONITOR
+        user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+        user32.GetMonitorInfoW.restype = wintypes.BOOL
+        _FOREGROUND_WIN32_CONFIGURED = True
+    except Exception:
+        pass
+
+
 def get_foreground_context() -> ForegroundInfo:
     """Inspect active desktop window, fullscreen state and user idle time on Windows."""
     if sys.platform != "win32":
         return ForegroundInfo()
     try:
         user32 = ctypes.windll.user32
+        _configure_foreground_win32(user32)
         kernel32 = ctypes.windll.kernel32
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -1818,6 +1848,9 @@ class ScreenCompanionController(QObject):
         self._activity_timer.stop()
         self._live_sample_timer.stop()
         self._live_buffer.clear()
+        self.session = DesktopInteractionSession()
+        self._storyline.clear()
+        self._recent_turns.clear()
         self.live_watch_active = False
         self._last_visual_activity_at = 0.0
         self._memory_stop.set()
@@ -2477,6 +2510,8 @@ class ScreenCompanionController(QObject):
             return
         mood = _normalize_companion_mood(result.get("mood"), default="smile")
         self.session.turns.append({"role": "assistant", "content": result["message"], "mood": mood})
+        if len(self.session.turns) > 40:
+            del self.session.turns[:-40]
         self.session.quick_replies = result.get("quick_replies") or []
         worker = self.sender()
         if isinstance(worker, _CompanionWorker) and worker.jpeg_bytes:

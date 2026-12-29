@@ -77,6 +77,7 @@ class TokenUsageStore:
             signature = None
         with closing(sqlite3.connect(self.path, timeout=10)) as conn:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=NORMAL")
             schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
             with _INIT_CACHE_LOCK:
                 cached = _INIT_CACHE.get(resolved)
