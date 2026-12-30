@@ -18,8 +18,17 @@ class WindowCapture:
     def __init__(self):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="window-capture")
         self._pending = None
+        self._pending_hwnd = 0
         self._resources = ExitStack()
         self._hwnd = 0
+        self._last_hwnd = 0
+        self._last_image = QImage()
+        self._unavailable = False
+        self._unavailable_logged = False
+
+    @property
+    def unavailable(self) -> bool:
+        return self._unavailable
 
     def _open(self, hwnd: int):
         from winrt.windows.graphics.capture import Direct3D11CaptureFramePool, GraphicsCaptureSession
@@ -28,6 +37,7 @@ class WindowCapture:
         from winrt.windows.graphics.directx.direct3d11.interop import create_direct3d11_device
 
         if not GraphicsCaptureSession.is_supported():
+            self._unavailable = True
             raise RuntimeError("Windows Graphics Capture unavailable")
         self._item = create_for_window(hwnd)
         self._device = create_direct3d11_device()
@@ -43,22 +53,38 @@ class WindowCapture:
             session.min_update_interval = timedelta(milliseconds=250)
         session.start_capture()
         self._hwnd = hwnd
+        self._last_hwnd = 0
+        self._last_image = QImage()
 
     def _release(self):
         self._hwnd = 0
+        self._last_hwnd = 0
+        self._last_image = QImage()
         self._resources.close()
         self._pool = self._device = self._item = None
 
     def _read(self, hwnd: int) -> QImage:
+        if self._unavailable:
+            return QImage()
         try:
             from winrt.windows.graphics.imaging import SoftwareBitmap
 
             if self._hwnd != hwnd:
                 self._release()
                 self._open(hwnd)
+            # Drain the 2-frame pool so we always read the newest surface.
             frame = self._pool.try_get_next_frame()
             if frame is None:
+                if self._last_hwnd == hwnd and not self._last_image.isNull():
+                    return self._last_image
                 return QImage()
+            while True:
+                newer = self._pool.try_get_next_frame()
+                if newer is None:
+                    break
+                with suppress(Exception):
+                    frame.close()
+                frame = newer
             with frame:
                 size = frame.content_size
                 if size == self._size:
@@ -66,25 +92,64 @@ class WindowCapture:
                         w, h = bitmap.pixel_width, bitmap.pixel_height
                         pixels = bytearray(w * h * 4)
                         bitmap.copy_to_buffer(pixels)
-                        return QImage(pixels, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+                        image = QImage(pixels, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+                        if not image.isNull():
+                            self._last_hwnd = hwnd
+                            self._last_image = image
+                        return image
             if size.width > 0 and size.height > 0:
                 self._pool.recreate(self._device, self._format, 2, size)
                 self._size = size
-        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+                self._last_image = QImage()
+        except ImportError:
+            self._unavailable = True
+            if not self._unavailable_logged:
+                self._unavailable_logged = True
+                logger.warning("Windows Graphics Capture package unavailable", exc_info=True)
+            self._release()
+        except (OSError, RuntimeError, ValueError, AttributeError):
             logger.warning("Windows window capture unavailable", exc_info=True)
             self._release()
         return QImage()
 
     def sample(self, hwnd: int) -> QImage:
-        if self._pending is not None and not self._pending.done():
+        if self._unavailable:
             return QImage()
+        if self._pending is not None:
+            if not self._pending.done():
+                if self._last_hwnd == hwnd and not self._last_image.isNull():
+                    return self._last_image
+                return QImage()
+            finished = self._pending
+            finished_hwnd = self._pending_hwnd
+            self._pending = None
+            self._pending_hwnd = 0
+            if finished_hwnd == hwnd:
+                try:
+                    image = finished.result()
+                except Exception:
+                    image = QImage()
+                if not image.isNull():
+                    # Kick off the next capture in the background while returning the completed frame.
+                    self._pending = self._executor.submit(self._read, hwnd)
+                    self._pending_hwnd = hwnd
+                    return image
         self._pending = self._executor.submit(self._read, hwnd)
+        self._pending_hwnd = hwnd
         try:
-            return self._pending.result(timeout=0.06)
+            image = self._pending.result(timeout=0.08)
+            self._pending = None
+            self._pending_hwnd = 0
+            return image
         except TimeoutError:
-            # Initialization can take longer. The next sample reads a fresh frame.
+            # Slow GPU readbacks or initialization finish in the background and
+            # are harvested on the next sample instead of being discarded.
+            if self._last_hwnd == hwnd and not self._last_image.isNull():
+                return self._last_image
             return QImage()
 
     def close(self):
+        self._pending = None
+        self._pending_hwnd = 0
         self._executor.submit(self._release)
         self._executor.shutdown(wait=False)

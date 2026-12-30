@@ -11,7 +11,7 @@ import sys
 import time
 
 from PySide6.QtCore import QBuffer, QIODevice, QRect, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPainter, QPen, QScreen
 
 from fireflyccw.game_guard import process_name_for_pid
 
@@ -128,15 +128,6 @@ class _BitmapInfo(ctypes.Structure):
     _fields_ = [("bmiHeader", _BitmapInfoHeader), ("bmiColors", ctypes.c_uint32 * 1)]
 
 
-class _MonitorInfo(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", ctypes.c_uint32),
-        ("rcMonitor", _Rect),
-        ("rcWork", _Rect),
-        ("dwFlags", ctypes.c_uint32),
-    ]
-
-
 def _monitor_rect_for_window(user32: object, hwnd: int) -> tuple[int, int, int, int] | None:
     try:
         monitor = user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
@@ -156,7 +147,11 @@ def _monitor_rect_for_window(user32: object, hwnd: int) -> tuple[int, int, int, 
 _WIN32_CONFIGURED = False
 
 
-def _configure_win32_types(user32: object, gdi32: object | None = None) -> None:
+def _configure_win32_types(
+    user32: object,
+    gdi32: object | None = None,
+    dwmapi: object | None = None,
+) -> None:
     global _WIN32_CONFIGURED
     if _WIN32_CONFIGURED or sys.platform != "win32":
         return
@@ -175,6 +170,10 @@ def _configure_win32_types(user32: object, gdi32: object | None = None) -> None:
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
         user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         user32.IsWindow.argtypes = [wintypes.HWND]
@@ -189,6 +188,12 @@ def _configure_win32_types(user32: object, gdi32: object | None = None) -> None:
         user32.ReleaseDC.restype = ctypes.c_int
         user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
         user32.PrintWindow.restype = wintypes.BOOL
+        if dwmapi is None:
+            dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmGetWindowAttribute.argtypes = [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
         if gdi32 is None:
             gdi32 = ctypes.windll.gdi32
         gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -214,10 +219,47 @@ def _win32() -> tuple[object, object] | None:
         return None
     try:
         user32, dwmapi = ctypes.windll.user32, ctypes.windll.dwmapi
-        _configure_win32_types(user32)
+        _configure_win32_types(user32, dwmapi=dwmapi)
         return user32, dwmapi
     except (AttributeError, OSError):
         return None
+
+
+def screen_for_window(hwnd: int, fallback=None):
+    """Return the QScreen containing *hwnd* on multi-monitor Windows setups."""
+    if sys.platform != "win32" or int(hwnd or 0) <= 0:
+        return fallback
+    if fallback is not None and not isinstance(fallback, QScreen):
+        return fallback
+    screens = QGuiApplication.screens()
+    if len(screens) <= 1:
+        return fallback or (screens[0] if screens else None)
+    api = _win32()
+    if api is None:
+        return fallback
+    user32, _dwmapi = api
+    mon = _monitor_rect_for_window(user32, int(hwnd))
+    if mon is None:
+        return fallback
+    mon_rect = QRect(mon[0], mon[1], mon[2] - mon[0], mon[3] - mon[1])
+    best_screen = None
+    best_overlap = 0
+    for candidate in screens:
+        geo = candidate.geometry()
+        dpr = max(0.25, float(candidate.devicePixelRatio() or 1.0))
+        phys = QRect(
+            geo.x(),
+            geo.y(),
+            max(1, round(geo.width() * dpr)),
+            max(1, round(geo.height() * dpr)),
+        )
+        inter = mon_rect.intersected(phys)
+        if not inter.isEmpty():
+            overlap = inter.width() * inter.height()
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_screen = candidate
+    return best_screen or fallback
 
 
 def _window_title(user32: object, hwnd: int) -> str:
@@ -494,7 +536,8 @@ def capture_window_image(hwnd: int, screen=None) -> QImage:
     except Exception:
         return QImage()
     monitor_rect = _monitor_rect_for_window(user32, hwnd)
-    cropped = _crop_screen_to_rect(screen, info.rect, monitor_rect=monitor_rect)
+    target_screen = screen_for_window(hwnd, screen)
+    cropped = _crop_screen_to_rect(target_screen, info.rect, monitor_rect=monitor_rect)
     if _image_is_black(cropped):
         return QImage()
     return cropped

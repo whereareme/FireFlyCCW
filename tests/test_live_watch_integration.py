@@ -350,6 +350,149 @@ class IntegrationTests(unittest.TestCase):
             key = conv.active["chat"]; self.assertEqual(conv._desktop_contexts[key]["storyline_context"], "时间线内容")
             conv.memory_queue.stop(); conv.translate_queue.stop(); conv.store.close()
 
+    def test_window_capture_harvests_slow_readback_and_caches_static_frames(self):
+        from fireflyccw.window_capture import WindowCapture
+
+        frame_img = QImage(160, 90, QImage.Format.Format_RGB32)
+        frame_img.fill(QColor(80, 160, 220))
+        wc = WindowCapture()
+        self.addCleanup(wc.close)
+
+        calls = []
+
+        def slow_read(hwnd):
+            calls.append(hwnd)
+            if len(calls) == 1:
+                time.sleep(0.14)
+                wc._last_hwnd = hwnd
+                wc._last_image = frame_img
+                return frame_img
+            # Subsequent static ticks with no new WGC surface reuse cached frame.
+            return wc._last_image if wc._last_hwnd == hwnd else QImage()
+
+        wc._read = slow_read
+        first = wc.sample(42)
+        self.assertTrue(first.isNull())  # Still reading in background
+        time.sleep(0.18)
+        second = wc.sample(42)
+        self.assertFalse(second.isNull())
+        self.assertEqual((second.width(), second.height()), (160, 90))
+        third = wc.sample(42)
+        self.assertFalse(third.isNull())
+
+    def test_sample_locked_window_falls_back_to_wgc_and_window_only_when_unavailable(self):
+        import fireflyccw.screen_companion as sc_mod
+
+        valid_img = QImage(160, 90, QImage.Format.Format_RGB32)
+        valid_img.fill(QColor(90, 140, 200))
+        ctrl = ScreenCompanionController(model_factory=lambda: StubModel())
+        self.addCleanup(ctrl.stop)
+        ctrl.live_watch_locked_process = "chrome.exe"
+
+        class _FakeWGC:
+            def __init__(self, *, unavailable=False, img=None):
+                self.unavailable = unavailable
+                self._img = img if img is not None else QImage()
+                self.sampled = []
+                self.closed = False
+
+            def sample(self, hwnd):
+                self.sampled.append(hwnd)
+                return self._img
+
+            def close(self):
+                self.closed = True
+
+        # Non-game GPU/unfocused window: PrintWindow returns null -> switches to WGC.
+        wgc = _FakeWGC(img=valid_img)
+        with (
+            patch.object(sc_mod.sys, "platform", "win32"),
+            patch.object(sc_mod, "capture_window_image", return_value=QImage()),
+            patch.object(sc_mod, "WindowCapture", return_value=wgc),
+        ):
+            img = ctrl._sample_locked_window(123, None)
+        self.assertFalse(img.isNull())
+        self.assertEqual(wgc.sampled, [123])
+
+        # Game compatibility mode with unavailable WGC (e.g. missing winrt):
+        # falls back to capture_window_image(hwnd, None) — never passes desktop screen.
+        ctrl._close_window_capture()
+        ctrl.game_compatibility = True
+        unavail_wgc = _FakeWGC(unavailable=True)
+        seen_screens = []
+        with (
+            patch.object(sc_mod.sys, "platform", "win32"),
+            patch.object(
+                sc_mod,
+                "capture_window_image",
+                side_effect=lambda hwnd, scr=None: seen_screens.append((hwnd, scr)) or valid_img,
+            ),
+            patch.object(sc_mod, "WindowCapture", return_value=unavail_wgc),
+        ):
+            img2 = ctrl._sample_locked_window(456, object())
+        self.assertFalse(img2.isNull())
+        self.assertEqual(seen_screens, [(456, None)])
+
+    def test_live_watch_generic_400_retries_without_reasoning_effort_and_surfaces_errors(self):
+        from fireflyccw import runtime
+
+        class _Generic400Model:
+            model_name = "custom-relay-vision"
+            def __init__(self):
+                self.calls = []
+            def invoke(self, messages):
+                self.calls.append(messages)
+                raise ClientError("Bad Request: extra parameter not allowed")
+
+        first = _Generic400Model()
+        second = StubModel(reply='{"should_speak":true,"message":"画面切过去啦","mood":"watch","topic":"测试","event_summary":"切屏"}')
+        models = iter((first, second))
+        results = []
+        worker = _CompanionWorker(
+            jpeg("red"),
+            ForegroundInfo("Bilibili", "chrome.exe"),
+            model_factory=lambda: next(models),
+            manual=False,
+            recent_remarks=[],
+            live_watch=True,
+        )
+        worker.finishedResult.connect(lambda res, _m: results.append(res))
+        key = ("openai", "https://relay.invalid/v1", "custom-relay-vision", "h", "system", "")
+        with (
+            patch.object(runtime, "screen_companion_model_key", return_value=key),
+            patch.object(
+                runtime,
+                "screen_companion_capabilities",
+                return_value={"reasoning_effort": True, "detail": False, "multi_image": False, "vision": True},
+            ),
+            patch.object(runtime, "mark_screen_companion_capability") as mark,
+        ):
+            worker.run()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["message"], "画面切过去啦")
+        mark.assert_any_call(key, "reasoning_effort", False)
+
+        # Live watch error surfacing: VISION_UNSUPPORTED stops live watch with notice;
+        # repeated non-vision errors emit a one-time notice instead of silent failure.
+        ctrl = ScreenCompanionController(model_factory=lambda: StubModel())
+        self.addCleanup(ctrl.stop)
+        notices = []
+        ctrl.notice.connect(notices.append)
+        ctrl.live_watch_active = True
+        ctrl._on_worker_failed("VISION_UNSUPPORTED:当前模型不支持视觉输入", False)
+        self.assertFalse(ctrl.live_watch_active)
+        self.assertTrue(any("不支持视觉输入" in msg for msg in notices))
+
+        notices.clear()
+        ctrl.live_watch_active = True
+        ctrl._on_worker_failed("BadRequestError", False)
+        self.assertEqual(notices, [])
+        ctrl._on_worker_failed("BadRequestError", False)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("BadRequestError", notices[0])
+        ctrl._on_worker_failed("BadRequestError", False)
+        self.assertEqual(len(notices), 1)  # Throttled to once per error streak
+
 
 if __name__ == "__main__":
     unittest.main()

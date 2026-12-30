@@ -3143,7 +3143,7 @@ function renderLiveWatchState(state = liveWatchState()) {
   if ($("avatar-live-watch-fullscreen") && typeof state?.allow_fullscreen === "boolean") {
     $("avatar-live-watch-fullscreen").checked = state.allow_fullscreen;
   }
-  if ($("avatar-live-watch-target") && state?.scope === "screen") {
+  if ($("avatar-live-watch-target") && state?.active === true && state?.scope === "screen") {
     $("avatar-live-watch-target").value = "screen";
   }
   const active = state?.active === true;

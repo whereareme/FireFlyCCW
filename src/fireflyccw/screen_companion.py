@@ -32,7 +32,7 @@ from fireflyccw.character.firefly.voice_core import build_companion_persona_core
 from fireflyccw.live_watch import (
     LIVE_WATCH_SCOPES, get_pace_config, compute_grid_fingerprint, diff_fingerprints,
     format_relative_label, compose_storyboard_jpeg, capture_window_image, get_window_info,
-    list_watchable_windows, is_black_frame,
+    list_watchable_windows, is_black_frame, screen_for_window,
     FrameDiff, BufferedFrame, VisualRingBuffer, StorylineTracker, LiveWatchTriggerPolicy,
     DEFAULT_LIVE_WATCH_PACE, DEFAULT_LIVE_WATCH_SCOPE, DEFAULT_LIVE_WATCH_MAX_FRAMES,
     DEFAULT_LIVE_WATCH_BUFFER_SECONDS, LIVE_WATCH_FRAME_WIDTH, LIVE_WATCH_FRAME_QUALITY,
@@ -194,6 +194,7 @@ class ForegroundInfo:
     is_fullscreen: bool = False
     is_self: bool = False
     idle_seconds: float = 0.0
+    hwnd: int = 0
 
 
 @dataclass
@@ -395,7 +396,7 @@ def needs_low_load(fg: ForegroundInfo) -> bool:
 _FOREGROUND_WIN32_CONFIGURED = False
 
 
-def _configure_foreground_win32(user32) -> None:
+def _configure_foreground_win32(user32, kernel32=None) -> None:
     global _FOREGROUND_WIN32_CONFIGURED
     if _FOREGROUND_WIN32_CONFIGURED or sys.platform != "win32":
         return
@@ -416,6 +417,12 @@ def _configure_foreground_win32(user32) -> None:
         user32.MonitorFromWindow.restype = wintypes.HMONITOR
         user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
         user32.GetMonitorInfoW.restype = wintypes.BOOL
+        user32.GetLastInputInfo.argtypes = [ctypes.c_void_p]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        if kernel32 is None:
+            kernel32 = ctypes.windll.kernel32
+        kernel32.GetTickCount.argtypes = []
+        kernel32.GetTickCount.restype = wintypes.DWORD
         _FOREGROUND_WIN32_CONFIGURED = True
     except Exception:
         pass
@@ -427,8 +434,8 @@ def get_foreground_context() -> ForegroundInfo:
         return ForegroundInfo()
     try:
         user32 = ctypes.windll.user32
-        _configure_foreground_win32(user32)
         kernel32 = ctypes.windll.kernel32
+        _configure_foreground_win32(user32, kernel32)
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return ForegroundInfo(idle_seconds=_windows_idle_seconds(user32, kernel32))
@@ -480,6 +487,7 @@ def get_foreground_context() -> ForegroundInfo:
             is_fullscreen=is_fullscreen,
             is_self=is_self,
             idle_seconds=_windows_idle_seconds(user32, kernel32),
+            hwnd=int(hwnd),
         )
     except Exception:
         return ForegroundInfo()
@@ -1600,11 +1608,17 @@ class _CompanionWorker(QThread):
                 )
 
                 model_key = screen_companion_model_key(model)
-                if (
+                should_disable_reasoning = (
                     model_key
                     and screen_companion_capabilities(model_key).get("reasoning_effort", True)
-                    and _parameter_unsupported(error, "reasoning")
-                ):
+                    and not isinstance(error, CompanionVisionUnsupportedError)
+                    and not _is_vision_unsupported_error(error)
+                    and (
+                        _parameter_unsupported(error, "reasoning")
+                        or (model_key[0] == "openai" and _is_client_request_error(error))
+                    )
+                )
+                if should_disable_reasoning:
                     mark_screen_companion_capability(model_key, "reasoning_effort", False)
                     metrics["fallback_used"] = True
                     model = self.model_factory()
@@ -1716,6 +1730,8 @@ class ScreenCompanionController(QObject):
         self._live_window_missing_ticks = 0
         self._live_last_reaction_at = 0.0
         self._last_live_request_at = None
+        self._live_consecutive_errors = 0
+        self._live_error_notified = False
         self._live_last_fp = b""
         self._live_last_window_sig = ""
         self._live_buffer = VisualRingBuffer(window_seconds=self.live_watch_buffer_seconds)
@@ -1852,6 +1868,8 @@ class ScreenCompanionController(QObject):
         self._storyline.clear()
         self._recent_turns.clear()
         self.live_watch_active = False
+        self._live_consecutive_errors = 0
+        self._live_error_notified = False
         self._last_visual_activity_at = 0.0
         self._memory_stop.set()
         try:
@@ -2025,16 +2043,30 @@ class ScreenCompanionController(QObject):
     def _sample_locked_window(self, hwnd, screen) -> QImage:
         if self.live_watch_paused or self._stopped:
             return QImage()
-        # Stick with the selected window for this session, even if a game exits.
-        # A denied, black or missing frame must never trigger a desktop grab.
+        target_screen = screen_for_window(hwnd, screen)
+        restricted_game = bool(
+            self.game_compatibility
+            or self.live_watch_locked_process.casefold() in GAME_PROCESSES
+        )
+        # In game compatibility mode, a denied/black/missing frame must never
+        # trigger a desktop grab (screen=None limits PrintWindow fallback to
+        # window-only capture when WinRT Graphics Capture is unavailable).
+        if sys.platform != "win32":
+            return capture_window_image(hwnd, target_screen)
         if self._system_capture is None:
-            if sys.platform != "win32" or (
-                not self.game_compatibility and self.live_watch_locked_process.casefold() not in GAME_PROCESSES
-            ):
-                return capture_window_image(hwnd, screen)
+            if not restricted_game:
+                image = capture_window_image(hwnd, target_screen)
+                if not image.isNull() and not is_black_frame(image):
+                    return image
             self._system_capture = WindowCapture()
             self._capture_warmup.start()
+        if self._system_capture.unavailable:
+            image = capture_window_image(hwnd, None if restricted_game else target_screen)
+            return QImage() if is_black_frame(image) else image
         image = self._system_capture.sample(hwnd)
+        if self._system_capture.unavailable:
+            fallback = capture_window_image(hwnd, None if restricted_game else target_screen)
+            return QImage() if is_black_frame(fallback) else fallback
         return QImage() if is_black_frame(image) else image
 
     def live_watch_state(self) -> dict:
@@ -2122,6 +2154,8 @@ class ScreenCompanionController(QObject):
             self._live_window_missing_ticks = 0
             self._live_last_reaction_at = 0.0
             self._last_live_request_at = None
+            self._live_consecutive_errors = 0
+            self._live_error_notified = False
             self._snooze_until = 0.0
         self.live_watch_active = True
         self.live_watch_paused = False
@@ -2141,6 +2175,8 @@ class ScreenCompanionController(QObject):
         self._live_privacy_paused = False
         self._live_window_missing = False
         self._live_window_missing_ticks = 0
+        self._live_consecutive_errors = 0
+        self._live_error_notified = False
         self._live_last_fp = b""
         self._live_last_window_sig = ""
         self._sync_timer()
@@ -2321,9 +2357,11 @@ class ScreenCompanionController(QObject):
         if reduced and (self._worker is not None or self.bubble_engaged or self._voice_busy):
             return
         if self.live_watch_scope == "window" and self.live_watch_locked_hwnd > 0:
-            image = self._window_capture_provider(self.live_watch_locked_hwnd, screen)
+            capture_screen = screen_for_window(self.live_watch_locked_hwnd, screen)
+            image = self._window_capture_provider(self.live_watch_locked_hwnd, capture_screen)
         else:
-            image = _capture_screen_image(screen)
+            capture_screen = screen_for_window(fg.hwnd, screen)
+            image = _capture_screen_image(capture_screen)
 
         state_changed = False
         if self._live_privacy_paused:
@@ -2404,7 +2442,7 @@ class ScreenCompanionController(QObject):
         if reduced and self._last_live_request_at is not None and now - self._last_live_request_at < 30:
             return
         if decision.should_trigger:
-            self._run_live_watch_check(fg, screen, trigger_reason=decision.reason_label, now=now)
+            self._run_live_watch_check(fg, capture_screen, trigger_reason=decision.reason_label, now=now)
 
     def send_bubble_reply(self, user_text: str) -> bool:
         text = user_text.strip() if isinstance(user_text, str) else ""
@@ -2442,7 +2480,7 @@ class ScreenCompanionController(QObject):
             if is_sensitive_window(fg.title, fg.process_name, self.ignore_keywords):
                 fallback_jpeg = b""
             elif self.screen_provider is not None:
-                screen = self.screen_provider()
+                screen = screen_for_window(fg.hwnd, self.screen_provider())
                 self_overlay = _describe_self_overlay(self.parent(), screen)
                 capture_started = time.perf_counter()
                 captured = _capture_screen_image(screen)
@@ -2619,6 +2657,8 @@ class ScreenCompanionController(QObject):
             return False
 
         screen = self.screen_provider() if self.screen_provider else None
+        target_hwnd = self.live_watch_locked_hwnd if locked_mode else fg.hwnd
+        screen = screen_for_window(target_hwnd, screen)
         self_overlay = None if locked_mode else _describe_self_overlay(self.parent(), screen)
         capture_started = time.perf_counter()
         image = (self._window_capture_provider(self.live_watch_locked_hwnd, screen)
@@ -2770,6 +2810,8 @@ class ScreenCompanionController(QObject):
             if summary:
                 self._storyline.append(event_summary=summary, topic=result.get("topic") or "", window_title=fg.title, process_name=fg.process_name, spoke=spoke)
             if self.live_watch_active:
+                self._live_consecutive_errors = 0
+                self._live_error_notified = False
                 now_ts = time.monotonic()
                 if spoke:
                     self._live_last_reaction_at = now_ts
@@ -2814,9 +2856,20 @@ class ScreenCompanionController(QObject):
             detail = error_name.split(":", 1)[1].strip()
             if manual:
                 self.notice.emit(detail)
+            elif self.live_watch_active:
+                self.stop_live_watch(reason=detail)
             return
         if manual:
             self.notice.emit(f"看屏互动未能完成（{error_name}），请检查模型是否支持视觉输入与网络连接。")
+        elif self.live_watch_active:
+            self._live_consecutive_errors += 1
+            if not self._live_error_notified and (
+                error_name == "ValueError" or self._live_consecutive_errors >= 2
+            ):
+                self._live_error_notified = True
+                self.notice.emit(
+                    f"实时陪看暂时未能连接模型（{error_name}），请检查「设置 → 桌面角色」中的看图模型与网络连接。"
+                )
 
     def _on_worker_cleanup(self):
         worker = self.sender()
