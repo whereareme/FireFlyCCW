@@ -196,3 +196,32 @@ def test_live_watch_start_and_refresh_with_optional_form_getter(owner, monkeypat
     assert bar.card.firefly_theme == ("sam" if has_getter else DEFAULT_FIREFLY_THEME)
     Live2DWindow._on_live_watch_state_changed(owner, {"active": False})
     assert not bar.isVisible()
+
+
+def test_speech_bubble_survives_fade_animation_completion_and_reuse(owner):
+    import time
+
+    bubble = FireflySpeechBubble(owner)
+    bubble.show_message("一起看已开启", interactive=False, duration_ms=2600, live_watch=True)
+    # Wait past the 160ms fade-in duration and flush DeferredDelete so any
+    # DeleteWhenStopped animation would have destroyed its C++ QObject.
+    deadline = time.monotonic() + 0.25
+    while time.monotonic() < deadline:
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QCoreApplication.processEvents()
+
+    first_anim = bubble._fade_animation
+    assert first_anim is not None and isValid(first_anim)
+
+    # Subsequent bubble updates, opacity changes, live-ask, hide->reshow, and close must not raise RuntimeError.
+    bubble.show_message("第二条陪看气泡", interactive=True, duration_ms=5000, live_watch=True)
+    assert bubble.isVisible()
+    bubble.set_overlay_opacity(85)
+    bubble.hide()
+    QCoreApplication.processEvents()
+    bubble.open_live_ask(locked_label="Chrome")
+    assert bubble.isVisible()
+    assert bubble._fade_animation is first_anim
+    bubble.close()

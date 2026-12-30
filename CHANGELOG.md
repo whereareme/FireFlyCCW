@@ -2,6 +2,12 @@
 
 本文件记录 FireFlyCCW 的版本变更与发布说明。
 
+## v0.4.4.3 (2026-12-30)
+
+### v0.4.4 修复补丁 #3
+
+- **彻底修复桌面气泡淡入动画被提前销毁导致屏幕陪伴与实时陪看全部失效的回归故障。** 修复 `v0.4.4.1` 引入的 `QPropertyAnimation.DeleteWhenStopped` 悬空引用问题：第一条气泡 160ms 淡入结束后底层 C++ 动画对象被销毁，导致后续所有屏幕陪伴、实时陪看弹泡、提示条追问以及保存透明度/陪伴设置均触发 `RuntimeError: Internal C++ object (PySide6.QtCore.QPropertyAnimation) already deleted`。现改为在气泡内复用单个受生命周期保护的 `QPropertyAnimation`，并统一通过 `_is_qt_alive` 校验动画与语音同步定时器状态。
+
 ## v0.4.4.2 (2026-12-30)
 
 ### v0.4.4 修复补丁 #2

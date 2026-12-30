@@ -2327,11 +2327,19 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
             self._fit_height()
             self.reposition()
 
+    def _stop_fade_animation(self):
+        anim = getattr(self, "_fade_animation", None)
+        if anim is None:
+            return
+        if _is_qt_alive(anim):
+            anim.stop()
+        else:
+            self._fade_animation = None
+
     def set_overlay_opacity(self, opacity: int):
         self._opacity = _clamp_overlay_opacity(opacity)
         target = self._opacity / 100.0
-        if self._fade_animation is not None:
-            self._fade_animation.stop()
+        self._stop_fade_animation()
         self.setWindowOpacity(target)
 
     def apply_theme(self, theme: str, accent: str = "", firefly_theme: str = ""):
@@ -2385,8 +2393,7 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
                      duration_ms: int = 10000, quick_replies: list[str] | None = None,
                      user_echo: str = "", live_watch: bool = False):
         was_visible = self.isVisible()
-        if self._fade_animation is not None:
-            self._fade_animation.stop()
+        self._stop_fade_animation()
         self._message = message
         self._topic = topic
         self.body_scroll.verticalScrollBar().setValue(0)
@@ -2418,16 +2425,16 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
         else:
             self.setWindowOpacity(0.0)
             self.show()
-            prev = getattr(self, "_fade_animation", None)
-            if prev is not None and _is_qt_alive(prev):
-                prev.stop()
-                prev.deleteLater()
-            self._fade_animation = QPropertyAnimation(self, b"windowOpacity", self)
-            self._fade_animation.setDuration(160)
-            self._fade_animation.setStartValue(0.0)
-            self._fade_animation.setEndValue(target_opacity)
-            self._fade_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._fade_animation.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+            anim = getattr(self, "_fade_animation", None)
+            if anim is None or not _is_qt_alive(anim):
+                anim = QPropertyAnimation(self, b"windowOpacity", self)
+                anim.setDuration(160)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._fade_animation = anim
+            anim.stop()
+            anim.setStartValue(0.0)
+            anim.setEndValue(target_opacity)
+            anim.start()
         _apply_click_through_win32(self, self._click_through)
         if getattr(self.owner, "always_on_top", False):
             _raise_topmost_noactivate(self)
@@ -2774,8 +2781,7 @@ class FireflySpeechBubble(_ThemedDesktopWidget):
 
     def closeEvent(self, event):
         self._dismiss_timer.stop()
-        if self._fade_animation is not None:
-            self._fade_animation.stop()
+        self._stop_fade_animation()
         self._set_engaged(False)
         super().closeEvent(event)
 
@@ -5298,8 +5304,9 @@ class Live2DWindow(QWidget):
         self._bubble_present_seq = seq
         prev_timer = getattr(self, "_voice_sync_timer", None)
         if prev_timer is not None:
-            prev_timer.stop()
-            prev_timer.deleteLater()
+            if _is_qt_alive(prev_timer):
+                prev_timer.stop()
+                prev_timer.deleteLater()
             self._voice_sync_timer = None
         presented = False
 
@@ -5373,8 +5380,9 @@ class Live2DWindow(QWidget):
             self._reply_present_seq = seq
             prev_timer = getattr(self, "_reply_voice_sync_timer", None)
             if prev_timer is not None:
-                prev_timer.stop()
-                prev_timer.deleteLater()
+                if _is_qt_alive(prev_timer):
+                    prev_timer.stop()
+                    prev_timer.deleteLater()
                 self._reply_voice_sync_timer = None
             applied = False
 
