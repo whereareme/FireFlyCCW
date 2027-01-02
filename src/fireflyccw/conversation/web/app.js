@@ -4533,6 +4533,29 @@ new QWebChannel(qt.webChannelTransport, channel => {
   window.FireflyMemory?.init(channel.objects.memory, bridge);
   window.FireflyCode?.bindMemory?.(channel.objects.memory);
   window.FireflyVoice?.init(channel.objects.voice);
+  (() => {
+    const pairs = [
+      [$("voice-call-toggle"), $("voice-call-badge")],
+      [$("composer-voice-call"), $("composer-voice-call-badge")],
+    ].filter(([btn]) => Boolean(btn));
+    const voiceObj = channel.objects.voice;
+    if (!pairs.length || !voiceObj || typeof voiceObj.openVoiceCall !== "function") return;
+    const syncCallState = (active) => {
+      const on = Boolean(active);
+      const label = on ? "查看进行中的语音通话" : "和流萤语音通话";
+      for (const [btn, badge] of pairs) {
+        btn.classList.toggle("active", on);
+        if (badge) badge.hidden = !on;
+        btn.title = label;
+        btn.setAttribute("aria-label", label);
+      }
+    };
+    for (const [btn] of pairs) {
+      btn.addEventListener("click", () => voiceObj.openVoiceCall());
+    }
+    voiceObj.voiceCallActiveChanged?.connect(syncCallState);
+    voiceObj.isVoiceCallActive?.(syncCallState);
+  })();
   window.usageUI?.bind(channel.objects.usage);
   window.reviewUI.bind(channel.objects.review);
   window.workspaceUI?.bind(bridge, channel.objects.review);

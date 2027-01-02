@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import gc
 import html
 import json
@@ -10,7 +11,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -952,6 +955,7 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         "pin": "M14 3l7 7-2 1-5 4-1 4-8-8 4-1 4-5z M9 15l-6 6",
         "pointer": "M4 4l16 6-7 3-3 7z M15 15l6 6",
         "sound": "M3 9h4l5-4v14l-5-4H3z M16 9q3 3 0 6 M19 6q6 6 0 12",
+        "phone": "M6 4h3l1 4-2 2q2 4 6 6l2-2 4 1v3q0 2-2 2Q6 20 4 6q0-2 2-2z",
         "center": "M12 5a7 7 0 1 0 .01 0z M12 2v5 M12 17v5 M2 12h5 M17 12h5",
         "watch": "M2 12Q12-4 22 12 12 28 2 12z M12 9a3 3 0 1 0 .01 0z",
         "window": "M9 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2 M2 8h10 M14 14v-2a3 3 0 0 1 6 0v2 M12 14h10v7H12z M17 17v1",
@@ -1107,12 +1111,17 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
         self.top_btn = quick_button("置顶", "pin", self._toggle_on_top)
         self.click_through_btn = quick_button("穿透", "pointer", self._toggle_click_through)
         self.voice_btn = quick_button("语音", "sound", self._toggle_voice)
+        self.call_btn = quick_button("通话", "phone", self._open_voice_call)
         quick_button("归位", "center", self._reset_position)
         self.top_btn.setProperty("active", bool(self.owner.always_on_top))
         self.click_through_btn.setProperty("active", bool(getattr(self.owner, "overlay_click_through", False)))
         self._update_click_through_tooltip(getattr(self.owner, "overlay_toggle_hotkey", ""))
         self.voice_btn.setProperty("active", bool(getattr(self.owner, "is_voice_enabled", lambda: False)()))
         self.voice_btn.setToolTip("开启或静音流萤语音播报")
+        conv = getattr(self.owner, "conversation_window", None)
+        call_ctrl = getattr(conv, "voice_call_controller", None)
+        self.call_btn.setProperty("active", bool(getattr(call_ctrl, "active", False)))
+        self.call_btn.setToolTip("和流萤实时语音通话")
         layout.addLayout(quick)
 
         watch = QFrame(self.content)
@@ -1619,6 +1628,12 @@ class FireflyDesktopMenu(_ThemedDesktopWidget):
     def _open_conversation(self):
         self.close()
         self.owner.conversation_requested.emit()
+
+    def _open_voice_call(self):
+        conv = getattr(self.owner, "conversation_window", None)
+        self.close()
+        if conv is not None and hasattr(conv, "open_voice_call"):
+            conv.open_voice_call()
 
     def _open_reminders(self):
         reminders = self.owner.conversation_window.reminders
@@ -5928,16 +5943,21 @@ def _spawn_restart_process(restart_command: list[str], *, cwd: Path, env: dict[s
             (data_root / "restart-wait.pid").write_text(str(pid), encoding="utf-8")
         except OSError:
             pass
-    log_handle = None
     try:
         log_dir = data_root / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        log_handle = (log_dir / "restart.log").open("a", encoding="utf-8")
-        log_handle.write(f"\n=== FireFlyCCW Restart ({time.strftime('%Y-%m-%d %H:%M:%S')}) from PID {pid} ===\n")
-        log_handle.flush()
+        log_path = log_dir / "restart.log"
+        # Cap restart.log so Chromium/ANGLE GPU spam can never fill the disk.
+        mode = "w" if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024 else "a"
+        with log_path.open(mode, encoding="utf-8") as log_handle:
+            log_handle.write(f"\n=== FireFlyCCW Restart ({time.strftime('%Y-%m-%d %H:%M:%S')}) from PID {pid} ===\n")
+            log_handle.flush()
     except OSError:
-        log_handle = None
-    stdout_target = log_handle if log_handle is not None else subprocess.DEVNULL
+        pass
+    # Do not bind the child's stdout/stderr to restart.log: QtWebEngine's GPU process
+    # inherits the file descriptor and can spam tens of GBs on D3D11 device-lost loops.
+    # Python crashes are already captured by desktop-error.log / launcher.log.
+    stdout_target = subprocess.DEVNULL
     try:
         if sys.platform == "win32":
             base_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -5950,7 +5970,7 @@ def _spawn_restart_process(restart_command: list[str], *, cwd: Path, env: dict[s
                         env=env,
                         stdin=subprocess.DEVNULL,
                         stdout=stdout_target,
-                        stderr=subprocess.STDOUT,
+                        stderr=subprocess.DEVNULL,
                         close_fds=True,
                         creationflags=flags,
                     )
@@ -5965,13 +5985,98 @@ def _spawn_restart_process(restart_command: list[str], *, cwd: Path, env: dict[s
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_target,
-                stderr=subprocess.STDOUT,
+                stderr=subprocess.DEVNULL,
                 close_fds=True,
                 start_new_session=True,
             )
     finally:
+        pass
+
+
+def _install_desktop_crash_logging(data_root: Path):
+    """Capture native faulthandler crashes and uncaught Python/thread tracebacks under pythonw."""
+    log_handle = None
+    prev_sys_hook = sys.excepthook
+    prev_thread_hook = getattr(threading, "excepthook", None)
+    write_lock = threading.Lock()
+    try:
+        log_dir = data_root / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "desktop-error.log"
+        mode = "w" if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024 else "a"
+        log_handle = log_path.open(mode, encoding="utf-8", errors="replace")
+        faulthandler.enable(file=log_handle, all_threads=True)
+    except (OSError, RuntimeError, ValueError):
         if log_handle is not None:
-            log_handle.close()
+            try:
+                log_handle.close()
+            except OSError:
+                pass
+            log_handle = None
+        return lambda: None
+
+    _secret_patterns = (
+        re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+"),
+        re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"),
+        re.compile(r"(?i)((?:api[_-]?key|token|authorization)\s*[=:]\s*['\"]?)([^'\"\s,;]+)"),
+    )
+
+    def _append_trace(kind: str, exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            return
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        body = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        for pattern in _secret_patterns:
+            body = pattern.sub(r"\1[REDACTED]" if pattern.groups >= 1 else "[REDACTED]", body)
+        with write_lock:
+            if log_handle is None or log_handle.closed:
+                return
+            try:
+                log_handle.write(f"\n=== FireFlyCCW Uncaught {kind} ({stamp}) ===\n{body}")
+                log_handle.flush()
+            except OSError:
+                pass
+
+    def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        _append_trace("Exception", exc_type, exc_value, exc_tb)
+        if prev_sys_hook is not None:
+            try:
+                prev_sys_hook(exc_type, exc_value, exc_tb)
+            except Exception:
+                pass
+
+    def _thread_hook(args) -> None:
+        thread_name = getattr(getattr(args, "thread", None), "name", "thread")
+        _append_trace(f"Thread[{thread_name}]", args.exc_type, args.exc_value, args.exc_traceback)
+        if prev_thread_hook is not None:
+            try:
+                prev_thread_hook(args)
+            except Exception:
+                pass
+
+    sys.excepthook = _sys_hook
+    if prev_thread_hook is not None:
+        threading.excepthook = _thread_hook
+
+    def _cleanup() -> None:
+        nonlocal log_handle
+        if sys.excepthook is _sys_hook:
+            sys.excepthook = prev_sys_hook
+        if prev_thread_hook is not None and getattr(threading, "excepthook", None) is _thread_hook:
+            threading.excepthook = prev_thread_hook
+        try:
+            faulthandler.disable()
+        except Exception:
+            pass
+        with write_lock:
+            handle, log_handle = log_handle, None
+            if handle is not None and not handle.closed:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
+    return _cleanup
 
 
 def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
@@ -5983,6 +6088,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
         if not check and _activate_desktop(lock):
             return 0
         raise ValueError("FireFlyCCW Live2D 已在运行。")
+    cleanup_crash_logging = _install_desktop_crash_logging(data_root) if not check else (lambda: None)
     original_render_env = {k: os.environ.get(k) for k in _RENDER_ENV_KEYS}
     rendering_mode = read_saved_rendering_mode(data_root)
     _configure_webengine_memory(rendering_mode=rendering_mode)
@@ -6003,6 +6109,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
     except (ValueError, OSError):
         if check:
             lock.unlock()
+            cleanup_crash_logging()
             raise
         logger.warning("Live2D unavailable; starting conversation window standalone", exc_info=True)
         live2d_enabled = False
@@ -6118,6 +6225,7 @@ def run_desktop(*, check: bool = False, screenshot: Path | None = None) -> int:
             else:
                 server.httpd.server_close()
         lock.unlock()
+        cleanup_crash_logging()
     # Release the database, asset server and single-instance lock before relaunching.
     if restart_requested and not check:
         environment = _restore_render_env(os.environ.copy(), original_render_env)

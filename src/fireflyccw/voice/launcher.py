@@ -201,6 +201,9 @@ class GPTSoVITSProcessManager(QObject):
             "log_path": str(self.log_path),
         }
 
+    def is_running(self, config: dict[str, Any] | None = None) -> bool:
+        return self.status(config).get("state") in {"running", "external", "starting"}
+
     def status(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         if config is not None:
             gs = config.get("gptsovits", {})

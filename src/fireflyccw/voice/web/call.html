@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>流萤 · 语音通话</title>
+  <link rel="stylesheet" href="/call.css" id="call-css-link">
+</head>
+<body>
+  <canvas id="bg-motes" class="bg-motes" aria-hidden="true"></canvas>
+
+  <div class="call-shell">
+    <header class="call-header">
+      <div class="call-identity">
+        <span class="call-live-dot" id="live-dot" aria-hidden="true"></span>
+        <div class="call-title-group">
+          <h1>流萤</h1>
+          <div class="call-meta">
+            <span id="call-timer" class="call-timer">00:00</span>
+            <span class="meta-sep">·</span>
+            <span id="memory-badge" class="memory-badge" title="通话实时关联你的长期记忆">记忆同步中</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="call-header-actions">
+        <button type="button" id="mic-select-btn" class="icon-btn" title="选择麦克风设备" aria-label="选择麦克风设备" aria-expanded="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3M8 22h8"/></svg>
+        </button>
+        <button type="button" id="pin-btn" class="icon-btn active" title="窗口置顶" aria-label="切换窗口置顶" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 17v5M9 4h6l1 6 3 2v2H5v-2l3-2 1-6Z"/></svg>
+        </button>
+      </div>
+
+      <div id="mic-popover" class="mic-popover" hidden role="dialog" aria-label="麦克风设备">
+        <div class="mic-popover-title">麦克风输入设备</div>
+        <select id="mic-device-select" class="mic-select" aria-label="选择麦克风"></select>
+        <div class="mic-meter-row">
+          <span>输入音量</span>
+          <div class="mic-meter-track"><div id="mic-meter-fill" class="mic-meter-fill"></div></div>
+        </div>
+        <label class="mic-toggle-row">
+          <input type="checkbox" id="barge-in-toggle" checked>
+          <span>流萤说话时开口打断（外放建议关闭防回声）</span>
+        </label>
+      </div>
+    </header>
+
+    <div id="notice-banner" class="notice-banner" hidden role="status">
+      <span id="notice-text"></span>
+      <button type="button" id="notice-settings-btn" class="notice-action" hidden>打开语音设置</button>
+    </div>
+
+    <main class="call-stage">
+      <div class="orb-wrap" id="orb-wrap" data-state="connecting">
+        <canvas id="orb-canvas" class="orb-canvas" width="280" height="280" aria-hidden="true"></canvas>
+        <div class="avatar-ring">
+          <img id="firefly-avatar" class="avatar-img" alt="流萤" draggable="false">
+        </div>
+      </div>
+
+      <div class="status-pill" id="status-pill" data-state="connecting">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text">正在建立通话连接…</span>
+      </div>
+      <div class="stage-meter" aria-hidden="true">
+        <div id="stage-meter-fill" class="stage-meter-fill"></div>
+      </div>
+      <p class="status-hint" id="status-hint">免提模式下直接开口说话，流萤说完会自动听你讲</p>
+    </main>
+
+    <section class="transcript-panel" id="transcript-panel" aria-label="实时通话字幕">
+      <div class="transcript-header">
+        <span>实时字幕</span>
+        <span id="asr-latency" class="asr-latency" hidden></span>
+      </div>
+      <div class="transcript-list" id="transcript-list">
+        <div class="transcript-empty" id="transcript-empty">直接跟流萤打个招呼吧…</div>
+      </div>
+    </section>
+
+    <footer class="call-controls">
+      <div class="mode-switch" role="tablist" aria-label="通话收音模式">
+        <button type="button" id="mode-hands-free" class="mode-btn active" role="tab" aria-selected="true">免提通话</button>
+        <button type="button" id="mode-ptt" class="mode-btn" role="tab" aria-selected="false">按键说话 (Space)</button>
+      </div>
+
+      <button type="button" id="ptt-hold-btn" class="ptt-hold-btn" hidden>
+        <span class="ptt-dot" aria-hidden="true"></span>
+        <span id="ptt-hold-label">按住说话 · 或按住 Space 键</span>
+      </button>
+
+      <div class="dock-row">
+        <button type="button" id="mute-btn" class="dock-btn" aria-label="静音麦克风" aria-pressed="false" title="静音 / 取消静音">
+          <svg class="icon-mic-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg>
+          <svg class="icon-mic-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V6a3 3 0 0 0-5.94-.6M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23M12 19v3M3 3l18 18"/></svg>
+          <span>静音</span>
+        </button>
+
+        <button type="button" id="interrupt-btn" class="dock-btn" aria-label="打断流萤" title="打断流萤继续说" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/></svg>
+          <span>打断</span>
+        </button>
+
+        <button type="button" id="subtitle-btn" class="dock-btn active" aria-label="显示或隐藏字幕" aria-pressed="true" title="显示 / 隐藏实时字幕">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 11h5M7 15h10M15 11h2"/></svg>
+          <span>字幕</span>
+        </button>
+
+        <button type="button" id="hangup-btn" class="dock-btn hangup" aria-label="挂断语音通话" title="挂断通话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 15.2c4.8-3.6 13.2-3.6 18 0 .7.5.8 1.5.2 2.1l-1.9 1.9c-.6.6-1.6.6-2.2.1l-2.3-1.8c-.4-.3-.6-.8-.6-1.3v-1.1a14 14 0 0 0-4.4 0v1.1c0 .5-.2 1-.6 1.3l-2.3 1.8c-.6.5-1.6.5-2.2-.1l-1.9-1.9c-.6-.6-.5-1.6.2-2.1Z"/></svg>
+          <span>挂断</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/call.js" id="call-js-script"></script>
+</body>
+</html>

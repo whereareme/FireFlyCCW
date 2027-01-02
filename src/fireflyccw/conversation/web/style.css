@@ -806,6 +806,13 @@ body.is-resizing-sidebar .sidebar > * { transition: none !important; }
   display: flex;
   align-items: center;
 }
+.voice-call-toggle-btn { position: relative; }
+.voice-call-toggle-btn.active { color: var(--accent); }
+.voice-call-badge {
+  position: absolute; top: 6px; right: 6px; width: 7px; height: 7px;
+  border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent);
+}
+.attach-button.voice-call-toggle-btn .voice-call-badge { top: 4px; right: 4px; }
 .browser-preview {
   position:fixed; z-index:1100; pointer-events:none; box-sizing:border-box;
   width:min(342px, calc(100vw - 20px)); padding:0 8px 8px;

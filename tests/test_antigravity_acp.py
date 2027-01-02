@@ -847,6 +847,206 @@ class AntigravityAcpUnitTests(unittest.TestCase):
             self.assertEqual(row[2], 120)
             self.assertEqual(row[3], 40)
 
+    def test_shared_mcp_host_keeps_stable_url_and_token_across_turns(self):
+        @tool
+        def greet_v1(name: str) -> str:
+            """Greet v1."""
+            return f"v1:{name}"
+
+        @tool
+        def greet_v2(name: str) -> str:
+            """Greet v2."""
+            return f"v2:{name}"
+
+        route_key = "test-stable-route-1"
+        s1 = FireflyMcpServer([greet_v1], route_key=route_key).start()
+        url1 = s1.url
+        auth1 = s1.mcp_server_entry["headers"][0]["value"]
+        try:
+            # Unauthorized call must fail with 401.
+            unauth = urllib_request.Request(
+                url1,
+                data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib_error.HTTPError) as ctx:
+                urllib_request.urlopen(unauth, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            call1 = urllib_request.Request(
+                url1,
+                data=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "greet_v1", "arguments": {"name": "a"}},
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": auth1},
+                method="POST",
+            )
+            with urllib_request.urlopen(call1, timeout=5) as resp:
+                body1 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body1["result"]["content"][0]["text"], "v1:a")
+        finally:
+            s1.stop()
+
+        # While idle between turns, tools/list still answers cleanly using cached schemas
+        # while tools/call returns an error instead of hanging or refusing connection.
+        idle_list = urllib_request.Request(
+            url1,
+            data=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": auth1},
+            method="POST",
+        )
+        with urllib_request.urlopen(idle_list, timeout=5) as resp:
+            idle_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual([t["name"] for t in idle_body["result"]["tools"]], ["greet_v1"])
+
+        idle_call = urllib_request.Request(
+            url1,
+            data=json.dumps({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "greet_v1", "arguments": {"name": "b"}},
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": auth1},
+            method="POST",
+        )
+        with urllib_request.urlopen(idle_call, timeout=5) as resp:
+            idle_call_body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(idle_call_body["result"]["isError"])
+
+        # Turn 2 rebinds onto the exact same URL and token.
+        s2 = FireflyMcpServer([greet_v2], route_key=route_key).start()
+        try:
+            self.assertEqual(s2.url, url1)
+            self.assertEqual(s2.mcp_server_entry["headers"][0]["value"], auth1)
+            call2 = urllib_request.Request(
+                s2.url,
+                data=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "greet_v2", "arguments": {"name": "c"}},
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": auth1},
+                method="POST",
+            )
+            with urllib_request.urlopen(call2, timeout=5) as resp:
+                body2 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body2["result"]["content"][0]["text"], "v2:c")
+        finally:
+            s2.stop()
+
+    def test_direct_session_pool_reuses_and_rotates_by_turns_chars_and_ttl(self):
+        import time as _time
+        from fireflyccw.antigravity_acp import _DirectSessionLease, _DirectSessionPool
+
+        pool = _DirectSessionPool(idle_ttl=10.0, max_turns=3, max_chars=1000, max_per_key=2)
+        key = (("agy",), "gemini-helium-medium", "/tmp", "hash-1")
+
+        # Empty checkout returns None.
+        self.assertIsNone(pool.checkout(key, incoming_chars=100))
+
+        # Checkin and checkout returns the lease and pops it (safe under concurrency).
+        now = _time.monotonic()
+        pool.checkin(key, _DirectSessionLease(session_id="sid-1", turns=1, last_used_at=now, approx_chars=300))
+        leased = pool.checkout(key, incoming_chars=200)
+        self.assertIsNotNone(leased)
+        self.assertEqual(leased.session_id, "sid-1")
+        self.assertIsNone(pool.checkout(key, incoming_chars=200))
+
+        # Exceeding max_chars skips lease so caller opens a fresh session.
+        pool.checkin(key, _DirectSessionLease(session_id="sid-2", turns=1, last_used_at=now, approx_chars=850))
+        self.assertIsNone(pool.checkout(key, incoming_chars=200))
+        # Smaller request still fits.
+        small = pool.checkout(key, incoming_chars=100)
+        self.assertIsNotNone(small)
+        self.assertEqual(small.session_id, "sid-2")
+
+        # Checkin at max_turns is dropped automatically.
+        pool.checkin(key, _DirectSessionLease(session_id="sid-3", turns=3, last_used_at=now, approx_chars=100))
+        self.assertIsNone(pool.checkout(key, incoming_chars=10))
+
+        # Expired TTL lease is dropped on checkout.
+        pool.checkin(key, _DirectSessionLease(session_id="sid-4", turns=1, last_used_at=now - 30.0, approx_chars=100))
+        self.assertIsNone(pool.checkout(key, incoming_chars=10))
+
+    def test_rolling_session_reuses_and_rotates_by_turns_and_ttl(self):
+        import time as _time
+
+        seen_methods: list[tuple[str, str]] = []
+        counter = [0]
+
+        class _RollingClient(_FakeAcpClient):
+            def request(self, method, params, *, timeout=None, on_update=None, on_permission=None, session_id=None):
+                if method == "session/new":
+                    counter[0] += 1
+                    sid = f"roll-sid-{counter[0]}"
+                    seen_methods.append((method, sid))
+                    return {"sessionId": sid}
+                if method == "session/resume":
+                    sid = params["sessionId"]
+                    seen_methods.append((method, sid))
+                    return {"sessionId": sid}
+                if method == "session/prompt":
+                    if on_update:
+                        on_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '{"action":"skip"}'}})
+                    return {"stopReason": "end_turn"}
+                return {}
+
+        with tempfile.TemporaryDirectory() as tmp, patch("fireflyccw.antigravity_acp.AntigravityAcpClient", _RollingClient):
+            root = Path(tmp)
+            model = AntigravityChatModel(model_name="gemini-helium-medium")
+
+            # Turn 1 -> session/new (turns=1), Turn 2 -> session/resume (turns=2), Turn 3 -> rotates to session/new!
+            for i in range(3):
+                agent = AntigravityAcpAgent(
+                    model,
+                    mode="chat",
+                    system_prompt="规则",
+                    tools=[],
+                    workspace_dir=root,
+                    scope_dir=root,
+                    persist_session=True,
+                    session_max_turns=2,
+                    session_idle_ttl=240.0,
+                    rolling_isolation_hint=True,
+                )
+                agent.invoke({"messages": [HumanMessage(content=f"唤醒 {i}")]})
+
+            self.assertEqual(
+                seen_methods,
+                [
+                    ("session/new", "roll-sid-1"),
+                    ("session/resume", "roll-sid-1"),
+                    ("session/new", "roll-sid-2"),
+                ],
+            )
+
+            # Backdate last_used_at beyond TTL -> Turn 4 must rotate to a fresh session.
+            meta_path = root / "acp-session.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["last_used_at"] = _time.time() - 500.0
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+            agent4 = AntigravityAcpAgent(
+                model,
+                mode="chat",
+                system_prompt="规则",
+                tools=[],
+                workspace_dir=root,
+                scope_dir=root,
+                persist_session=True,
+                session_max_turns=2,
+                session_idle_ttl=240.0,
+                rolling_isolation_hint=True,
+            )
+            agent4.invoke({"messages": [HumanMessage(content="超时唤醒")]})
+            self.assertEqual(seen_methods[-1], ("session/new", "roll-sid-3"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -283,8 +283,177 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+class _SharedMcpHost:
+    """Process-wide persistent localhost MCP HTTP host with stable per-scope routes.
+
+    Keeping a fixed port, bearer token, and ``/mcp/<route_key>`` URL across turns
+    prevents ``agy acp`` from tearing down and re-registering the MCP server on
+    ``session/resume``, which otherwise invalidates server-side prompt KV caches.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._token = secrets.token_urlsafe(24)
+        self._server: _ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._port: int = 0
+        self._routes: dict[str, "FireflyMcpServer"] = {}
+        self._idle_schemas: dict[str, list[dict[str, Any]]] = {}
+
+    @property
+    def token(self) -> str:
+        return self._token
+
+    def _ensure_started_locked(self) -> int:
+        if self._server is not None and self._port:
+            return self._port
+        host = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, payload: dict[str, Any] | None) -> None:
+                raw = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                if payload is not None:
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self._send_json(405, {"error": "Method not allowed"})
+
+            def do_DELETE(self) -> None:
+                self._send_json(200, {"ok": True})
+
+            def do_POST(self) -> None:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
+                auth = self.headers.get("Authorization", "")
+                if not secrets.compare_digest(auth, f"Bearer {host._token}"):
+                    if 0 < length <= 65536:
+                        try:
+                            self.rfile.read(length)
+                        except OSError:
+                            pass
+                    self._send_json(401, {"error": "Unauthorized"})
+                    return
+                raw = self.rfile.read(length) if length > 0 else b""
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else {}
+                except (UnicodeDecodeError, ValueError):
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                    return
+                route_path = self.path.split("?", 1)[0].rstrip("/")
+                route_key = route_path[len("/mcp/"):] if route_path.startswith("/mcp/") else ""
+                response = host._dispatch_rpc(route_key, body)
+                if response is None:
+                    self._send_json(202, None)
+                else:
+                    self._send_json(200, response)
+
+        self._server = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, name="firefly-mcp-shared", daemon=True)
+        self._thread.start()
+        return self._port
+
+    def bind(self, route_key: str, bridge: "FireflyMcpServer") -> tuple[str, str]:
+        with self._lock:
+            port = self._ensure_started_locked()
+            self._routes[route_key] = bridge
+            self._idle_schemas[route_key] = list(bridge._schemas)
+            if len(self._idle_schemas) > 64:
+                for old_key in list(self._idle_schemas):
+                    if old_key not in self._routes and old_key != route_key:
+                        self._idle_schemas.pop(old_key, None)
+                        if len(self._idle_schemas) <= 64:
+                            break
+            return f"http://127.0.0.1:{port}/mcp/{route_key}", self._token
+
+    def unbind(self, route_key: str, bridge: "FireflyMcpServer") -> None:
+        with self._lock:
+            if self._routes.get(route_key) is bridge:
+                self._routes.pop(route_key, None)
+
+    def _dispatch_rpc(self, route_key: str, body: Any) -> dict[str, Any] | None:
+        with self._lock:
+            active = self._routes.get(route_key)
+            cached_schemas = list(self._idle_schemas.get(route_key) or [])
+        if active is not None:
+            return active._handle_rpc(body)
+        if not isinstance(body, dict):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        req_id = body.get("id")
+        method = str(body.get("method") or "")
+        if method == "notifications/initialized" or req_id is None:
+            return None
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fireflyccw-mcp", "version": "1.0.0"},
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": cached_schemas}}
+        if method == "tools/call":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": "当前轮次已结束，工具通道暂不可用。"}], "isError": True},
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            server, self._server = self._server, None
+            thread, self._thread = self._thread, None
+            self._port = 0
+            self._routes.clear()
+            self._idle_schemas.clear()
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None:
+            thread.join(timeout=2.0)
+
+
+_SHARED_MCP_HOST = _SharedMcpHost()
+atexit.register(_SHARED_MCP_HOST.close)
+
+
 class FireflyMcpServer:
-    """Ephemeral localhost Streamable HTTP MCP server exposing FireFlyCCW LangChain tools."""
+    """In-process Streamable HTTP MCP server exposing FireFlyCCW LangChain tools.
+
+    When ``route_key`` is supplied, binds onto the persistent process-wide
+    ``_SHARED_MCP_HOST`` at a stable URL and token so ``agy acp`` can reuse
+    server-side KV prompt caches across resumed turns.
+    """
 
     def __init__(
         self,
@@ -294,6 +463,7 @@ class FireflyMcpServer:
         callbacks: list[Any] | None = None,
         max_tool_calls: int | None = None,
         on_return_direct: Callable[[dict[str, Any]], None] | None = None,
+        route_key: str | None = None,
     ):
         self._tools: dict[str, Any] = {}
         self._schemas: list[dict[str, Any]] = []
@@ -314,6 +484,8 @@ class FireflyMcpServer:
         self._callbacks = list(callbacks or [])
         self._max_tool_calls = int(max_tool_calls) if max_tool_calls and int(max_tool_calls) > 0 else None
         self._on_return_direct = on_return_direct
+        self._route_key = str(route_key or "").strip() or None
+        self._shared_bound = False
         self._call_count = 0
         self._token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()
@@ -337,6 +509,11 @@ class FireflyMcpServer:
         }
 
     def start(self) -> "FireflyMcpServer":
+        if self._route_key is not None:
+            if not self._shared_bound:
+                self.url, self._token = _SHARED_MCP_HOST.bind(self._route_key, self)
+                self._shared_bound = True
+            return self
         if self._server is not None:
             return self
         bridge = self
@@ -399,6 +576,10 @@ class FireflyMcpServer:
         return self
 
     def stop(self) -> None:
+        if self._shared_bound and self._route_key is not None:
+            self._shared_bound = False
+            _SHARED_MCP_HOST.unbind(self._route_key, self)
+            return
         server, self._server = self._server, None
         thread, self._thread = self._thread, None
         if server is not None:
@@ -559,6 +740,53 @@ class AntigravityAcpClient:
         self._next_id = 0
         self._closed = False
         self._write_lock = threading.Lock()
+        self._active_sessions: dict[str, dict[str, Any]] = {}
+
+    def record_session_state(
+        self,
+        session_id: str,
+        *,
+        model: str,
+        mcp_url: str,
+        tool_sig: tuple[str, ...],
+        readonly_mode: bool = False,
+    ) -> None:
+        if not session_id:
+            return
+        self._active_sessions[session_id] = {
+            "model": str(model or ""),
+            "mcp_url": str(mcp_url or ""),
+            "tool_sig": tuple(tool_sig),
+            "readonly_mode": bool(readonly_mode),
+        }
+        if len(self._active_sessions) > 32:
+            oldest = next(iter(self._active_sessions))
+            self._active_sessions.pop(oldest, None)
+
+    def has_live_session(
+        self,
+        session_id: str,
+        *,
+        model: str,
+        mcp_url: str,
+        tool_sig: tuple[str, ...],
+        readonly_mode: bool = False,
+    ) -> bool:
+        if not session_id or not self.is_alive():
+            return False
+        state = self._active_sessions.get(session_id)
+        if not state:
+            return False
+        return (
+            state["model"] == str(model or "")
+            and state["mcp_url"] == str(mcp_url or "")
+            and state["tool_sig"] == tuple(tool_sig)
+            and state["readonly_mode"] == bool(readonly_mode)
+        )
+
+    def forget_session(self, session_id: str) -> None:
+        if session_id:
+            self._active_sessions.pop(session_id, None)
 
     def start(self) -> dict[str, Any]:
         if self._proc is not None:
@@ -735,6 +963,7 @@ class AntigravityAcpClient:
         if self._closed:
             return
         self._closed = True
+        self._active_sessions.clear()
         proc, self._proc = self._proc, None
         if proc is None:
             return
@@ -765,13 +994,15 @@ _BASE_ACP_CLIENT_CLASS = AntigravityAcpClient
 
 
 class _AcpClientPool:
-    """Thread-safe warm pool of initialized ``agy acp`` processes.
+    """Thread-safe warm pool of initialized ``agy acp`` processes with session affinity.
 
-    Keeping idle ACP workers warm cuts per-turn ``session/new`` startup latency
-    from ~2.8s down to ~0.03s while still isolating each turn's session and MCP server.
+    Keeping idle ACP workers warm cuts per-turn startup latency from ~2.8s down to
+    ~0.03s, and preferring the worker that already holds ``prefer_session_id`` avoids
+    redundant ``session/resume`` + MCP re-registration so server-side KV prompt caches
+    stay hot across turns.
     """
 
-    def __init__(self, *, max_per_command: int = 4, idle_ttl: float = 300.0):
+    def __init__(self, *, max_per_command: int = 6, idle_ttl: float = 300.0):
         self._max_per_command = max_per_command
         self._idle_ttl = idle_ttl
         self._lock = threading.Lock()
@@ -783,6 +1014,7 @@ class _AcpClientPool:
         *,
         timeout: float,
         cancel_event: threading.Event | None = None,
+        prefer_session_id: str | None = None,
     ) -> tuple[AntigravityAcpClient, bool]:
         if AntigravityAcpClient is not _BASE_ACP_CLIENT_CLASS:
             client = AntigravityAcpClient(command, timeout=timeout, cancel_event=cancel_event)
@@ -801,7 +1033,13 @@ class _AcpClientPool:
                 else:
                     kept.append((stamp, item))
             if kept:
-                _, reused = kept.pop()
+                picked_idx = -1
+                if prefer_session_id:
+                    for idx in range(len(kept) - 1, -1, -1):
+                        if prefer_session_id in kept[idx][1]._active_sessions:
+                            picked_idx = idx
+                            break
+                _, reused = kept.pop(picked_idx)
             if kept:
                 self._idle[key] = kept
             else:
@@ -1179,6 +1417,126 @@ def _plain_text(content: Any) -> str:
     return str(content or "")
 
 
+_DIRECT_SESSION_TTL = 240.0
+_DIRECT_SESSION_MAX_TURNS = 16
+_DIRECT_SESSION_MAX_CHARS = 120_000
+_IMAGE_BLOCK_EQUIV_CHARS = 25_000
+
+
+def _prompt_blocks_approx_chars(blocks: list[dict[str, Any]]) -> int:
+    total = 0
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            total += len(str(block.get("text") or ""))
+        elif kind == "image":
+            total += _IMAGE_BLOCK_EQUIV_CHARS
+    return total
+
+
+@dataclass
+class _DirectSessionLease:
+    session_id: str
+    turns: int
+    last_used_at: float
+    approx_chars: int
+
+
+class _DirectSessionPool:
+    """Short-lived rolling ACP session pool for homogeneous single-turn prompts.
+
+    Reuses a session across bursts of identical-system-prompt direct calls
+    (e.g. PDF translation chunks, group memory extraction, topic summaries) so
+    Gemini implicit prompt caching hits 80%+ on the ~16k built-in ACP prefix,
+    while auto-rotating by turn count, context size, and cache TTL.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_ttl: float = _DIRECT_SESSION_TTL,
+        max_turns: int = _DIRECT_SESSION_MAX_TURNS,
+        max_chars: int = _DIRECT_SESSION_MAX_CHARS,
+        max_per_key: int = 4,
+        max_keys: int = 24,
+    ):
+        self._idle_ttl = float(idle_ttl)
+        self._max_turns = int(max_turns)
+        self._max_chars = int(max_chars)
+        self._max_per_key = int(max_per_key)
+        self._max_keys = int(max_keys)
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[Any, ...], list[_DirectSessionLease]] = {}
+
+    def checkout(
+        self,
+        key: tuple[Any, ...],
+        *,
+        incoming_chars: int = 0,
+    ) -> _DirectSessionLease | None:
+        now = time.monotonic()
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if not bucket:
+                return None
+            kept: list[_DirectSessionLease] = []
+            picked: _DirectSessionLease | None = None
+            for lease in bucket:
+                if (
+                    now - lease.last_used_at > self._idle_ttl
+                    or lease.turns >= self._max_turns
+                    or lease.approx_chars >= self._max_chars
+                ):
+                    continue
+                kept.append(lease)
+            for idx in range(len(kept) - 1, -1, -1):
+                if kept[idx].approx_chars + incoming_chars <= self._max_chars:
+                    picked = kept.pop(idx)
+                    break
+            if kept:
+                self._buckets[key] = kept
+            else:
+                self._buckets.pop(key, None)
+            return picked
+
+    def checkin(self, key: tuple[Any, ...], lease: _DirectSessionLease) -> None:
+        if (
+            not lease.session_id
+            or lease.turns >= self._max_turns
+            or lease.approx_chars >= self._max_chars
+        ):
+            return
+        now = time.monotonic()
+        with self._lock:
+            # Prune expired buckets opportunistically.
+            if len(self._buckets) >= self._max_keys and key not in self._buckets:
+                for old_key in list(self._buckets):
+                    fresh = [
+                        item for item in self._buckets[old_key]
+                        if now - item.last_used_at <= self._idle_ttl
+                    ]
+                    if fresh:
+                        self._buckets[old_key] = fresh
+                    else:
+                        self._buckets.pop(old_key, None)
+                while len(self._buckets) >= self._max_keys:
+                    oldest_key = next(iter(self._buckets))
+                    self._buckets.pop(oldest_key, None)
+            bucket = self._buckets.setdefault(key, [])
+            bucket.append(lease)
+            if len(bucket) > self._max_per_key:
+                del bucket[:-self._max_per_key]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+_DIRECT_SESSION_POOL = _DirectSessionPool()
+
+
 class AntigravityChatModel(BaseChatModel):
     """LangChain chat model backed by the local Antigravity CLI (ACP).
 
@@ -1212,32 +1570,82 @@ class AntigravityChatModel(BaseChatModel):
         system_prompt, prompt_blocks = _messages_to_prompt_and_system(messages)
         guard_prompt = (
             "你现在作为纯文本/多模态单轮推理引擎工作。不要调用任何工具，不要读写文件，不要执行命令，"
-            "直接按要求回复。"
+            "直接按要求回复。每次新收到的用户消息都是完全独立的单轮任务，请仅严格依据当前最新一条用户消息作答，"
+            "不要受此前轮次的输入或输出影响。"
         )
         full_system = f"{guard_prompt}\n\n{system_prompt}".strip() if system_prompt else guard_prompt
+        cwd = self.cwd or str(Path.cwd())
+        system_hash = hashlib.sha256(full_system.encode("utf-8")).hexdigest()[:24]
+        turn_chars = _prompt_blocks_approx_chars(prompt_blocks)
+        use_session_pool = AntigravityAcpClient is _BASE_ACP_CLIENT_CLASS
+        pool_key = (
+            tuple(resolve_agy_command(self.agy_command)) if use_session_pool else (self.agy_command,),
+            self.model_name,
+            cwd,
+            system_hash,
+        )
+        lease = _DIRECT_SESSION_POOL.checkout(pool_key, incoming_chars=turn_chars) if use_session_pool else None
+
         client: AntigravityAcpClient | None = None
         pooled = False
         healthy = False
+        session_id = ""
         text_parts: list[str] = []
         thought_parts: list[str] = []
         try:
-            client, pooled = _ACP_CLIENT_POOL.acquire(self.agy_command, timeout=self.timeout)
-            session = client.request(
-                "session/new",
-                {
-                    "cwd": self.cwd or str(Path.cwd()),
-                    "mcpServers": [],
-                    "_meta": {"antigravity": {"systemPrompt": {"append": full_system}}},
-                },
-                timeout=min(self.timeout, 30.0),
+            client, pooled = _ACP_CLIENT_POOL.acquire(
+                self.agy_command,
+                timeout=self.timeout,
+                prefer_session_id=lease.session_id if lease else None,
             )
-            session_id = str(session.get("sessionId") or "")
-            if self.model_name:
-                client.request(
-                    "session/set_model",
-                    {"sessionId": session_id, "modelId": self.model_name},
-                    timeout=min(self.timeout, 20.0),
+            if lease is not None:
+                if hasattr(client, "has_live_session") and client.has_live_session(
+                    lease.session_id,
+                    model=self.model_name,
+                    mcp_url="",
+                    tool_sig=(),
+                    readonly_mode=False,
+                ):
+                    session_id = lease.session_id
+                else:
+                    try:
+                        resumed = client.request(
+                            "session/resume",
+                            {
+                                "sessionId": lease.session_id,
+                                "cwd": cwd,
+                                "mcpServers": [],
+                            },
+                            timeout=min(self.timeout, 25.0),
+                        )
+                        session_id = str(resumed.get("sessionId") or lease.session_id)
+                        if session_id and self.model_name:
+                            client.request(
+                                "session/set_model",
+                                {"sessionId": session_id, "modelId": self.model_name},
+                                timeout=min(self.timeout, 20.0),
+                            )
+                    except Exception:
+                        session_id = ""
+                        lease = None
+
+            if not session_id:
+                session = client.request(
+                    "session/new",
+                    {
+                        "cwd": cwd,
+                        "mcpServers": [],
+                        "_meta": {"antigravity": {"systemPrompt": {"append": full_system}}},
+                    },
+                    timeout=min(self.timeout, 30.0),
                 )
+                session_id = str(session.get("sessionId") or "")
+                if self.model_name:
+                    client.request(
+                        "session/set_model",
+                        {"sessionId": session_id, "modelId": self.model_name},
+                        timeout=min(self.timeout, 20.0),
+                    )
 
             def handle_update(update: dict[str, Any]) -> None:
                 kind = update.get("sessionUpdate")
@@ -1266,9 +1674,35 @@ class AntigravityChatModel(BaseChatModel):
                 session_id=session_id,
             )
             healthy = True
+            reply_text = "".join(text_parts)
             usage = _extract_usage_dict(result.get("usage"))
-            return "".join(thought_parts), "".join(text_parts), usage
+            if use_session_pool and session_id:
+                next_turns = (lease.turns if lease is not None else 0) + 1
+                next_chars = (lease.approx_chars if lease is not None else 0) + turn_chars + len(reply_text)
+                if next_turns < _DIRECT_SESSION_POOL._max_turns and next_chars < _DIRECT_SESSION_POOL._max_chars:
+                    if hasattr(client, "record_session_state"):
+                        client.record_session_state(
+                            session_id,
+                            model=self.model_name,
+                            mcp_url="",
+                            tool_sig=(),
+                            readonly_mode=False,
+                        )
+                    _DIRECT_SESSION_POOL.checkin(
+                        pool_key,
+                        _DirectSessionLease(
+                            session_id=session_id,
+                            turns=next_turns,
+                            last_used_at=time.monotonic(),
+                            approx_chars=next_chars,
+                        ),
+                    )
+                elif hasattr(client, "forget_session"):
+                    client.forget_session(session_id)
+            return "".join(thought_parts), reply_text, usage
         finally:
+            if not healthy and client is not None and session_id and hasattr(client, "forget_session"):
+                client.forget_session(session_id)
             _ACP_CLIENT_POOL.release(client, pooled=pooled, healthy=healthy)
 
     def _generate(
@@ -1644,6 +2078,7 @@ def _build_acp_system_prompt(
     has_subagent_tool: bool = False,
     allow_native_subagents: bool = False,
     include_tool_list: bool = True,
+    rolling_isolation_hint: bool = False,
 ) -> str:
     sections: list[str] = []
     if mode != "code":
@@ -1655,6 +2090,12 @@ def _build_acp_system_prompt(
             "严禁调用内置终端命令（run_command）、内置网页搜索（search_web）或内置 browser 子代理，也严禁读写工作区以外的宿主机文件。",
             "多步骤或多目标任务可直接调用内置 `update_steps` 工具实时更新任务清单（等同于 `write_todos`）。",
         ]
+        if rolling_isolation_hint:
+            harness_lines.append(
+                "【多轮唤醒隔离规则】本会话会在短时间内复用于同一群聊的连续唤醒。每次收到新的用户消息时，"
+                "必须仅依据当前最新一条用户消息中的「本批新消息」「上下文」「运营要求」及本轮工具结果做独立判断并输出 JSON，"
+                "绝不要重复回应前几轮已经处理或跳过过的旧消息。"
+            )
         if include_tool_list:
             tool_list = ", ".join(sorted(firefly_tool_names)) if firefly_tool_names else "无"
             harness_lines.append(f"当前 MCP 服务器 `{_MCP_SERVER_NAME}` 工具：{tool_list}。")
@@ -1734,6 +2175,10 @@ class AntigravityAcpAgent:
         on_usage: Callable[..., Any] | None = None,
         include_clock: bool = False,
         persist_session: bool = True,
+        session_max_turns: int | None = None,
+        session_idle_ttl: float | None = None,
+        session_max_chars: int | None = None,
+        rolling_isolation_hint: bool = False,
     ):
         self.model = model
         self.mode = mode
@@ -1758,6 +2203,10 @@ class AntigravityAcpAgent:
         self.on_usage = on_usage
         self.include_clock = bool(include_clock)
         self.persist_session = bool(persist_session)
+        self.session_max_turns = int(session_max_turns) if session_max_turns and int(session_max_turns) > 0 else None
+        self.session_idle_ttl = float(session_idle_ttl) if session_idle_ttl and float(session_idle_ttl) > 0 else None
+        self.session_max_chars = int(session_max_chars) if session_max_chars and int(session_max_chars) > 0 else None
+        self.rolling_isolation_hint = bool(rolling_isolation_hint)
         self._discovered_skills = _discover_skills(self.skills_dirs)
         self._allowed_read_roots: list[Path] = []
         if self.allow_workspace_files or self.mode == "code":
@@ -1766,12 +2215,15 @@ class AntigravityAcpAgent:
         self._allowed_read_roots.extend(self.extra_read_dirs)
         self._last_state = _AcpStateSnapshot()
 
+    def _is_rolling_session(self) -> bool:
+        return bool(self.session_max_turns or self.session_idle_ttl or self.session_max_chars)
+
     def _session_file(self) -> Path | None:
         if not self.persist_session or self.scope_dir is None:
             return None
         return self.scope_dir / "acp-session.json"
 
-    def _load_saved_session_id(self, system_hash: str) -> str | None:
+    def _load_saved_session(self, system_hash: str) -> dict[str, Any] | None:
         path = self._session_file()
         if path is None or not path.is_file():
             return None
@@ -1781,16 +2233,45 @@ class AntigravityAcpAgent:
             return None
         if not isinstance(data, dict):
             return None
+        sid = data.get("session_id")
         if (
-            data.get("system_hash") == system_hash
-            and data.get("cwd") == str(self.workspace_dir)
-            and isinstance(data.get("session_id"), str)
-            and data["session_id"].strip()
+            data.get("system_hash") != system_hash
+            or data.get("cwd") != str(self.workspace_dir)
+            or not isinstance(sid, str)
+            or not sid.strip()
         ):
-            return data["session_id"].strip()
-        return None
+            return None
+        if self._is_rolling_session():
+            saved_model = str(data.get("model") or "")
+            if saved_model and self.model.model_name and saved_model != self.model.model_name:
+                return None
+            turns = int(data.get("turns") or 0)
+            approx_chars = int(data.get("approx_chars") or 0)
+            last_used_at = float(data.get("last_used_at") or 0.0)
+            if self.session_max_turns is not None and turns >= self.session_max_turns:
+                return None
+            if self.session_max_chars is not None and approx_chars >= self.session_max_chars:
+                return None
+            if self.session_idle_ttl is not None and last_used_at > 0 and (time.time() - last_used_at) > self.session_idle_ttl:
+                return None
+        return {
+            "session_id": sid.strip(),
+            "turns": int(data.get("turns") or 0),
+            "approx_chars": int(data.get("approx_chars") or 0),
+        }
 
-    def _save_session_id(self, session_id: str, system_hash: str) -> None:
+    def _load_saved_session_id(self, system_hash: str) -> str | None:
+        saved = self._load_saved_session(system_hash)
+        return saved["session_id"] if saved else None
+
+    def _save_session_id(
+        self,
+        session_id: str,
+        system_hash: str,
+        *,
+        turns: int = 1,
+        approx_chars: int = 0,
+    ) -> None:
         path = self._session_file()
         if path is None or not session_id:
             return
@@ -1801,10 +2282,22 @@ class AntigravityAcpAgent:
                 "system_hash": system_hash,
                 "cwd": str(self.workspace_dir),
                 "model": self.model.model_name,
+                "turns": max(0, int(turns)),
+                "approx_chars": max(0, int(approx_chars)),
+                "last_used_at": time.time(),
             }
             path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         except OSError:
             logger.debug("Unable to persist ACP session metadata to %s", path)
+
+    def _clear_saved_session(self) -> None:
+        path = self._session_file()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _collect_dynamic_context(self, incoming_messages: list[BaseMessage]) -> str:
         class _MemoryRequest:
@@ -1976,12 +2469,18 @@ class AntigravityAcpAgent:
                 direct_return_box.append(record)
                 direct_return_event.set()
 
+        mcp_route_key = (
+            hashlib.sha256(str(self.scope_dir).encode("utf-8")).hexdigest()[:24]
+            if self.persist_session and self.scope_dir is not None
+            else None
+        )
         mcp_server = FireflyMcpServer(
             effective_tools,
             cancel_event=self.cancel_event,
             callbacks=callbacks,
             max_tool_calls=effective_max_calls,
             on_return_direct=_on_return_direct,
+            route_key=mcp_route_key,
         )
         full_system = _build_acp_system_prompt(
             self.system_prompt,
@@ -1995,6 +2494,7 @@ class AntigravityAcpAgent:
             has_subagent_tool=has_subagent_tool,
             allow_native_subagents=self.allow_native_subagents,
             include_tool_list=not self.persist_session,
+            rolling_isolation_hint=self.rolling_isolation_hint,
         )
         hash_seed = json.dumps(
             [full_system, self.mode, self.readonly, self.allow_workspace_files],
@@ -2030,33 +2530,55 @@ class AntigravityAcpAgent:
             client: AntigravityAcpClient | None = None
             pooled = False
             healthy = False
+            session_id = ""
             try:
                 if effective_tools:
                     mcp_server.start()
                 mcp_servers = [mcp_server.mcp_server_entry] if effective_tools else []
+                mcp_url = mcp_server.url if effective_tools else ""
+                tool_sig = tuple(sorted(mcp_server.tool_names))
+                readonly_mode = bool(self.mode == "code" and self.readonly)
+                saved = self._load_saved_session(system_hash)
+                saved_id = saved["session_id"] if saved else None
+                prior_turns = saved["turns"] if saved else 0
+                prior_chars = saved["approx_chars"] if saved else 0
+
                 client, pooled = _ACP_CLIENT_POOL.acquire(
                     self.model.agy_command,
                     timeout=self.model.timeout,
                     cancel_event=self.cancel_event,
+                    prefer_session_id=saved_id,
                 )
-                session_id = ""
                 resumed_session = False
-                saved_id = self._load_saved_session_id(system_hash)
+                live_hit = False
                 if saved_id:
-                    try:
-                        resumed = client.request(
-                            "session/resume",
-                            {
-                                "sessionId": saved_id,
-                                "cwd": str(self.workspace_dir),
-                                "mcpServers": mcp_servers,
-                            },
-                            timeout=min(self.model.timeout, 25.0),
-                        )
-                        session_id = str(resumed.get("sessionId") or saved_id)
-                        resumed_session = bool(session_id)
-                    except Exception:
-                        session_id = ""
+                    if hasattr(client, "has_live_session") and client.has_live_session(
+                        saved_id,
+                        model=self.model.model_name,
+                        mcp_url=mcp_url,
+                        tool_sig=tool_sig,
+                        readonly_mode=readonly_mode,
+                    ):
+                        session_id = saved_id
+                        resumed_session = True
+                        live_hit = True
+                    else:
+                        try:
+                            resumed = client.request(
+                                "session/resume",
+                                {
+                                    "sessionId": saved_id,
+                                    "cwd": str(self.workspace_dir),
+                                    "mcpServers": mcp_servers,
+                                },
+                                timeout=min(self.model.timeout, 25.0),
+                            )
+                            session_id = str(resumed.get("sessionId") or saved_id)
+                            resumed_session = bool(session_id)
+                        except Exception:
+                            session_id = ""
+                            prior_turns = 0
+                            prior_chars = 0
                 if not session_id:
                     created = client.request(
                         "session/new",
@@ -2068,22 +2590,25 @@ class AntigravityAcpAgent:
                         timeout=min(self.model.timeout, 30.0),
                     )
                     session_id = str(created.get("sessionId") or "")
-                    self._save_session_id(session_id, system_hash)
-                if self.model.model_name:
-                    client.request(
-                        "session/set_model",
-                        {"sessionId": session_id, "modelId": self.model.model_name},
-                        timeout=min(self.model.timeout, 20.0),
-                    )
-                if self.mode == "code" and self.readonly:
-                    try:
+                    prior_turns = 0
+                    prior_chars = 0
+                    self._save_session_id(session_id, system_hash, turns=0, approx_chars=0)
+                if not live_hit:
+                    if self.model.model_name:
                         client.request(
-                            "session/set_mode",
-                            {"sessionId": session_id, "modeId": "plan"},
-                            timeout=10.0,
+                            "session/set_model",
+                            {"sessionId": session_id, "modelId": self.model.model_name},
+                            timeout=min(self.model.timeout, 20.0),
                         )
-                    except Exception:
-                        pass
+                    if readonly_mode:
+                        try:
+                            client.request(
+                                "session/set_mode",
+                                {"sessionId": session_id, "modeId": "plan"},
+                                timeout=10.0,
+                            )
+                        except Exception:
+                            pass
 
                 prefix_parts = list(turn_header_parts)
                 if not resumed_session and history_block:
@@ -2091,6 +2616,7 @@ class AntigravityAcpAgent:
                 prompt_blocks = list(base_prompt_blocks)
                 if prefix_parts:
                     prompt_blocks = [{"type": "text", "text": "\n\n".join(prefix_parts)}, *prompt_blocks]
+                turn_chars = _prompt_blocks_approx_chars(prompt_blocks)
 
                 def on_update(update: dict[str, Any]) -> None:
                     kind = update.get("sessionUpdate")
@@ -2214,6 +2740,31 @@ class AntigravityAcpAgent:
                 usage = _extract_usage_dict(result.get("usage"))
                 _emit_usage(self.on_usage, usage, model_name=self.model.model_name)
 
+                reply_chars = sum(len(part) for part in step_text_parts)
+                if healthy and session_id and self.persist_session:
+                    next_turns = prior_turns + 1
+                    next_chars = prior_chars + turn_chars + reply_chars
+                    self._save_session_id(
+                        session_id,
+                        system_hash,
+                        turns=next_turns,
+                        approx_chars=next_chars,
+                    )
+                    still_reusable = not (
+                        (self.session_max_turns is not None and next_turns >= self.session_max_turns)
+                        or (self.session_max_chars is not None and next_chars >= self.session_max_chars)
+                    )
+                    if still_reusable and hasattr(client, "record_session_state"):
+                        client.record_session_state(
+                            session_id,
+                            model=self.model.model_name,
+                            mcp_url=mcp_url,
+                            tool_sig=tool_sig,
+                            readonly_mode=readonly_mode,
+                        )
+                    elif hasattr(client, "forget_session"):
+                        client.forget_session(session_id)
+
                 if direct_return_box:
                     direct = direct_return_box[0]
                     if not (
@@ -2256,6 +2807,11 @@ class AntigravityAcpAgent:
             except BaseException as exc:  # noqa: BLE001
                 event_queue.put(exc)
             finally:
+                if not healthy and session_id:
+                    if client is not None and hasattr(client, "forget_session"):
+                        client.forget_session(session_id)
+                    if self._is_rolling_session():
+                        self._clear_saved_session()
                 _ACP_CLIENT_POOL.release(client, pooled=pooled, healthy=healthy)
                 mcp_server.stop()
                 event_queue.put(None)

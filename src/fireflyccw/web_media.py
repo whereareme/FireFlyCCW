@@ -51,11 +51,131 @@ BING_IMAGE_SEARCH_URL = "https://www.bing.com/images/search?q={query}&form=HDRSC
 CN_BING_IMAGE_SEARCH_URL = "https://cn.bing.com/images/search?q={query}&form=HDRSC2"
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+SAFEBOORU_API_URL = "https://safebooru.org/index.php"
+YANDERE_API_URL = "https://yande.re/post.json"
+KONACHAN_API_URL = "https://konachan.net/post.json"
+WALLHAVEN_API_URL = "https://wallhaven.cc/api/v1/search"
 
 _LOGO_QUERY_RE = re.compile(
     r"(?:\blogo\b|\bicon\b|\bsvg\b|\bfavicon\b|\bbrand\b|图标|标志|徽标|商标|标识|官方)",
     re.IGNORECASE,
 )
+_BING_POSTER_NOISE_RE = re.compile(
+    r"电影海报|海报模板|海报合集|海报设计|新剧照",
+    re.IGNORECASE,
+)
+_POSTER_INTENT_RE = re.compile(
+    r"电影|海报|模板|剧照|\bposter\b|\bcanva\b",
+    re.IGNORECASE,
+)
+_WIKI_INTENT_RE = re.compile(
+    r"百科|\bwiki\b|词条|简介|官方立绘",
+    re.IGNORECASE,
+)
+_BING_POSTER_NOISE_HOSTS = frozenset({"canva.cn", "www.canva.cn", "www.designkit.cn"})
+_BING_ENCYCLOPEDIA_HOSTS = frozenset({
+    "baike.baidu.com",
+    "baike.sogou.com",
+    "baike.so.com",
+    "zh.wikipedia.org",
+    "en.wikipedia.org",
+})
+_REAL_PHOTO_RE = re.compile(
+    r"\bcos(?:play)?\b|真人|写真|实拍|摄影|街拍|自拍|coser",
+    re.IGNORECASE,
+)
+_WALLPAPER_INTENT_RE = re.compile(
+    r"壁纸|桌面|\bwallpaper\b|4k|高清横屏",
+    re.IGNORECASE,
+)
+_ANIME_INTENT_RE = re.compile(
+    r"二次元|动漫|插画|同人|立绘|萌娘|崩坏|星穹铁道|原神|绝区零|鸣潮|蔚蓝档案|初音"
+    r"|\banime\b|\bfanart\b|\bhonkai\b|\bgenshin\b|\bbooru\b",
+    re.IGNORECASE,
+)
+# Ordered longest-key-first matching for Chinese character / series / outfit terms -> Booru tags.
+_CN_BOORU_CHARACTER_TAGS: tuple[tuple[str, str], ...] = (
+    ("崩坏星穹铁道", "honkai:_star_rail"),
+    ("崩坏：星穹铁道", "honkai:_star_rail"),
+    ("星穹铁道", "honkai:_star_rail"),
+    ("崩铁", "honkai:_star_rail"),
+    ("蔚蓝档案", "blue_archive"),
+    ("绝区零", "zenless_zone_zero"),
+    ("初音未来", "hatsune_miku"),
+    ("雷电将军", "raiden_shogun"),
+    ("爱莉希雅", "elysia_(honkai_impact)"),
+    ("布洛妮娅", "bronya_zaychik"),
+    ("芙宁娜", "furina_(genshin_impact)"),
+    ("纳西妲", "nahida_(genshin_impact)"),
+    ("三月七", "march_7th_(honkai:_star_rail)"),
+    ("知更鸟", "robin_(honkai:_star_rail)"),
+    ("黑天鹅", "black_swan_(honkai:_star_rail)"),
+    ("长离", "changli_(wuthering_waves)"),
+    ("今汐", "jinhsi_(wuthering_waves)"),
+    ("椿", "camellya_(wuthering_waves)"),
+    ("流萤", "firefly_(honkai:_star_rail)"),
+    ("银狼", "silver_wolf_(honkai:_star_rail)"),
+    ("卡芙卡", "kafka_(honkai:_star_rail)"),
+    ("阮梅", "ruan_mei_(honkai:_star_rail)"),
+    ("黄泉", "acheron_(honkai:_star_rail)"),
+    ("花火", "sparkle_(honkai:_star_rail)"),
+    ("遐蝶", "castorice_(honkai:_star_rail)"),
+    ("胡桃", "hu_tao_(genshin_impact)"),
+    ("甘雨", "ganyu_(genshin_impact)"),
+    ("刻晴", "keqing_(genshin_impact)"),
+    ("神里绫华", "kamisato_ayaka"),
+    ("八重神子", "yae_miko"),
+    ("星见雅", "hoshimi_miyabi"),
+    ("艾莲", "ellen_joe"),
+    ("初音", "hatsune_miku"),
+    ("原神", "genshin_impact"),
+    ("鸣潮", "wuthering_waves"),
+)
+_CN_BOORU_OUTFIT_TAGS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("小白袜", ("white_socks", "socks")),
+    ("无骨袜", ("white_socks", "socks")),
+    ("白袜", ("white_socks", "socks")),
+    ("黑袜", ("black_socks", "socks")),
+    ("白丝", ("white_thighhighs", "white_pantyhose")),
+    ("黑丝", ("black_pantyhose", "black_thighhighs")),
+    ("肉丝", ("pantyhose",)),
+    ("吊带袜", ("garter_straps", "thighhighs")),
+    ("渔网袜", ("fishnets",)),
+    ("网袜", ("fishnets",)),
+    ("过膝袜", ("thighhighs",)),
+    ("丝袜", ("pantyhose", "thighhighs")),
+    ("薄荷绿", ("green_dress", "aqua_dress")),
+    ("水手服", ("serafuku",)),
+    ("jk", ("school_uniform", "serafuku")),
+    ("校服", ("school_uniform",)),
+    ("女仆", ("maid",)),
+    ("洛丽塔", ("lolita_fashion",)),
+    ("泳装", ("swimsuit",)),
+    ("比基尼", ("bikini",)),
+    ("婚纱", ("wedding_dress",)),
+    ("旗袍", ("china_dress",)),
+    ("汉服", ("hanfu",)),
+    ("和服", ("kimono",)),
+    ("露背", ("backless_outfit",)),
+    ("紧身衣", ("bodysuit",)),
+    ("吊带", ("camisole", "strapless")),
+    ("短裙", ("miniskirt",)),
+    ("百褶裙", ("pleated_skirt",)),
+    ("热裤", ("short_shorts",)),
+    ("短裤", ("shorts",)),
+    ("连衣裙", ("dress",)),
+    ("礼服", ("dress",)),
+    ("兔女郎", ("bunny_ears", "playboy_bunny")),
+    ("兔耳", ("bunny_ears",)),
+    ("猫耳", ("cat_ears",)),
+    ("睡衣", ("pajamas",)),
+    ("眼镜", ("glasses",)),
+)
+_BOORU_TAG_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_():\-]{1,60}$", re.IGNORECASE)
+_BOORU_NOISE_ENGLISH = frozenset({
+    "anime", "art", "fanart", "illustration", "image", "images", "photo", "photos",
+    "pic", "picture", "pictures", "wallpaper", "hd", "4k", "cos", "cosplay",
+})
 _CJK_FILLER_RE = re.compile(
     r"(?:请|帮我|给我|找一张|找一个|找一下|下载|获取|一张|一个|的|官方|原图|高清|无背景|透明|图片|图标|标志|徽标|商标|标识)",
 )
@@ -483,7 +603,7 @@ def _search_tavily_images(
     body = json.dumps({
         "query": query,
         "search_depth": "basic",
-        "max_results": max(1, min(max_results, 6)),
+        "max_results": max(1, min(max_results, 8)),
         "include_images": True,
         "include_image_descriptions": True,
     }).encode("utf-8")
@@ -521,16 +641,308 @@ def _search_tavily_images(
     return results
 
 
+def _extract_booru_tag_sets(query: str, explicit_tags: str = "") -> list[list[str]]:
+    """Build ordered booru tag combinations (primary + outfit synonym fallback) for anime image boards."""
+    if explicit_tags and explicit_tags.strip():
+        cleaned = [
+            tok.strip().lower()
+            for tok in re.split(r"[\s,]+", explicit_tags.strip())
+            if tok.strip() and not tok.strip().lower().startswith("rating:")
+        ]
+        return [cleaned[:4]] if cleaned else []
+
+    lowered = query.lower()
+    char_tags: list[str] = []
+    matched_series: set[str] = set()
+    for cn_term, tag in _CN_BOORU_CHARACTER_TAGS:
+        if cn_term in lowered:
+            # Skip redundant broad series tag if we already matched a specific character from that series
+            if tag in ("honkai:_star_rail", "genshin_impact", "wuthering_waves") and tag in matched_series:
+                continue
+            if tag not in char_tags:
+                char_tags.append(tag)
+            if "(" in tag and tag.endswith(")"):
+                matched_series.add(tag.split("(", 1)[1][:-1])
+            elif tag in ("honkai:_star_rail", "genshin_impact", "wuthering_waves"):
+                matched_series.add(tag)
+
+    # Drop generic series tag if a specific character tag from the same series was also found
+    if len(char_tags) > 1:
+        char_tags = [
+            t for t in char_tags
+            if not (t in ("honkai:_star_rail", "genshin_impact", "wuthering_waves")
+                    and any(f"({t})" in other for other in char_tags))
+        ]
+
+    outfit_options: list[tuple[str, ...]] = []
+    for cn_term, candidates in _CN_BOORU_OUTFIT_TAGS:
+        if cn_term == "jk":
+            if not re.search(r"(?<![a-z])jk(?![a-z])", lowered):
+                continue
+        elif cn_term not in lowered:
+            continue
+        if candidates not in outfit_options:
+            outfit_options.append(candidates)
+
+    # Also pick up explicit booru-style ASCII tags already present in the query (e.g. "firefly_(honkai:_star_rail) white_thighhighs")
+    ascii_tags: list[str] = []
+    has_booru_syntax = "_" in query
+    if has_booru_syntax or _ANIME_INTENT_RE.search(query):
+        for raw_tok in query.split():
+            tok = raw_tok.strip().lower()
+            if tok.startswith("rating:") or tok in _BOORU_NOISE_ENGLISH:
+                continue
+            if _BOORU_TAG_TOKEN_RE.fullmatch(tok) and ("_" in tok or len(tok) >= 4):
+                if tok not in char_tags and tok not in ascii_tags:
+                    ascii_tags.append(tok)
+
+    base = char_tags[:2] + ([t for t in ascii_tags if t not in char_tags][:2] if not char_tags or has_booru_syntax else [])
+    if not base and not outfit_options:
+        return []
+    # Unless another character is explicitly specified, outfit/fashion character image searches default to Firefly.
+    if not base and outfit_options:
+        base = ["firefly_(honkai:_star_rail)"]
+
+    primary = list(base)
+    for candidates in outfit_options[:2]:
+        if candidates[0] not in primary:
+            primary.append(candidates[0])
+    tag_sets = [primary[:4]]
+
+    # Add a single synonym fallback for outfit tags (e.g. white_thighhighs -> white_pantyhose)
+    if outfit_options and len(outfit_options[0]) > 1:
+        alt = list(base) + [outfit_options[0][1]]
+        for extra in outfit_options[1:2]:
+            if extra[0] not in alt:
+                alt.append(extra[0])
+        alt = alt[:4]
+        if alt != tag_sets[0]:
+            tag_sets.append(alt)
+    return tag_sets
+
+
+def _wallhaven_query_text(query: str, booru_tag_sets: list[list[str]]) -> str:
+    """Build an English/clean query string suitable for Wallhaven free-text search."""
+    if booru_tag_sets:
+        parts: list[str] = []
+        for tag in booru_tag_sets[0]:
+            cleaned = tag.replace("_(", " ").replace(")", "").replace(":", "").replace("_", " ").strip()
+            if cleaned == "white thighhighs":
+                cleaned = "white stockings"
+            elif cleaned == "black pantyhose":
+                cleaned = "black stockings"
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+        if parts:
+            return " ".join(parts)[:120]
+    if not re.search(r"[\u3400-\u9fff]", query):
+        return query.strip()[:120]
+    return ""
+
+
+def _search_safebooru_images(
+    tag_sets: list[list[str]],
+    *,
+    max_results: int = 5,
+    timeout: float = 8.0,
+    opener=None,
+) -> list[dict]:
+    run_open = urllib.request.urlopen if opener is None else opener
+    for tags in tag_sets:
+        if not tags:
+            continue
+        url = SAFEBOORU_API_URL + "?" + urlencode({
+            "page": "dapi",
+            "s": "post",
+            "q": "index",
+            "json": 1,
+            "tags": " ".join(tags),
+            "limit": max(1, min(max_results * 2, 12)),
+        })
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"})
+        with run_open(req, timeout=timeout) as resp:
+            body = resp.read(600_000).decode("utf-8", errors="replace").strip()
+        if not body:
+            continue
+        payload = json.loads(body)
+        if not isinstance(payload, list) or not payload:
+            continue
+        results = []
+        for post in payload:
+            if not isinstance(post, dict):
+                continue
+            rating = str(post.get("rating") or "safe").lower()
+            # Safebooru only hosts non-explicit images; allow general/safe/sensitive/mild-questionable, reject explicit.
+            if rating in ("explicit", "e"):
+                continue
+            image_url = str(post.get("sample_url") or post.get("file_url") or "").strip()
+            if not image_url.startswith(("https://", "http://")):
+                continue
+            post_id = post.get("id")
+            tag_text = " ".join(str(post.get("tags") or "").split())[:150]
+            item = {
+                "title": f"Safebooru ({' '.join(tags)}): {tag_text}"[:160],
+                "image_url": image_url,
+                "page_url": f"https://safebooru.org/index.php?page=post&s=view&id={post_id}" if post_id else "",
+                "width": post.get("width") or 0,
+                "height": post.get("height") or 0,
+                "source": "safebooru",
+            }
+            preview = str(post.get("preview_url") or "").strip()
+            if preview.startswith(("https://", "http://")):
+                item["preview_url"] = preview
+            results.append(item)
+            if len(results) >= max_results:
+                break
+        if results:
+            return results
+    return []
+
+
+def _search_moebooru_images(
+    api_url: str,
+    source_name: str,
+    page_prefix: str,
+    tag_sets: list[list[str]],
+    *,
+    max_results: int = 5,
+    timeout: float = 8.0,
+    opener=None,
+) -> list[dict]:
+    """Query Moebooru-compatible SFW boards (Yande.re / Konachan.net) with strict rating:s."""
+    run_open = urllib.request.urlopen if opener is None else opener
+    for tags in tag_sets:
+        if not tags:
+            continue
+        query_tags = " ".join([*tags, "rating:s"])
+        url = api_url + "?" + urlencode({
+            "tags": query_tags,
+            "limit": max(1, min(max_results * 2, 12)),
+        })
+        req = urllib.request.Request(url, headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"})
+        with run_open(req, timeout=timeout) as resp:
+            body = resp.read(600_000).decode("utf-8", errors="replace").strip()
+        if not body:
+            continue
+        payload = json.loads(body)
+        if not isinstance(payload, list) or not payload:
+            continue
+        results = []
+        for post in payload:
+            if not isinstance(post, dict) or str(post.get("rating") or "").lower() != "s":
+                continue
+            image_url = str(post.get("sample_url") or post.get("file_url") or "").strip()
+            if not image_url.startswith(("https://", "http://")):
+                continue
+            post_id = post.get("id")
+            tag_text = " ".join(str(post.get("tags") or "").split())[:140]
+            item = {
+                "title": f"{source_name} ({' '.join(tags)}): {tag_text}"[:160],
+                "image_url": image_url,
+                "page_url": f"{page_prefix}{post_id}" if post_id else "",
+                "width": post.get("sample_width") or post.get("width") or 0,
+                "height": post.get("sample_height") or post.get("height") or 0,
+                "source": source_name,
+            }
+            preview = str(post.get("preview_url") or "").strip()
+            if preview.startswith(("https://", "http://")):
+                item["preview_url"] = preview
+            results.append(item)
+            if len(results) >= max_results:
+                break
+        if results:
+            return results
+    return []
+
+
+def _search_wallhaven_images(
+    wh_query: str,
+    *,
+    anime_only: bool = False,
+    max_results: int = 5,
+    timeout: float = 8.0,
+    opener=None,
+) -> list[dict]:
+    if not wh_query.strip():
+        return []
+    params = {
+        "q": wh_query.strip(),
+        "purity": "110",  # SFW + Sketchy (excludes NSFW/nudity)
+        "sorting": "relevance",
+    }
+    if anime_only:
+        params["categories"] = "010"
+    url = WALLHAVEN_API_URL + "?" + urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_USER_AGENT, "Accept": "application/json"})
+    run_open = urllib.request.urlopen if opener is None else opener
+    with run_open(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read(600_000).decode("utf-8", errors="replace"))
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return []
+    results = []
+    for entry in entries:
+        if not isinstance(entry, dict) or str(entry.get("purity") or "").lower() not in ("sfw", "sketchy"):
+            continue
+        image_url = str(entry.get("path") or "").strip()
+        if not image_url.startswith(("https://", "http://")):
+            continue
+        res_text = str(entry.get("resolution") or "").strip()
+        cat_text = str(entry.get("category") or "wallpaper").strip()
+        item = {
+            "title": f"Wallhaven {cat_text} ({wh_query}) {res_text}".strip()[:160],
+            "image_url": image_url,
+            "page_url": str(entry.get("url") or "").strip(),
+            "width": entry.get("dimension_x") or 0,
+            "height": entry.get("dimension_y") or 0,
+            "source": "wallhaven",
+        }
+        thumbs = entry.get("thumbs") if isinstance(entry.get("thumbs"), dict) else {}
+        preview = str(thumbs.get("large") or thumbs.get("original") or "").strip()
+        if preview.startswith(("https://", "http://")):
+            item["preview_url"] = preview
+        results.append(item)
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _filter_bing_candidates(items: list[dict], query: str) -> list[dict]:
+    """Deduplicate Bing candidates by page URL and demote/drop known CN fallback noise."""
+    allow_poster = bool(_POSTER_INTENT_RE.search(query))
+    allow_wiki = bool(_WIKI_INTENT_RE.search(query))
+    seen_pages: set[str] = set()
+    primary: list[dict] = []
+    demoted: list[dict] = []
+    for item in items:
+        page_url = str(item.get("page_url") or "").strip()
+        title = str(item.get("title") or "").strip()
+        host = (urlsplit(page_url).hostname or "").lower()
+        if page_url:
+            page_key = page_url.split("#", 1)[0].rstrip("/").lower()
+            if page_key in seen_pages:
+                continue
+            seen_pages.add(page_key)
+        if not allow_poster and (host in _BING_POSTER_NOISE_HOSTS or _BING_POSTER_NOISE_RE.search(title)):
+            continue
+        if not allow_wiki and host in _BING_ENCYCLOPEDIA_HOSTS:
+            demoted.append(item)
+        else:
+            primary.append(item)
+    return primary + demoted
+
+
 def search_web_image_candidates(
     query: str,
     *,
     max_results: int = 6,
+    tags: str = "",
     config: dict | None = None,
     settings_path=None,
     environ=None,
     opener=None,
 ) -> dict:
-    """Search public image and official vector logo sources."""
+    """Search public image, anime illustration (Safebooru/Yande.re/Konachan/Wallhaven), and official logo sources."""
     if not isinstance(query, str) or not query.strip():
         return {"ok": False, "error": "图片搜索关键词不能为空。", "results": []}
     if len(query) > 300:
@@ -559,7 +971,12 @@ def search_web_image_candidates(
     if cancelled is not None and cancelled.is_set():
         return {"ok": False, "error": "搜索请求已取消。", "results": []}
 
-    prefer_wikimedia = bool(_LOGO_QUERY_RE.search(query))
+    prefer_wikimedia = bool(_LOGO_QUERY_RE.search(query)) and not (tags and tags.strip())
+    prefer_real_photo = bool(_REAL_PHOTO_RE.search(query))
+    booru_tag_sets = [] if prefer_wikimedia else _extract_booru_tag_sets(query, explicit_tags=tags)
+    wh_query = "" if prefer_wikimedia else _wallhaven_query_text(query, booru_tag_sets)
+    use_wallhaven = bool(wh_query) and (bool(booru_tag_sets) or bool(_WALLPAPER_INTENT_RE.search(query)) or bool(_ANIME_INTENT_RE.search(query)))
+
     tavily_key = (effective.get("tavily") or {}).get("api_key", "")
     tasks: list[tuple[str, object]] = [
         ("wikimedia", lambda: _search_wikimedia_images(query, max_results=limit, opener=opener)),
@@ -567,6 +984,19 @@ def search_web_image_candidates(
     ]
     if tavily_key:
         tasks.append(("tavily", lambda: _search_tavily_images(query, tavily_key, max_results=limit, opener=opener)))
+    if booru_tag_sets:
+        per_board = max(3, min(limit, 5))
+        tasks.append(("safebooru", lambda: _search_safebooru_images(booru_tag_sets, max_results=per_board, opener=opener)))
+        tasks.append(("yandere", lambda: _search_moebooru_images(
+            YANDERE_API_URL, "yandere", "https://yande.re/post/show/", booru_tag_sets, max_results=per_board, opener=opener
+        )))
+        tasks.append(("konachan", lambda: _search_moebooru_images(
+            KONACHAN_API_URL, "konachan", "https://konachan.net/post/show/", booru_tag_sets, max_results=per_board, opener=opener
+        )))
+    if use_wallhaven:
+        tasks.append(("wallhaven", lambda: _search_wallhaven_images(
+            wh_query, anime_only=bool(booru_tag_sets), max_results=max(3, min(limit, 5)), opener=opener
+        )))
 
     buckets: dict[str, list[dict]] = {}
     errors: list[str] = []
@@ -578,6 +1008,9 @@ def search_web_image_candidates(
             except Exception as error:
                 buckets[name] = []
                 errors.append(f"{name}: {search_error(error)}")
+
+    if buckets.get("bing"):
+        buckets["bing"] = _filter_bing_candidates(buckets["bing"], query)
 
     merged: list[dict] = []
     seen: set[str] = set()
@@ -594,16 +1027,31 @@ def search_web_image_candidates(
             if taken >= count or len(merged) >= limit:
                 break
 
+    has_anime_boards = any(buckets.get(s) for s in ("safebooru", "yandere", "konachan", "wallhaven"))
     if prefer_wikimedia:
         take("wikimedia", max(3, (limit + 1) // 2))
         take("bing", limit)
         take("tavily", limit)
         take("wikimedia", limit)
+    elif has_anime_boards and not prefer_real_photo:
+        # Blend SFW anime illustration boards (Safebooru/Yande.re/Konachan/Wallhaven) with Tavily
+        take("safebooru", 2)
+        take("yandere", 1)
+        take("konachan", 1)
+        take("tavily", 2)
+        take("wallhaven", 1)
+        for src in ("safebooru", "yandere", "konachan", "wallhaven", "tavily", "bing", "wikimedia"):
+            take(src, limit)
+    elif buckets.get("tavily"):
+        # Tavily returns semantically matched images with visual descriptions, whereas
+        # cn.bing.com frequently falls back to generic Baike/guide thumbnails on Chinese queries.
+        take("tavily", max(4, limit - 1))
+        for src in ("safebooru", "yandere", "konachan", "wallhaven", "bing", "wikimedia", "tavily"):
+            take(src, limit)
     else:
         take("bing", max(3, (limit + 1) // 2))
-        take("tavily", 2)
-        take("wikimedia", limit)
-        take("bing", limit)
+        for src in ("safebooru", "yandere", "konachan", "wallhaven", "wikimedia", "bing"):
+            take(src, limit)
 
     if not merged:
         return {
@@ -685,17 +1133,21 @@ def web_media_tools(
     figures_path = Path(figures_dir)
 
     @tool("search_web_images")
-    def search_web_images(query: str, max_results: int = 6) -> str:
-        """联网检索真实公开图片、官方 Logo、SVG 图标或素材链接（支持 Wikimedia Commons / Bing / Tavily）。
+    def search_web_images(query: str, max_results: int = 6, tags: str = "") -> str:
+        """联网检索真实公开图片、二次元同人/壁纸、官方 Logo 或 SVG 图标链接（支持 Safebooru / Yande.re / Konachan / Wallhaven / Tavily / Bing / Wikimedia Commons）。
 
-        当用户要求查找官方图标、品牌 Logo、真实照片、原图或网络配图时，必须先调用此工具获取真实图片链接，
-        不要用 generate_image 仿造官方原图。
-        提示：查询国际品牌/软件官方图标时，优先使用简洁英文词（如 "ChatGPT logo"、"OpenAI icon"、"Python logo"）以命中高清 SVG/PNG。
-        拿到候选 URL 后，调用 fetch_web_image 下载并在对话中直接展示给用户。
+        当用户要求查找官方图标、品牌 Logo、真实照片、穿搭/COS/泳装/动漫同人美图（如白丝、黑丝、过膝袜、吊带袜、泳装、比基尼、女仆装、兔女郎、JK、旗袍等，只要不露点不违规）、原图或网络配图时，必须先调用此工具获取真实图片链接，
+        不要用 generate_image 仿造官方原图，也不要因为有一点清凉或性感就过度保守拒搜。
+        参数：
+        - query: 简洁核心搜索词（国际品牌/官方图标用英文如 "ChatGPT logo"；人物穿搭/同人/写真/COS 图只要对方未限定其他角色，必须默认带上“流萤”，如 "流萤 白丝"、"流萤 小白袜"、"流萤 泳装"）。
+        - max_results: 返回候选数量，默认 6（最多 10）。
+        - tags: 可选，英文 Booru 标签（未限定其他角色时默认以 "firefly_(honkai:_star_rail)" 开头，如 "firefly_(honkai:_star_rail) white_thighhighs"），用于精确检索 Safebooru / Yande.re / Konachan 动漫插画；留空时会自动识别常见角色与服饰中文词（未指定角色且含服饰词时自动默认流萤）。
+        拿到候选 URL 后，调用 fetch_web_image 下载并仔细看清返回画面确实符合要求后再展示给用户。
         """
         payload = search_web_image_candidates(
             query,
             max_results=max_results,
+            tags=tags,
             settings_path=getattr(search_settings, "path", None),
             environ=getattr(search_settings, "environ", None),
             opener=opener,

@@ -28,6 +28,7 @@ state.lastTapHit = null;
 let model, chibi, config, app, resetTimer, idleTimer, resizeObserver, disposed = false, mouthTarget = 0;
 let defaultEyeBlink = null, activeExpression = null, moodSeq = 0, renderPaused = false, mirrored = false;
 let canvasEl = null, stageEl = null, onContextLost = null, onContextRestored = null;
+let dprMediaQuery = null, onDprChange = null;
 let hitMaskCanvas = null, hitMaskCtx = null, cachedHitMask = null, cachedHitMaskBits = null;
 let hitMaskDirty = false, lastHitMaskSampleAt = 0, hitMaskVersion = 0;
 let hitMaskForceRefresh = false, onPostRender = null;
@@ -282,8 +283,62 @@ function mapStageX(x) {
   return Number.isFinite(width) && width > 0 ? width - x : x;
 }
 
+function currentDevicePixelRatio() {
+  const dpr = Number(window.devicePixelRatio);
+  return Number.isFinite(dpr) && dpr > 1 ? dpr : 1;
+}
+
+function unwatchDevicePixelRatio() {
+  if (dprMediaQuery && onDprChange) {
+    if (typeof dprMediaQuery.removeEventListener === "function") {
+      dprMediaQuery.removeEventListener("change", onDprChange);
+    } else if (typeof dprMediaQuery.removeListener === "function") {
+      dprMediaQuery.removeListener(onDprChange);
+    }
+  }
+  dprMediaQuery = onDprChange = null;
+}
+
+function watchDevicePixelRatio() {
+  unwatchDevicePixelRatio();
+  if (disposed || typeof window.matchMedia !== "function") return;
+  const rawDpr = Number(window.devicePixelRatio);
+  if (!Number.isFinite(rawDpr) || rawDpr <= 0) return;
+  const mq = window.matchMedia(`(resolution: ${rawDpr}dppx)`);
+  if (!mq) return;
+  dprMediaQuery = mq;
+  onDprChange = () => {
+    if (disposed) return;
+    watchDevicePixelRatio();
+    fit();
+  };
+  if (typeof mq.addEventListener === "function") {
+    mq.addEventListener("change", onDprChange);
+  } else if (typeof mq.addListener === "function") {
+    mq.addListener(onDprChange);
+  }
+}
+
 function fit() {
   const stage = document.querySelector("#stage");
+  if (!stage) return;
+  const width = stage.clientWidth || 1;
+  const height = stage.clientHeight || 1;
+  const dpr = currentDevicePixelRatio();
+  if (app?.renderer) {
+    const dprChanged = Number(app.renderer.resolution) !== dpr;
+    const targetWidth = Math.round(width * dpr);
+    const targetHeight = Math.round(height * dpr);
+    const sizeChanged = Number.isFinite(app.renderer.width) && Number.isFinite(app.renderer.height)
+      && (app.renderer.width !== targetWidth || app.renderer.height !== targetHeight);
+    if (dprChanged || sizeChanged) {
+      app.renderer.resolution = dpr;
+      if (typeof app.renderer.resize === "function") {
+        app.renderer.resize(width, height);
+        if (renderPaused && !state.contextLost && state.ready) app.render?.();
+      }
+    }
+  }
   chibi?.fit(stage.clientWidth, stage.clientHeight);
   markHitMaskDirty();
   if (!model) return;
@@ -302,6 +357,7 @@ window.fireAgentLive2D = {
     if (typeof clearTimeout === "function") clearTimeout(resetTimer);
     if (typeof clearInterval === "function") clearInterval(idleTimer);
     resizeObserver?.disconnect?.();
+    unwatchDevicePixelRatio();
     if (canvasEl && typeof canvasEl.removeEventListener === "function") {
       if (onContextLost) canvasEl.removeEventListener("webglcontextlost", onContextLost);
       if (onContextRestored) canvasEl.removeEventListener("webglcontextrestored", onContextRestored);
@@ -351,7 +407,7 @@ window.fireAgentLive2D = {
     };
   },
   setOutfit(key) {
-    if (state.form !== "chibi" || !chibi?.setOutfit(key)) return false;
+    if (state.form !== "chibi" || !chibi.setOutfit(key)) return false;
     state.outfit = key;
     markHitMaskDirty();
     return true;
@@ -368,7 +424,7 @@ window.fireAgentLive2D = {
     if (!app?.ticker || disposed) return;
     state.lowLoad = enabled;
     state.gameFps = gameFps;
-    app.ticker.maxFPS = enabled ? gameFps : state.form === "chibi" ? (chibi?.refreshRate ?? 30) : 30;
+    app.ticker.maxFPS = enabled ? gameFps : state.form === "chibi" ? chibi.refreshRate : 30;
   },
   resumeVisible() {
     if (!disposed && state.ready && !renderPaused && !state.contextLost && !document.hidden) {
@@ -415,7 +471,6 @@ window.fireAgentLive2D = {
     if (name !== state.task) state.task = "";
     state.lastMood = name;
     if (state.form === "chibi") {
-      if (!chibi) return false;
       chibi.pose(name);
       state.expressionApplied = true;
       if (name === "idle") this.resetFocus();
@@ -701,6 +756,7 @@ async function start() {
   app = new PIXI.Application({
     view: canvasEl, resizeTo: stageEl,
     backgroundAlpha: 0, antialias: true, autoStart: true, preserveDrawingBuffer: true,
+    resolution: currentDevicePixelRatio(), autoDensity: true,
   });
   installHitMaskPostRender();
   app.ticker.maxFPS = 30;
@@ -729,6 +785,7 @@ async function start() {
   applyMirror();
   resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null;
   resizeObserver?.observe?.(stageEl);
+  watchDevicePixelRatio();
   app.ticker.add(() => {
     const rawDelta = Number(app?.ticker?.deltaMS);
     const dt = Number.isFinite(rawDelta) && rawDelta > 0 ? Math.min(rawDelta, 100) : 16.67;

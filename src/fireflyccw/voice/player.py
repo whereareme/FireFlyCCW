@@ -426,10 +426,13 @@ class VoiceController(QObject):
         self._pending_synth = 0
         self._stream_active = False
         self._stream_source_id = ""
+        self._stream_force = False
         self._cancelled_stream_id = ""
         self._stream_user_text = ""
         self._stream_splitter = SentenceStreamSplitter()
         self._ready_callbacks: dict[int, Callable[[], None]] = {}
+        self._external_sink: Callable[[int, str, WavAudio], None] | None = None
+        self._external_stop: Callable[[int], None] | None = None
         self._last_error = ""
         self._shutdown = False
 
@@ -479,6 +482,32 @@ class VoiceController(QObject):
         gs = cfg.get("gptsovits", {})
         if cfg.get("enabled") and gs.get("auto_start_server") and gs.get("gptsovits_dir"):
             self.launcher.start(cfg)
+
+    def warmup_for_call(self) -> None:
+        """Start local GPT-SoVITS (even if chat auto-play is disabled) and pre-load weights in background."""
+        if self._shutdown:
+            return
+        cfg = self.settings.effective_config()
+        if str(cfg.get("provider") or "local_gptsovits") != "local_gptsovits":
+            return
+
+        def _spawn_prewarm(ok: bool = True, _msg: str = "") -> None:
+            if not ok or self._shutdown:
+                return
+
+            def _prewarm():
+                try:
+                    self.client.apply_weights(cfg, force=False)
+                except Exception as exc:
+                    logger.debug("Voice call prewarm skipped: %s", exc)
+
+            threading.Thread(target=_prewarm, name="firefly-voice-call-warmup", daemon=True).start()
+
+        gs = cfg.get("gptsovits", {})
+        if gs.get("gptsovits_dir"):
+            self.launcher.start(cfg, on_ready=_spawn_prewarm)
+        else:
+            _spawn_prewarm(True)
 
     def import_voice_pack(self, folder_or_manifest: str) -> dict[str, Any]:
         data = self.settings.data
@@ -673,6 +702,25 @@ class VoiceController(QObject):
         self.save_settings({"enabled": next_state})
         return next_state
 
+    def set_external_sink(
+        self,
+        sink: Callable[[int, str, WavAudio], None] | None,
+        on_stop: Callable[[int], None] | None = None,
+    ) -> None:
+        """Route synthesized audio chunks to an external player (e.g. WebAudio call UI for AEC)."""
+        self._external_sink = sink
+        self._external_stop = on_stop
+        if sink is not None:
+            self.player.stop()
+
+    def emit_external_lip_sync(self, level: float) -> None:
+        if self._shutdown:
+            return
+        cfg = self.settings.effective_config()
+        if not cfg.get("lip_sync_enabled", True):
+            return
+        self.lipSyncLevelChanged.emit(max(0.0, min(1.0, float(level))))
+
     def stop(self, *, source_id: str = "") -> None:
         if source_id and source_id != self._active_source_id:
             return
@@ -686,9 +734,15 @@ class VoiceController(QObject):
         self._pending_synth = 0
         self._stream_active = False
         self._stream_source_id = ""
+        self._stream_force = False
         self._active_source_id = ""
         self._last_error = ""
         self.player.stop()
+        if self._external_stop is not None:
+            try:
+                self._external_stop(self._generation)
+            except Exception:
+                logger.exception("External voice stop callback failed")
         self._emit_state()
 
     def _drain_queue(self) -> None:
@@ -712,9 +766,15 @@ class VoiceController(QObject):
         self._pending_synth = 0
         self._stream_active = False
         self._stream_source_id = ""
+        self._stream_force = False
         self._active_source_id = source_id
         self._last_error = ""
         self.player.stop()
+        if self._external_stop is not None:
+            try:
+                self._external_stop(self._generation)
+            except Exception:
+                logger.exception("External voice stop callback failed")
         self._apply_player_settings(config)
         return self._generation, self._cancel_event
 
@@ -745,9 +805,9 @@ class VoiceController(QObject):
         )
         self._emit_state()
 
-    def begin_chat_stream(self, source_id: str, *, user_text: str = "") -> bool:
+    def begin_chat_stream(self, source_id: str, *, user_text: str = "", force: bool = False) -> bool:
         config = self.settings.effective_config()
-        if not config.get("enabled") or not config.get("auto_play_chat"):
+        if not force and (not config.get("enabled") or not config.get("auto_play_chat")):
             return False
         if not VoiceSettings.is_provider_configured(config):
             return False
@@ -755,8 +815,10 @@ class VoiceController(QObject):
         self._cancelled_stream_id = ""
         self._stream_active = True
         self._stream_source_id = source_id
+        self._stream_force = bool(force)
         self._stream_user_text = user_text
-        self._stream_splitter.reset()
+        # Use faster first-clause splitting during voice calls so TTS starts while LLM is still generating.
+        self._stream_splitter = SentenceStreamSplitter(min_chars=4, soft_max_chars=10 if force else 26)
         self._emit_state()
         return True
 
@@ -764,7 +826,7 @@ class VoiceController(QObject):
         if not self._stream_active or self._stream_source_id != source_id:
             return
         config = self.settings.effective_config()
-        if not config.get("enabled") or not config.get("auto_play_chat"):
+        if not self._stream_force and (not config.get("enabled") or not config.get("auto_play_chat")):
             return
         if not config.get("streaming_sentences", True):
             return
@@ -797,11 +859,13 @@ class VoiceController(QObject):
         config = self.settings.effective_config()
         resolved_source = final_source_id or source_id
         if self._stream_active and self._stream_source_id == source_id:
+            forced = self._stream_force
             self._stream_active = False
             self._stream_source_id = ""
+            self._stream_force = False
             if final_source_id and self._active_source_id == source_id:
                 self._active_source_id = final_source_id
-            if not config.get("enabled") or not config.get("auto_play_chat"):
+            if not forced and (not config.get("enabled") or not config.get("auto_play_chat")):
                 self._emit_state()
                 return
             if config.get("streaming_sentences", True):
@@ -1055,7 +1119,13 @@ class VoiceController(QObject):
             return
         self._pending_synth = max(0, self._pending_synth - 1)
         self._last_error = ""
-        self.player.enqueue(generation, audio)
+        if self._external_sink is not None and not is_test:
+            try:
+                self._external_sink(generation, source_id, audio)
+            except Exception:
+                logger.exception("External voice sink failed")
+        else:
+            self.player.enqueue(generation, audio)
         ready_cb = self._ready_callbacks.pop(generation, None)
         if ready_cb is not None:
             try:

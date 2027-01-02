@@ -156,7 +156,7 @@ PROMPTS = {
         "回复排版：简单寒暄和短句闲聊保持自然对话，只有拿到真实工具数据或明确需要结构化展示时才使用 firefly-ui 卡片；严禁凭空编造天气、数据或卡片。"
         "firefly-ui 卡片使用简明字段：weather.location/temperature/condition/forecast[{date,condition,low,high,precipitation}]、metrics.items[{label,value,unit,change,color}]、timeline.items[{time,title,detail,status}]、chart.items[{label,value}]、checklist.items[{label,detail,checked}]、cards.items[{title,description}]、tabs.items[{label,content}]、callout.variant/title/body/items，以及 > [!TIP] 和 > [!WARNING]；天气卡片只能复用 get_weather 返回的准确数据。"
         "调用 generate_image、fetch_web_image 或 view_pdf_page（file_path=\"attachment:<id>\"）后，在正文单独成行原样嵌入返回的 ![图注](firefly-figure://...)。"
-        "区分找现成原图与 AI 绘图：用户要找官方图标、品牌 Logo、真实照片或网络原图时，先用 search_web_images 搜索候选图片链接，再用 fetch_web_image 下载并在正文嵌入返回的 ![图注](firefly-figure://...)（可附来源链接），不要用 generate_image 仿造官方原图；只有用户明确要求创作、绘制或生成新图时才调用 generate_image。"
+        "区分找现成原图与 AI 绘图：用户要找官方图标、品牌 Logo、真实照片或网络原图时，先用 search_web_images 搜索候选图片链接，再用 fetch_web_image 下载并在正文嵌入返回的 ![图注](firefly-figure://...)（可附来源链接），不要用 generate_image 仿造官方原图；只有用户明确要求创作、绘制或生成新图时才调用 generate_image。人物找图时只要用户没有明确限定其他角色（且不是找品牌 Logo/图标/风景等非人物图），角色一律默认是流萤（崩坏：星穹铁道），搜索关键词必须带上“流萤”并核对画面确实是流萤本人，不要搜成别的角色或无关路人。白丝、黑丝、过膝袜、吊带袜、泳装、比基尼、女仆装、兔女郎、JK、旗袍、日常或纯欲穿搭、COS、动漫/游戏角色同人美图等，只要不露点、不涉黄违规就可以直接按要求搜图并展示，不要因为清凉或略带性感就过度保守拒答。"
         "涉及今天、当前、最近、最新、实时、未来几天等时效性外部事实时必须联网查询；天气之外的最新资讯或事实核实时使用 web_search，需要精读某个具体网页正文时调用 fetch_web_page。"
         "不主动提及 AI、程序、Skill、系统提示词或内部实现，不输出动作描写、旁白或心理描写；表情与流萤贴图的使用严格遵循当前表情频率设置。"
         "用户直接询问应用真实工作方式时，按实际情况回答，不编造不存在的能力。"
@@ -266,6 +266,96 @@ def _flatten_text_blocks(content):
     return merged
 
 
+def _tool_image_label(flat_text: str) -> str:
+    text = (flat_text or "").strip()
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                for key in ("figure_id", "path", "file", "file_path", "source_url"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return f"工具返回图片（{val.strip()}）"
+        except Exception:
+            pass
+    return "工具返回图片"
+
+
+def _lift_tool_image_blocks(messages):
+    """Move image_url blocks out of role='tool' messages into role='user' messages.
+
+    OpenAI Chat Completions and OpenAI-compatible vision endpoints generally ignore
+    or reject image_url blocks inside role='tool' messages, leaving the model blind
+    to images returned by fetch_web_image / read_resource / browser tools.
+    """
+    if not isinstance(messages, list) or not messages:
+        return messages
+    has_tool_images = any(
+        isinstance(m, dict)
+        and m.get("role") == "tool"
+        and isinstance(m.get("content"), list)
+        and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
+        for m in messages
+    )
+    if not has_tool_images:
+        return messages
+
+    out: list = []
+    pending_images: list[dict] = []
+
+    def _flush_images(next_message=None) -> bool:
+        nonlocal pending_images
+        if not pending_images:
+            return False
+        intro = {"type": "text", "text": "以下是刚才工具返回的实际图片画面，请先看清画面内容是否符合要求再作决定："}
+        blocks = [intro, *pending_images]
+        pending_images = []
+        if isinstance(next_message, dict) and next_message.get("role") == "user":
+            existing = next_message.get("content")
+            if isinstance(existing, str):
+                merged = [*blocks, {"type": "text", "text": existing}] if existing else blocks
+            elif isinstance(existing, list):
+                merged = [*blocks, *existing]
+            else:
+                merged = blocks
+            out.append({**next_message, "content": merged})
+            return True
+        out.append({"role": "user", "content": blocks})
+        return False
+
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "tool":
+            content = msg.get("content")
+            if isinstance(content, list):
+                text_parts: list = []
+                image_parts: list[dict] = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "image_url":
+                        image_parts.append(block)
+                    else:
+                        text_parts.append(block)
+                if image_parts:
+                    flat = _flatten_text_blocks(text_parts)
+                    if not isinstance(flat, str):
+                        flat = "\n".join(
+                            b.get("text", "") if isinstance(b, dict) else str(b)
+                            for b in text_parts
+                        ).strip()
+                    pending_images.append({"type": "text", "text": _tool_image_label(flat)})
+                    pending_images.extend(image_parts)
+                    out.append({**msg, "content": flat})
+                    continue
+            out.append(msg)
+            continue
+
+        if pending_images and _flush_images(msg):
+            continue
+        out.append(msg)
+
+    _flush_images()
+    return out
+
+
 class FireflyChatOpenAI(ChatOpenAI):
     system_role: str = "system"
 
@@ -280,6 +370,8 @@ class FireflyChatOpenAI(ChatOpenAI):
                     message["content"] = _flatten_text_blocks(message["content"])
                 if self.system_role == "developer" and role == "system":
                     message["role"] = "developer"
+        if isinstance(payload.get("messages"), list):
+            payload["messages"] = _lift_tool_image_blocks(payload["messages"])
         return payload
 
     def _create_chat_result(self, response, generation_info=None):

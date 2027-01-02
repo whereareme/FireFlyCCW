@@ -352,6 +352,190 @@ class WebMediaTests(unittest.TestCase):
         self.assertEqual(s3["label"], "展示本地图片")
         self.assertEqual(s3["detail"], "assets/logo.svg")
 
+    def test_search_web_images_prefers_tavily_and_filters_bing_noise(self):
+        bing_items = [
+            {"murl": "https://img.example.com/baike1.jpg", "t": "流萤_百度百科", "purl": "https://baike.baidu.com/item/流萤/63849747"},
+            {"murl": "https://img.example.com/baike2.jpg", "t": "流萤_百度百科", "purl": "https://baike.baidu.com/item/流萤/63849747"},
+            {"murl": "https://img.example.com/poster.jpg", "t": "2025春节档电影海报合集", "purl": "https://www.canva.cn/posters/templates/movie/"},
+            {"murl": "https://img.example.com/fanart.jpg", "t": "流萤白丝同人", "purl": "https://example.com/art/1"},
+        ]
+        bing_html = "".join(f'<a class="iusc" m="{html.escape(json.dumps(item))}"></a>' for item in bing_items).encode("utf-8")
+        tavily_payload = json.dumps({
+            "images": [
+                {"url": "https://cdn.example.com/t1.jpg", "description": "Firefly wearing white stockings"},
+                {"url": "https://cdn.example.com/t2.jpg", "description": "Firefly cosplay white tights"},
+                {"url": "https://cdn.example.com/t3.jpg", "description": "Firefly anime illustration"},
+                {"url": "https://cdn.example.com/t4.jpg", "description": "Firefly fanart"},
+            ]
+        }).encode("utf-8")
+
+        def opener(req, timeout=0):
+            if "api.tavily.com" in req.full_url:
+                return _FakeResponse(tavily_payload, url=req.full_url, content_type="application/json")
+            if "commons.wikimedia.org" in req.full_url:
+                return _FakeResponse(b'{"query":{"pages":{}}}', url=req.full_url, content_type="application/json")
+            return _FakeResponse(bing_html, url=req.full_url, content_type="text/html")
+
+        res = search_web_image_candidates(
+            "流萤 白丝",
+            max_results=6,
+            config={"enabled": True, "strategy": "auto", "tavily": {"api_key": "tvly-test"}},
+            opener=opener,
+        )
+        self.assertTrue(res["ok"], res)
+        urls = [item["image_url"] for item in res["results"]]
+        # Tavily descriptive hits come first
+        self.assertEqual(urls[:4], [
+            "https://cdn.example.com/t1.jpg",
+            "https://cdn.example.com/t2.jpg",
+            "https://cdn.example.com/t3.jpg",
+            "https://cdn.example.com/t4.jpg",
+        ])
+        # Off-topic movie poster fallback is dropped; non-wiki Bing result beats Baidu Baike; duplicate Baike URL is collapsed
+        self.assertNotIn("https://img.example.com/poster.jpg", urls)
+        self.assertEqual(urls[4], "https://img.example.com/fanart.jpg")
+        self.assertEqual(urls[5], "https://img.example.com/baike1.jpg")
+        self.assertNotIn("https://img.example.com/baike2.jpg", urls)
+
+    def test_openai_payload_lifts_tool_message_images_to_user_message(self):
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from fireflyccw.runtime import FireflyChatOpenAI
+
+        model = FireflyChatOpenAI(model="vision-test", api_key="test-key", use_responses_api=False)
+        messages = [
+            HumanMessage(content="找一张流萤白丝照"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "call_1", "name": "fetch_web_image", "args": {"url": "https://a.test/1.jpg"}},
+                    {"id": "call_2", "name": "fetch_web_image", "args": {"url": "https://a.test/2.jpg"}},
+                ],
+            ),
+            ToolMessage(
+                tool_call_id="call_1",
+                name="fetch_web_image",
+                content=[
+                    {"type": "text", "text": json.dumps({"ok": True, "figure_id": "fig1.png"})},
+                    {"type": "image", "mime_type": "image/jpeg", "base64": "AAAA"},
+                ],
+            ),
+            ToolMessage(
+                tool_call_id="call_2",
+                name="fetch_web_image",
+                content=[
+                    {"type": "text", "text": json.dumps({"ok": True, "figure_id": "fig2.png"})},
+                    {"type": "image", "mime_type": "image/jpeg", "base64": "BBBB"},
+                ],
+            ),
+        ]
+        payload = model._get_request_payload(messages)
+        sent = payload["messages"]
+        self.assertEqual([m["role"] for m in sent], ["user", "assistant", "tool", "tool", "user"])
+        # Tool messages are clean strings without image_url blocks
+        self.assertIsInstance(sent[2]["content"], str)
+        self.assertIn("fig1.png", sent[2]["content"])
+        self.assertIsInstance(sent[3]["content"], str)
+        self.assertIn("fig2.png", sent[3]["content"])
+        # Synthetic user message immediately after the tool block carries both labeled images
+        user_blocks = sent[4]["content"]
+        self.assertIsInstance(user_blocks, list)
+        image_urls = [b["image_url"]["url"] for b in user_blocks if b.get("type") == "image_url"]
+        self.assertEqual(image_urls, ["data:image/jpeg;base64,AAAA", "data:image/jpeg;base64,BBBB"])
+        texts = " ".join(b.get("text", "") for b in user_blocks if b.get("type") == "text")
+        self.assertIn("fig1.png", texts)
+        self.assertIn("fig2.png", texts)
+
+    def test_anime_boards_tag_mapping_sfw_filtering_and_blending(self):
+        from fireflyccw.web_media import _extract_booru_tag_sets
+
+        tag_sets = _extract_booru_tag_sets("崩坏星穹铁道 流萤 白丝")
+        self.assertEqual(tag_sets[0], ["firefly_(honkai:_star_rail)", "white_thighhighs"])
+        self.assertEqual(tag_sets[1], ["firefly_(honkai:_star_rail)", "white_pantyhose"])
+
+        # Bare outfit query without an explicit character defaults to Firefly
+        self.assertEqual(_extract_booru_tag_sets("小白袜")[0], ["firefly_(honkai:_star_rail)", "white_socks"])
+        self.assertEqual(_extract_booru_tag_sets("泳装")[0], ["firefly_(honkai:_star_rail)", "swimsuit"])
+        # Explicitly naming another character overrides the Firefly default
+        self.assertEqual(_extract_booru_tag_sets("芙宁娜 白丝")[0], ["furina_(genshin_impact)", "white_thighhighs"])
+
+        explicit = _extract_booru_tag_sets("随便", explicit_tags="elysia_(honkai_impact) wedding_dress rating:e")
+        self.assertEqual(explicit, [["elysia_(honkai_impact)", "wedding_dress"]])
+
+        safebooru_json = json.dumps([
+            {"id": 101, "rating": "general", "sample_url": "https://safebooru.org/samples/1/a.jpg", "tags": "firefly white_thighhighs"},
+            {"id": 102, "rating": "explicit", "sample_url": "https://safebooru.org/samples/1/bad.jpg", "tags": "bad"},
+        ]).encode("utf-8")
+        yandere_json = json.dumps([
+            {"id": 201, "rating": "s", "sample_url": "https://files.yande.re/sample/a/ok.jpg", "tags": "firefly white_thighhighs"},
+            {"id": 202, "rating": "q", "sample_url": "https://files.yande.re/sample/a/skip.jpg", "tags": "skip"},
+        ]).encode("utf-8")
+        konachan_json = json.dumps([
+            {"id": 301, "rating": "s", "sample_url": "https://konachan.net/sample/a/kc.jpg", "tags": "firefly"},
+        ]).encode("utf-8")
+        wallhaven_json = json.dumps({
+            "data": [
+                {"purity": "sfw", "path": "https://w.wallhaven.cc/full/aa/wallhaven-aa.jpg", "url": "https://whvn.cc/aa", "category": "anime", "resolution": "1920x1080"},
+                {"purity": "sketchy", "path": "https://w.wallhaven.cc/full/bb/wallhaven-bb.jpg", "url": "https://whvn.cc/bb", "category": "anime", "resolution": "1920x1080"},
+                {"purity": "nsfw", "path": "https://w.wallhaven.cc/full/cc/wallhaven-cc.jpg", "url": "https://whvn.cc/cc", "category": "anime"},
+            ]
+        }).encode("utf-8")
+        tavily_json = json.dumps({
+            "images": [
+                {"url": "https://cdn.example.com/cos1.jpg", "description": "Firefly white stockings cosplay"},
+            ]
+        }).encode("utf-8")
+
+        seen_urls = []
+
+        def opener(req, timeout=0):
+            seen_urls.append(req.full_url)
+            if "safebooru.org" in req.full_url:
+                return _FakeResponse(safebooru_json, url=req.full_url, content_type="application/json")
+            if "yande.re" in req.full_url:
+                return _FakeResponse(yandere_json, url=req.full_url, content_type="application/json")
+            if "konachan.net" in req.full_url:
+                return _FakeResponse(konachan_json, url=req.full_url, content_type="application/json")
+            if "wallhaven.cc" in req.full_url:
+                return _FakeResponse(wallhaven_json, url=req.full_url, content_type="application/json")
+            if "api.tavily.com" in req.full_url:
+                return _FakeResponse(tavily_json, url=req.full_url, content_type="application/json")
+            if "commons.wikimedia.org" in req.full_url:
+                return _FakeResponse(b'{"query":{"pages":{}}}', url=req.full_url, content_type="application/json")
+            return _FakeResponse(b"<html></html>", url=req.full_url, content_type="text/html")
+
+        res = search_web_image_candidates(
+            "流萤 白丝",
+            max_results=6,
+            config={"enabled": True, "strategy": "auto", "tavily": {"api_key": "tvly-test"}},
+            opener=opener,
+        )
+        self.assertTrue(res["ok"], res)
+        urls = [item["image_url"] for item in res["results"]]
+        self.assertIn("https://safebooru.org/samples/1/a.jpg", urls)
+        self.assertIn("https://files.yande.re/sample/a/ok.jpg", urls)
+        self.assertIn("https://konachan.net/sample/a/kc.jpg", urls)
+        self.assertIn("https://w.wallhaven.cc/full/aa/wallhaven-aa.jpg", urls)
+        self.assertIn("https://cdn.example.com/cos1.jpg", urls)
+        # Explicit / NSFW items are strictly filtered out
+        for blocked in (
+            "https://safebooru.org/samples/1/bad.jpg",
+            "https://files.yande.re/sample/a/skip.jpg",
+            "https://w.wallhaven.cc/full/cc/wallhaven-cc.jpg",
+        ):
+            self.assertNotIn(blocked, urls)
+        # Yande.re/Konachan enforce rating:s; Wallhaven uses purity=110 (SFW + Sketchy, no NSFW)
+        self.assertTrue(any("yande.re" in u and "rating%3As" in u for u in seen_urls))
+        self.assertTrue(any("wallhaven.cc" in u and "purity=110" in u for u in seen_urls))
+
+        # Cosplay query puts Tavily real photo first
+        cos_res = search_web_image_candidates(
+            "流萤 白丝 cos",
+            max_results=6,
+            config={"enabled": True, "strategy": "auto", "tavily": {"api_key": "tvly-test"}},
+            opener=opener,
+        )
+        self.assertEqual(cos_res["results"][0]["source"], "tavily")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1031,12 +1031,25 @@ class BrowserController(QObject):
         tid = result["tab_id"]
         opts = dict(timeout=8, cancel_event=cancel_event)
 
+        want_audio = identify_music or video_audio.available()
+        listening = False
+        listen_attempts = 0
+        audio_chunks = 0
+        music_ranges = []
+
         def read(resume):
-            nonlocal last_drain
+            nonlocal last_drain, listening, listen_attempts
             if listening and time.monotonic() - last_drain >= 18:
                 collect("drain")
                 last_drain = time.monotonic()
-            return self._run_js(tid, playback_script(video_id, resume), **opts)[1]
+            state = self._run_js(tid, playback_script(video_id, resume), **opts)[1]
+            if (want_audio and not listening and listen_attempts < 6
+                    and state.get("playing") and not state.get("seeking")):
+                listen_attempts += 1
+                if audio("listen") is True:
+                    listening = True
+                    last_drain = time.monotonic()
+            return state
 
         def audio(action):
             try:
@@ -1060,9 +1073,11 @@ class BrowserController(QObject):
             self._check_cancelled(cancel_event)
 
         def collect(mode):
+            nonlocal audio_chunks
             chunk = audio(mode)
-            if chunk:
-                speech.extend(video_audio.transcribe([chunk], check))
+            if isinstance(chunk, dict) and chunk.get("pcm"):
+                audio_chunks += 1
+                speech.extend(video_audio.transcribe([chunk], check, music_ranges=music_ranges))
                 if identify_music and len(samples) < 3:
                     samples.append(chunk)
 
@@ -1074,7 +1089,9 @@ class BrowserController(QObject):
                 raise BrowserActionError("没有读到视频长度，暂时不能完整观看。")
         elif identify_music:
             duration = max(duration, 12)
-        listening = (identify_music or (frames and video_audio.available())) and audio("listen")
+        if want_audio and not watch_all:
+            listen_attempts += 1
+            listening = audio("listen") is True
         last_drain = time.monotonic()
         try:
             playback = observe(duration, read, lambda ms: self._settle(tid, ms, **opts), capture if frames else None,
@@ -1085,8 +1102,22 @@ class BrowserController(QObject):
         updated = self._snapshot(tid, **opts)
         if (updated["snapshot"].get("feed") or {}).get("video_id") != video_id:
             raise BrowserActionError("观看期间已换片，请刷新当前视频。")
-        if speech and playback["watched"] > 0:
-            playback["speech"] = speech
+        if playback["watched"] > 0:
+            if speech:
+                playback["speech"] = speech
+                playback["audio_status"] = "speech"
+            elif audio_chunks > 0:
+                if music_ranges:
+                    playback["music_ranges"] = music_ranges
+                    playback["audio_status"] = "music_only"
+                else:
+                    playback["audio_status"] = "no_speech"
+            elif want_audio:
+                playback["audio_status"] = "capture_failed"
+            else:
+                playback["audio_status"] = "asr_unavailable"
+            if music_ranges and "music_ranges" not in playback:
+                playback["music_ranges"] = music_ranges
         if identify_music:
             playback["music"] = video_audio.identify_music(samples, check)
         key = (tid, video_id)
@@ -1973,6 +2004,18 @@ class BrowserController(QObject):
                 return ""
             raise BrowserActionError("请先打开视频标签页。")
 
+        if action in ("watch", "open_result"):
+            # Select and use the tab under the same lock as background listeners.
+            with self._operation("操作视频标签页", cancel_event):
+                tid = self._call_main(select, timeout=5, cancel_event=cancel_event)
+                if action == "open_result":
+                    return self._open_search_result(tid, ref, cancel_event, frames=frames)
+                current = self._player_snapshot(tid, cancel_event)
+                if video_id and (current["snapshot"].get("feed") or {}).get("video_id") != video_id:
+                    raise BrowserActionError("当前视频已变化，请核对视频编号。")
+                return self._watch_video(current, cancel_event, seconds=max(1, seconds), frames=frames,
+                                         watch_all=watch_all, identify_music=identify_music)
+
         tid = self._call_main(select, timeout=5, cancel_event=cancel_event)
         if not tid and action == "share":
             result = self.ai_open(f"https://www.douyin.com/video/{video_id}", new_tab=True, media=True,
@@ -1999,14 +2042,6 @@ class BrowserController(QObject):
         if action in {"scroll_down", "scroll_up"}:
             return self.ai_scroll(action.removeprefix("scroll_"), **args)
         with self._operation("操作视频标签页", cancel_event):
-            if action == "open_result":
-                return self._open_search_result(tid, ref, cancel_event, frames=frames)
-            if action == "watch":
-                current = self._player_snapshot(tid, cancel_event)
-                if video_id and (current["snapshot"].get("feed") or {}).get("video_id") != video_id:
-                    raise BrowserActionError("当前视频已变化，请核对视频编号。")
-                return self._watch_video(current, cancel_event, seconds=max(1, seconds), frames=frames,
-                                         watch_all=watch_all, identify_music=identify_music)
             if (action == "like" or (action in ("comment", "share") and submit)) and (
                     self._last_viewed == (tid, video_id, False)):
                 current = self._snapshot(tid, timeout=10, cancel_event=cancel_event)

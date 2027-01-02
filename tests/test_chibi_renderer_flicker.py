@@ -59,13 +59,13 @@ const PIXI = {
   Container: class {
     x = 0; y = 0;
     position = {set: (x, y) => { this.x = x; this.y = y; }};
-    scale = {x: 1, y: 1, set(s) { this.x = this.y = s; }};
+    scale = {x: 1, y: 1, set(x, y = x) { this.x = x; this.y = y; }};
     addChild(child) { return sprite = child; }
     destroy(options) { this.destroyed = options.children; }
   },
   Sprite: class {
     constructor(texture) { this.current = texture; }
-    scale = {set(s) { this.x = this.y = s; }};
+    scale = {set(x, y = x) { this.x = x; this.y = y; }};
     get texture() { return this.current; }
     set texture(next) {
       assert.notEqual(next, this.current);
@@ -111,11 +111,10 @@ const window = {
   PIXI, Live2DCubismCore: {},
   loadChibiReferences: async () => ({default: {}}),
   createChibiArt: ctx => (outfit, p) => {
-    const canvas = ctx.canvas, d = canvas.width / 560;
+    const canvas = ctx.canvas, sx = canvas.width / 560, sy = canvas.height / 468;
     checkBack(canvas);
     assert.equal(canvas.phase, "cleared");
-    assert.equal(canvas.height, 468 * d);
-    assert.deepEqual(ctx.transform, [d, 0, 0, d, 280 * d, 256 * d]);
+    assert.deepEqual(ctx.transform, [sx, 0, 0, sy, canvas.width / 2, 256 * sy]);
     canvas.phase = "rendered";
   },
 };
@@ -221,7 +220,7 @@ for (const action of ["lift", "walkLeft", "walkFront", "runRight"]) {
     assert.deepEqual(draws.pop(), [sprite.texture.canvas, 0, 14, 80, 42]);
   }
 }
-assert.equal(swaps, 241);
+assert.equal(swaps, 242);
 assert.equal(textures.length, 2);
 assert.equal(rig.drawHitMask(null, 80, 56, 280, 312), false);
 for (let i = 0; i < 4; i++) {
@@ -236,10 +235,10 @@ assert.ok(textures.every(t => t.destroyed));
 assert.equal(rig.drawHitMask(target, 80, 56, 280, 312), false);
 rig.fit(560, 468);
 assert.equal(rig.update(16, null), "idle");
-assert.equal(swaps, 241);
+assert.equal(swaps, 242);
 """)
 
-    def test_fit_resizes_lazily_with_density_hysteresis(self):
+    def test_fit_sizes_canvas_to_exact_physical_pixels_with_lazy_back_buffer_resize(self):
         run_node(r"""
 delete PIXI.MIPMAP_MODES;
 delete PIXI.SCALE_MODES;
@@ -248,26 +247,48 @@ for (const {options} of textures) {
   assert.equal(options.mipmap, 0);
   assert.equal(options.scaleMode, 1);
 }
-function fitAt(pixelScale, density, expectedResizes, expectedSwaps) {
-  window.devicePixelRatio = 2 * pixelScale;
-  rig.fit(280, 234);
-  assert.equal(sprite.texture.canvas.width, density * 560);
-  assert.equal(sprite.scale.x, 1 / density);
-  assert.equal(resizes.length, expectedResizes);
-  assert.equal(swaps, expectedSwaps);
-}
 rig.fit(0, 234);
 rig.fit(280, 0);
-fitAt(.79, 2, 1, 2);
+assert.equal(resizes.length, 0);
+assert.equal(swaps, 1);
+
+// Small taskbar-sized chibi at 1.5x DPR renders 1:1 to physical pixels (no >2x downscale aliasing).
+window.devicePixelRatio = 1.5;
+rig.fit(120, 84);
+assert.equal(sprite.texture.canvas.width, 151);
+assert.equal(sprite.texture.canvas.height, 126);
+assert.equal(sprite.scale.x, 560 / 151);
+assert.equal(sprite.scale.y, 468 / 126);
+assert.ok(Math.abs(rig.root.scale.x * sprite.scale.x * 1.5 - 1) < 1e-12);
+assert.ok(Math.abs(rig.root.scale.y * sprite.scale.y * 1.5 - 1) < 1e-12);
+assert.ok(Number.isInteger(Math.round(rig.root.x * 1.5 * 1e6) / 1e6));
+assert.ok(Number.isInteger(Math.round(rig.root.y * 1.5 * 1e6) / 1e6));
+assert.equal(resizes.length, 1);
 assert.equal(resizes[0], sprite.texture.canvas);
-assert.equal(textures[1].canvas.width, 560);
+assert.equal(textures[1].canvas.width, 560, "inactive back buffer resizes lazily on next update");
+assert.equal(swaps, 2);
+
+// Next animation tick resizes the second slot lazily without mutating the displayed front buffer.
 rig.update(16, null);
+assert.equal(resizes.length, 2);
 assert.equal(resizes[1], sprite.texture.canvas);
-for (const s of [.77, .79, .78, .76, .74]) fitAt(s, 2, 2, 3);
-fitAt(.739, 1, 3, 4);
-rig.update(16, null);
-for (const s of [.79, .77, .78, .80]) fitAt(s, 1, 4, 5);
-fitAt(.801, 2, 5, 6);
+assert.equal(swaps, 3);
+
+// Repeated fit at the same physical pixel size skips redundant redraw/resize.
+rig.fit(120, 84);
+assert.equal(resizes.length, 2);
+assert.equal(swaps, 3);
+
+// Huge display scale caps canvas at 2x master resolution (1120x936) while filling stage.
+window.devicePixelRatio = 2;
+rig.fit(900, 630);
+assert.equal(sprite.texture.canvas.width, 1120);
+assert.equal(sprite.texture.canvas.height, 936);
+assert.equal(sprite.scale.x, 0.5);
+assert.equal(sprite.scale.y, 0.5);
+assert.equal(rig.root.scale.x, 630 / 468);
+assert.equal(resizes.length, 3);
+assert.equal(swaps, 4);
 """)
 
     def test_draw_to_canvas_uses_completed_front_frame_and_mirroring(self):
@@ -303,6 +324,89 @@ assert.equal(rig.drawToCanvas(target, 320, 224, 280, 312), false);
     def test_renderer_preserves_drawing_buffer(self):
         run_node(RENDERER + r"""
 assert.equal(applicationOptions.preserveDrawingBuffer, true);
+assert.equal(applicationOptions.autoDensity, true);
+assert.equal(applicationOptions.resolution, 1);
+""")
+
+    def test_renderer_tracks_high_dpi_and_monitor_scale_changes(self):
+        run_node(r"""
+window.devicePixelRatio = 1.5;
+stage.clientWidth = 430;
+stage.clientHeight = 301;
+const mediaQueries = [];
+window.matchMedia = query => {
+  const listeners = new Set();
+  const mq = {
+    media: query,
+    addEventListener(type, fn) { if (type === "change") listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === "change") listeners.delete(fn); },
+    fire() { for (const fn of [...listeners]) fn(); },
+    get listenerCount() { return listeners.size; },
+  };
+  mediaQueries.push(mq);
+  return mq;
+};
+let observerCb = null;
+context.ResizeObserver = class {
+  constructor(fn) { observerCb = fn; }
+  observe() {}
+  disconnect() {}
+};
+const rendererResizes = [];
+""" + RENDERER.replace(
+            "PIXI.Application = function(options) { applicationOptions = options; return app; };",
+            r"""app.renderer.resize = function(w, h) {
+  this.width = Math.round(w * this.resolution);
+  this.height = Math.round(h * this.resolution);
+  rendererResizes.push([w, h, this.resolution, this.width, this.height]);
+};
+PIXI.Application = function(options) {
+  applicationOptions = options;
+  app.renderer.resolution = options.resolution;
+  app.renderer.width = Math.round(stage.clientWidth * options.resolution);
+  app.renderer.height = Math.round(stage.clientHeight * options.resolution);
+  return app;
+};""",
+        ) + r"""
+assert.equal(applicationOptions.resolution, 1.5);
+assert.equal(applicationOptions.autoDensity, true);
+assert.equal(rendererResizes.length, 0, "initial fit skips redundant resize when resolution and size already match");
+assert.equal(sprite.texture.canvas.width, 540, "chibi matches exact physical pixel width at 430x301 @ 1.5x");
+assert.equal(sprite.texture.canvas.height, 452, "chibi matches exact physical pixel height at 430x301 @ 1.5x");
+assert.equal(mediaQueries.length, 1);
+assert.equal(mediaQueries[0].media, "(resolution: 1.5dppx)");
+assert.equal(mediaQueries[0].listenerCount, 1);
+
+// Dragged to a 100% DPI monitor with identical CSS dimensions: matchMedia fires fit().
+window.devicePixelRatio = 1;
+mediaQueries[0].fire();
+assert.equal(mediaQueries[0].listenerCount, 0);
+assert.equal(mediaQueries.length, 2);
+assert.equal(mediaQueries[1].media, "(resolution: 1dppx)");
+assert.equal(mediaQueries[1].listenerCount, 1);
+assert.equal(app.renderer.resolution, 1);
+assert.deepEqual(rendererResizes, [[430, 301, 1, 430, 301]]);
+assert.equal(sprite.texture.canvas.width, 360, "chibi matches exact 1x physical pixel width at 430x301 @ 1x");
+assert.equal(sprite.texture.canvas.height, 301);
+
+// Resized via ResizeObserver on a 200% DPI monitor while paused: updates resolution, size, and repaints once.
+api.setPaused(true);
+const rendersBefore = renders;
+window.devicePixelRatio = 2;
+stage.clientWidth = 500;
+stage.clientHeight = 350;
+observerCb();
+assert.equal(app.renderer.resolution, 2);
+assert.deepEqual(rendererResizes.at(-1), [500, 350, 2, 1000, 700]);
+assert.equal(renders, rendersBefore + 1);
+assert.equal(sprite.texture.canvas.width, 838);
+assert.equal(sprite.texture.canvas.height, 700);
+
+// Disposal unregisters the active matchMedia listener.
+api.dispose();
+assert.equal(mediaQueries[1].listenerCount, 0);
+mediaQueries[1].fire();
+assert.equal(rendererResizes.length, 2);
 """)
 
     def test_chibi_frame_stream_is_immediate_single_flight_and_stoppable(self):

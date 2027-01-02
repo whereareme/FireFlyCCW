@@ -5,21 +5,21 @@ window.createChibi = async function () {
   const suits=Object.keys(await window.loadChibiReferences());
   const root=new PIXI.Container();
   root.visible=false;
-  const width=560,height=468,neck=256;
-  function createSlot(density){
+  const width=560,height=468,neck=256,maxDensity=2;
+  function createSlot(w,h){
     const canvas=document.createElement("canvas");
-    canvas.width=density*width;
-    canvas.height=density*height;
+    canvas.width=w;
+    canvas.height=h;
     const ctx=canvas.getContext("2d");
     const render=window.createChibiArt(ctx);
     const texture=PIXI.Texture.from(canvas,{
       mipmap:PIXI.MIPMAP_MODES?.OFF ?? 0,
       scaleMode:PIXI.SCALE_MODES?.LINEAR ?? 1,
     });
-    return {canvas,ctx,render,texture,density};
+    return {canvas,ctx,render,texture};
   }
-  const buffers=[createSlot(1),createSlot(1)];
-  let activeIndex=0,targetDensity=1,fitted=false;
+  const buffers=[createSlot(width,height),createSlot(width,height)];
+  let activeIndex=0,targetWidth=width,targetHeight=height;
   const sprite=root.addChild(new PIXI.Sprite(buffers[0].texture));
   const sequence=window.createChibiPerformance();
   let outfit="default", quiet=false,voice=false,firefly=0,refreshRate=30;
@@ -38,19 +38,19 @@ window.createChibi = async function () {
     const nextIndex=1-activeIndex;
     const slot=buffers[nextIndex];
     const {canvas,ctx,texture}=slot;
-    if(slot.density!==targetDensity||canvas.width!==targetDensity*width){
-      canvas.width=targetDensity*width;
-      canvas.height=targetDensity*height;
-      slot.density=targetDensity;
+    if(canvas.width!==targetWidth||canvas.height!==targetHeight){
+      canvas.width=targetWidth;
+      canvas.height=targetHeight;
       texture.baseTexture?.setSize?.(canvas.width,canvas.height);
     }
     ctx.setTransform(1,0,0,1,0,0);
     ctx.clearRect(0,0,canvas.width,canvas.height);
-    ctx.setTransform(slot.density,0,0,slot.density,canvas.width/2,neck*slot.density);
+    const sx=canvas.width/width,sy=canvas.height/height;
+    ctx.setTransform(sx,0,0,sy,canvas.width/2,neck*sy);
     slot.render(outfit,p);
     texture.update();
     sprite.texture=texture;
-    sprite.scale.set(1/slot.density);
+    sprite.scale.set(width/canvas.width,height/canvas.height);
     activeIndex=nextIndex;
     return action;
   }
@@ -66,14 +66,23 @@ window.createChibi = async function () {
     },
     fit(w,h){
       if(!w||!h||disposed)return;
+      const dpr=Math.max(1,Number(window.devicePixelRatio)||1);
       const scale=Math.min(w/width,h/height);
-      const pixelScale=scale*(window.devicePixelRatio||1);
-      if(!fitted)targetDensity=pixelScale>.78?2:1;
-      else if(pixelScale<.74)targetDensity=1;
-      else if(pixelScale>.80)targetDensity=2;
-      fitted=true;
-      root.scale.set(scale);root.position.set((w-width*scale)/2,h-height*scale);
-      if(targetDensity!==buffers[activeIndex].density)update(0,null);
+      const pixelScale=scale*dpr;
+      const physW=Math.max(1,Math.min(width*maxDensity,Math.round(width*pixelScale)));
+      const physH=Math.max(1,Math.min(height*maxDensity,Math.round(height*pixelScale)));
+      targetWidth=physW;
+      targetHeight=physH;
+      if(pixelScale<=maxDensity){
+        const cssW=physW/dpr,cssH=physH/dpr;
+        root.scale.set(cssW/width,cssH/height);
+        root.position.set(Math.round((w-cssW)/2*dpr)/dpr,Math.round((h-cssH)*dpr)/dpr);
+      }else{
+        root.scale.set(scale);
+        root.position.set((w-width*scale)/2,h-height*scale);
+      }
+      const front=buffers[activeIndex].canvas;
+      if(front.width!==targetWidth||front.height!==targetHeight)update(0,null);
     },
     drawToCanvas(targetCtx,targetW,targetH,stageWidth,stageHeight,mirrored=false){
       if(disposed||!targetCtx||stageWidth<=0||stageHeight<=0||targetW<=0||targetH<=0)return false;

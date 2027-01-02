@@ -318,6 +318,8 @@ class GPTSoVITSClient:
             "top_p": float(gs.get("top_p") or 1.0),
             "temperature": float(gs.get("temperature") or 1.0),
             "fragment_interval": float(gs.get("fragment_interval") or 0.25),
+            "sample_steps": int(gs.get("sample_steps") or 8),
+            "parallel_infer": True,
             "media_type": "wav",
             "streaming_mode": False,
         }
@@ -338,6 +340,7 @@ class GPTSoVITSClient:
             "top_p": float(gs.get("top_p") or 1.0),
             "temperature": float(gs.get("temperature") or 1.0),
             "speed": float(gs.get("speed_factor") or 1.0),
+            "sample_steps": int(gs.get("sample_steps") or 8),
         }
 
     def _stream_post(

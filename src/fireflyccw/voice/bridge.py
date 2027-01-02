@@ -23,6 +23,7 @@ class VoiceBridge(QObject):
     previewProgress = Signal(str)
     weightsCompleted = Signal(str)
     voiceUploadCompleted = Signal(str)
+    voiceCallActiveChanged = Signal(bool)
 
     def __init__(
         self,
@@ -32,12 +33,16 @@ class VoiceBridge(QObject):
         file_picker: Callable[[str, str, str], str] | None = None,
         folder_picker: Callable[[str, str], str] | None = None,
         open_path: Callable[[str], bool] | None = None,
+        open_voice_call: Callable[[], None] | None = None,
+        is_voice_call_active: Callable[[], bool] | None = None,
     ):
         super().__init__(parent)
         self.controller = controller
         self.file_picker = file_picker
         self.folder_picker = folder_picker
         self.open_path = open_path
+        self.open_voice_call_cb = open_voice_call
+        self.is_voice_call_active_cb = is_voice_call_active
         self.controller.settingsChanged.connect(self.changed)
         self.controller.stateChanged.connect(self.playbackChanged)
         self.controller.engineStatusChanged.connect(self.engineStatusChanged)
@@ -313,3 +318,19 @@ class VoiceBridge(QObject):
             {"ok": True, "enabled": enabled, "playback": self.controller.playback_state()},
             ensure_ascii=False,
         )
+
+    @Slot(result=bool)
+    def openVoiceCall(self) -> bool:
+        if self.open_voice_call_cb is None:
+            return False
+        self.open_voice_call_cb()
+        return True
+
+    @Slot(result=bool)
+    def isVoiceCallActive(self) -> bool:
+        if self.is_voice_call_active_cb is None:
+            return False
+        return bool(self.is_voice_call_active_cb())
+
+    def notify_voice_call_active(self, active: bool) -> None:
+        self.voiceCallActiveChanged.emit(bool(active))

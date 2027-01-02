@@ -25,6 +25,7 @@ class WindowCapture:
         self._last_image = QImage()
         self._unavailable = False
         self._unavailable_logged = False
+        self._closed = False
 
     @property
     def unavailable(self) -> bool:
@@ -113,7 +114,7 @@ class WindowCapture:
         return QImage()
 
     def sample(self, hwnd: int) -> QImage:
-        if self._unavailable:
+        if self._unavailable or self._closed:
             return QImage()
         if self._pending is not None:
             if not self._pending.done():
@@ -149,7 +150,14 @@ class WindowCapture:
             return QImage()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         self._pending = None
         self._pending_hwnd = 0
-        self._executor.submit(self._release)
+        try:
+            future = self._executor.submit(self._release)
+            future.result(timeout=2.0)
+        except Exception:
+            pass
         self._executor.shutdown(wait=False)

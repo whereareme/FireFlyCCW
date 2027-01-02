@@ -122,6 +122,10 @@
         </button>
       </div>
       <div class="topbar-right-actions">
+        <button id="voice-call-toggle" type="button" class="icon-button voice-call-toggle-btn" title="和流萤语音通话" aria-label="和流萤语音通话">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.4 4.2h3.1c.6 0 1.1.4 1.2 1l.7 3.1c.1.5-.1 1-.5 1.3l-1.7 1.2a13.2 13.2 0 0 0 5 5l1.2-1.7c.3-.4.8-.6 1.3-.5l3.1.7c.6.1 1 .6 1 1.2v3.1c0 .7-.6 1.3-1.3 1.3C10.5 19.9 4.1 13.5 4.1 5.5c0-.7.6-1.3 1.3-1.3Z"/></svg>
+          <span id="voice-call-badge" class="voice-call-badge" hidden aria-hidden="true"></span>
+        </button>
         <button id="browser-window-toggle" type="button" class="icon-button browser-toggle-btn" title="打开内置浏览器" aria-label="打开内置浏览器">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
           <span id="browser-status-badge" class="browser-status-badge" hidden aria-hidden="true"></span>
@@ -330,6 +334,10 @@
                     </footer>
                   </div>
                 </div>
+                <button type="button" id="composer-voice-call" class="attach-button voice-call-toggle-btn" title="和流萤语音通话" aria-label="和流萤语音通话">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.4 4.2h3.1c.6 0 1.1.4 1.2 1l.7 3.1c.1.5-.1 1-.5 1.3l-1.7 1.2a13.2 13.2 0 0 0 5 5l1.2-1.7c.3-.4.8-.6 1.3-.5l3.1.7c.6.1 1 .6 1 1.2v3.1c0 .7-.6 1.3-1.3 1.3C10.5 19.9 4.1 13.5 4.1 5.5c0-.7.6-1.3 1.3-1.3Z"/></svg>
+                  <span id="composer-voice-call-badge" class="voice-call-badge" hidden aria-hidden="true"></span>
+                </button>
                 <div class="code-context-menu-wrap">
                   <button type="button" id="code-context-trigger" class="code-context-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="code-context-popover" title="添加文件、上下文与切换模式" aria-label="添加文件、上下文与切换模式" hidden>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>

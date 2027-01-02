@@ -75,6 +75,8 @@ from fireflyccw.thinking import (
 )
 from fireflyccw.usage import TokenUsageStore, UsageBridge
 from fireflyccw.voice import VoiceBridge, VoiceController, VoiceSettings
+from fireflyccw.voice.call import VOICE_CALL_STYLE_HINT, VoiceCallController
+from fireflyccw.voice.call_window import VoiceCallWindow
 from fireflyccw.voice.player import infer_voice_mood
 from fireflyccw.memory import (
     MemoryBridge, MemoryJobQueue, extract_chat_turn,
@@ -257,7 +259,8 @@ class RequestWorker(QThread):
                  code_rubric_enabled: bool = False,
                  chat_expression_frequency: str = "balanced",
                  code_context_refs: list[dict] | None = None,
-                 terminal_logs: list[dict] | None = None, usage_store=None):
+                 terminal_logs: list[dict] | None = None, usage_store=None,
+                 voice_call_mode: bool = False):
         super().__init__(parent)
         self.conversation, self.message, self.model, self.root = conversation, message, model, root
         self.message_id, self.attachments = message_id, attachments
@@ -290,6 +293,7 @@ class RequestWorker(QThread):
         self.code_discover_workspace_skills = bool(code_discover_workspace_skills)
         self.code_rubric_enabled = bool(code_rubric_enabled)
         self.chat_expression_frequency = chat_expression_frequency or "balanced"
+        self.voice_call_mode = bool(voice_call_mode)
         self.code_context_refs = list(code_context_refs or [])
         self.terminal_logs = list(terminal_logs or [])
         self.cancel_event = Event()
@@ -626,6 +630,11 @@ class RequestWorker(QThread):
                     content += "\n\n" + context_text
                 else:
                     content.append({"type": "text", "text": context_text})
+            if self.voice_call_mode and not self.compose:
+                if isinstance(content, str):
+                    content += "\n\n" + VOICE_CALL_STYLE_HINT
+                else:
+                    content.append({"type": "text", "text": VOICE_CALL_STYLE_HINT})
         except (OSError, ValueError) as error:
             message = str(error) if isinstance(error, ValueError) else "附件无法读取，请检查文件是否存在或被占用。"
             return "", message
@@ -1039,6 +1048,9 @@ class ConversationBridge(QObject):
         self.memory_bridge = None
         self.usage_bridge = None
         self.voice_controller = None
+        self.voice_call_controller = None
+        self._voice_call_conv_id = ""
+        self._voice_call_force_keys: set[str] = set()
         self.thinkingTranslated.connect(self._apply_translated_thinking, Qt.ConnectionType.QueuedConnection)
         self.stream_timer = QTimer(self)
         self.stream_timer.setSingleShot(True)
@@ -1577,6 +1589,8 @@ class ConversationBridge(QObject):
         if self._shutting_down:
             return
         self.memoryUpdated.emit(kind)
+        if self.voice_call_controller is not None:
+            self.voice_call_controller.on_memory_updated(kind)
         if pose and key == self.active.get(self.mode) and key not in self._runs:
             self.chibiMemory.emit(pose)
 
@@ -3223,9 +3237,55 @@ class ConversationBridge(QObject):
             return factory()
         return factory(mode)
 
+    def send_voice_call_turn(self, text: str) -> tuple[bool, str, str, int]:
+        """Submit one spoken utterance into the active chat conversation with memory and forced TTS."""
+        text = str(text or "").strip()
+        if self._shutting_down or not text:
+            return False, "语音内容为空。", "", 0
+        key = self.active.get("chat") or ""
+        if not key or self.store.get(key) is None:
+            self.mode = "chat"
+            key = self._ensure_active_conversation()
+            self.show_archived = False
+        if key in self._chat_bursts:
+            self._take_chat_burst(key)
+        if key in self._runs:
+            self.cancelConversation(key)
+        initial_fallback_notice = ""
+        try:
+            model = self.model_factory("chat")
+        except ValueError as error:
+            resolved = self._resolve_fallback_for("chat", primary_model=None)
+            if resolved is None:
+                return False, str(error), key, 0
+            model, fb_label, _ = resolved
+            initial_fallback_notice = f"主模型暂不可用，已自动使用兜底模型「{fb_label}」。"
+        message_id = self.store.submit(key, text, attach_drafts=False)
+        self._voice_call_conv_id = key
+        self._voice_call_force_keys.add(key)
+        self.accepted.emit("chat", key)
+        self.start_request(
+            key,
+            message_id,
+            text,
+            model,
+            initial_notice=initial_fallback_notice,
+            voice_call_mode=True,
+        )
+        if key not in self._runs:
+            self._voice_call_force_keys.discard(key)
+            return False, self.notice or "当前会话忙碌，无法发起回复。", key, message_id
+        return True, "", key, message_id
+
+    def cancel_voice_call_turn(self) -> None:
+        key = self._voice_call_conv_id
+        if key and key in self._runs:
+            self.cancelConversation(key)
+
     def start_request(self, key, message_id, text, model, *, compose=False,
                       bundled_message_ids=None, bundled_user_texts=None, is_retry=False, superseded_error=None,
-                      retry_refs=None, workflow=None, queued_followups=None, initial_notice=""):
+                      retry_refs=None, workflow=None, queued_followups=None, initial_notice="",
+                      voice_call_mode=False):
         conversation = self.store.get(key)
         mode = conversation["mode"]
         project = conversation.get("project_id") if mode in PROJECT_MODES else None
@@ -3300,6 +3360,7 @@ class ConversationBridge(QObject):
             code_context_refs=code_context_refs,
             terminal_logs=list(self._terminal_logs.get(key, [])),
             usage_store=self.usage_store,
+            voice_call_mode=voice_call_mode,
         )
         run = SessionRun(key, mode, project, message_id, ids, texts, worker, compose=compose, live=live)
         run.queued_followups = queued_followups or []
@@ -3318,8 +3379,9 @@ class ConversationBridge(QObject):
         worker.memoryUpdated.connect(self.memoryUpdated, Qt.ConnectionType.QueuedConnection)
         if mode == "chat":
             self.mood.emit("thinking")
-            if self._voice_conversation_id is None or self.active.get("chat") == key:
-                self._begin_voice(run)
+            force_call_voice = key in self._voice_call_force_keys
+            if force_call_voice or self._voice_conversation_id is None or self.active.get("chat") == key:
+                self._begin_voice(run, force=force_call_voice)
         self.publish()
         try:
             worker.start()
@@ -3331,13 +3393,17 @@ class ConversationBridge(QObject):
             self.notice = str(error)
             self.publish()
 
-    def _begin_voice(self, run):
-        if (self.voice_controller is None or run.compose or run.cancelling or run.live is None
-                or self._voice_conversation_id == run.conversation_id):
+    def _begin_voice(self, run, *, force: bool = False):
+        if self.voice_controller is None or run.compose or run.cancelling or run.live is None:
             return
+        if not force and self._voice_conversation_id == run.conversation_id:
+            return
+        self._voice_call_force_keys.discard(run.conversation_id)
         self._voice_conversation_id = run.conversation_id
         self.voice_controller.begin_chat_stream(
-            f"turn:{run.conversation_id}:{run.message_id}", user_text="\n".join(run.bundled_user_texts),
+            f"turn:{run.conversation_id}:{run.message_id}",
+            user_text="\n".join(run.bundled_user_texts),
+            force=force,
         )
 
     def _show_chat_mood(self, key):
@@ -3369,6 +3435,10 @@ class ConversationBridge(QObject):
         if self.voice_controller is not None and key == self._voice_conversation_id:
             self.voice_controller.feed_chat_stream(
                 f"turn:{key}:{message_id}", str(run.live.get("content") or ""),
+            )
+        if self.voice_call_controller is not None and run.mode == "chat":
+            self.voice_call_controller.on_assistant_stream(
+                key, message_id, str(run.live.get("content") or ""),
             )
         remaining = run.last_stream_push + 0.07 - time.monotonic()
         if immediate or remaining <= 0:
@@ -3550,6 +3620,8 @@ class ConversationBridge(QObject):
                             f"turn:{key}:{message_id}", text,
                             mood=infer_voice_mood(user_text, text), final_source_id=str(assistant_id),
                         )
+            if self.voice_call_controller is not None:
+                self.voice_call_controller.on_assistant_done(key, message_id, text, error)
         else:
             self._finish_chibi_task(key, error)
         self.publish()
@@ -3738,6 +3810,14 @@ class ConversationWindow(QMainWindow):
             parent=self,
         )
         self.bridge.voice_controller = self.voice_controller
+        self.voice_call_controller = VoiceCallController(
+            self.bridge,
+            self.voice_controller,
+            self.preferences,
+            self,
+        )
+        self.bridge.voice_call_controller = self.voice_call_controller
+        self.voice_call_window = VoiceCallWindow(self.voice_call_controller, None)
         self.voice = VoiceBridge(
             self.voice_controller,
             self,
@@ -3748,7 +3828,12 @@ class ConversationWindow(QMainWindow):
                 self, title, start
             ),
             open_path=lambda target: QDesktopServices.openUrl(QUrl.fromLocalFile(target)),
+            open_voice_call=self.open_voice_call,
+            is_voice_call_active=lambda: self.voice_call_controller.active,
         )
+        self.voice_call_controller.activeChanged.connect(self.voice.notify_voice_call_active)
+        self.voice_call_controller.openVoiceSettingsRequested.connect(self.open_voice_settings)
+        self.preferences.themeChanged.connect(lambda *_: self.voice_call_controller.push_theme())
         self.channel.registerObject("voice", self.voice)
         # Optional local extensions register their channel objects before the page loads.
         for extension in entry_points(group="fireflyccw.window"):
@@ -3770,6 +3855,17 @@ class ConversationWindow(QMainWindow):
         profiles, current = assistant.workspace.douyin_profiles()
         name = next(item["name"] for item in profiles if item["id"] == current)
         return assistant._douyin_profile_root(current) / "media-session", name
+
+    def open_voice_call(self):
+        if getattr(self, "voice_call_window", None) is not None:
+            self.voice_call_window.open_call()
+
+    def open_voice_settings(self):
+        self.reveal()
+        self.view.page().runJavaScript(
+            "(() => { document.getElementById('settings')?.click();"
+            " document.querySelector('[data-settings-section=\"voice\"]')?.click(); })()"
+        )
 
     def _open_external_url(self, safe):
         if getattr(self, "browser", None) is not None:
@@ -3992,6 +4088,15 @@ class ConversationWindow(QMainWindow):
                 if settings_worker is not None and settings_worker.isRunning():
                     settings_worker.wait(3000)
         self.preferences.shutdown_updater()
+        voice_call_window = getattr(self, "voice_call_window", None)
+        if voice_call_window is not None:
+            try:
+                voice_call_window.end_and_close()
+            except RuntimeError:
+                pass
+        voice_call_controller = getattr(self, "voice_call_controller", None)
+        if voice_call_controller is not None:
+            voice_call_controller.end_call()
         voice_controller = getattr(self, "voice_controller", None)
         if voice_controller is not None:
             voice_controller.shutdown()
